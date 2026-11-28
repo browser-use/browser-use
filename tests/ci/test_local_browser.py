@@ -829,6 +829,9 @@ async def test_a_download_that_finishes_after_the_run_is_named_at_the_stop(chrom
 			if downloads_log.exists() and downloads_log.read_text(encoding='utf-8').strip():
 				break
 			time.sleep(0.025)
+		assert downloads_log.exists() and downloads_log.read_text(encoding='utf-8').strip(), (
+			f'{downloads_log} did not record downloadWillBegin within 5s'
+		)
 		return ModelResponse(parts=[ToolCallPart('finish', {'success': True, 'result': 'ok'})])
 
 	model = FunctionModel(model_fn)
