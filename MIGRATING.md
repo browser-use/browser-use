@@ -314,8 +314,8 @@ and the machine has no display (as root on Linux also its system libraries, with
 cloud browser's `start_remote_daemon()` result names it itself). `http_get()` in the CLI and
 `--cli-mcp` is plain HTTP from this machine, as in the Agent: it no longer goes through the fetch-use proxy when
 `BROWSER_USE_API_KEY` is set (URLs and headers stay local; localhost and intranet URLs work). `--mcp` (and `python -m browser_use.mcp`)
-keeps the `allowed_domains` / `prohibited_domains` of the default `browser_profile` in the 0.x `config.json` and
-`BROWSER_USE_ALLOWED_DOMAINS` (with either set, `start_remote_daemon()` is off: a cloud browser would open any site); a configured proxy (`proxy`, `BROWSER_USE_PROXY_*`) exits 2 instead of being dropped. `browser-use init` templates were removed.
+keeps the `allowed_domains` / `prohibited_domains` and the boolean `headless` of the default `browser_profile` in the 0.x
+`config.json` and `BROWSER_USE_ALLOWED_DOMAINS` (with either domain list set, `start_remote_daemon()` is off: a cloud browser would open any site); a configured proxy (`proxy`, `BROWSER_USE_PROXY_*`) exits 2 instead of being dropped. `browser-use init` templates were removed.
 
 The `bu` and `browser` command aliases were removed (`uv tool install` aborts when another tool already owns a name):
 run `browser-use` or `browseruse`. Extras: `browser-use[cli]`, `[mcp]`, `[anthropic]`, `[google]` and `[all]` still

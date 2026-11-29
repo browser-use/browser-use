@@ -170,7 +170,7 @@ def _mcp_browser_options() -> dict[str, Any]:
 	profile = next((p for p in profiles if isinstance(p, dict) and p.get('default')), profiles[0] if profiles else {})
 	profile = profile if isinstance(profile, dict) else {}
 	options = {k: profile[k] for k in ('allowed_domains', 'prohibited_domains') if profile.get(k)}
-	if (headless := profile.get('headless')) is not None:  # False is a choice, not "unset"
+	if isinstance(headless := profile.get('headless'), bool):  # False is a choice, not "unset"
 		options['headless'] = headless
 	if domains := os.environ.pop('BROWSER_USE_ALLOWED_DOMAINS', '').strip():  # Browser() raises on the variable itself
 		options['allowed_domains'] = [d.strip() for d in domains.split(',') if d.strip()]
