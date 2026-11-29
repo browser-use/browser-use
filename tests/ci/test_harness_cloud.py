@@ -205,7 +205,9 @@ def test_old_mcp_config_headless_carries_over_and_false_is_respected(tmp_path, m
 	assert cli._run_mcp_server() == 0
 	assert runs[-1] == {'own_browser': True}  # unset keeps the current display-based default
 
-	(tmp_path / 'config.json').write_text(json.dumps({'browser_profile': {'p1': {'id': 'p1', 'default': True, 'headless': 'false'}}}))
+	(tmp_path / 'config.json').write_text(
+		json.dumps({'browser_profile': {'p1': {'id': 'p1', 'default': True, 'headless': 'false'}}})
+	)
 	assert cli._run_mcp_server() == 0
 	assert runs[-1] == {'own_browser': True}  # only a boolean is a choice
 
