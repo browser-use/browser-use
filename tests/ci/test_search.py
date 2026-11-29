@@ -15,7 +15,13 @@ from browser_use.agent.loop import Session, build_agent, run
 from browser_use.agent.prompt import LOCAL_PROMPT, SEARCH_PROMPT, SYSTEM_PROMPT
 from browser_use.exceptions import MissingAPIKeyError
 from browser_use.repl import Repl
-from browser_use.search import SearchError, WebSearch, search_url
+from browser_use.search import SearchError, WebSearch, parse_usd, search_url
+
+
+@pytest.mark.parametrize('value', ['1e400', float('inf'), float('nan'), -1, 10**400])
+def test_parse_usd_rejects_invalid_charge(value):
+	assert parse_usd(value) is None
+
 
 KEY = 'bu_test_search_key'
 HITS = {
