@@ -15,7 +15,7 @@ from browser_use.agent.loop import Session, build_agent, run
 from browser_use.agent.prompt import LOCAL_PROMPT, SEARCH_PROMPT, SYSTEM_PROMPT
 from browser_use.exceptions import MissingAPIKeyError
 from browser_use.repl import Repl
-from browser_use.search import SearchError, WebSearch, search_url
+from browser_use.search import SearchError, WebSearch, parse_usd, search_url
 
 KEY = 'bu_test_search_key'
 HITS = {
@@ -316,3 +316,7 @@ async def test_missing_search_endpoint_fails_before_the_browser_starts(endpoint,
 		agent._preflighted = False
 		assert (await agent.run()).error == 'browser started'
 	assert len(started) == 3
+
+
+def test_parse_usd_returns_none_for_an_integer_beyond_float_range():
+	assert parse_usd(10**400) is None
