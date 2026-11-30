@@ -571,7 +571,7 @@ def _option_text(node: EnhancedDOMTreeNode) -> str:
 async def selected_option(
 	browser_session: BrowserSession, node: EnhancedDOMTreeNode, *, live: bool = False
 ) -> tuple[int, str] | None:
-	"""Return the live one-based option index and label, including duplicate labels."""
+	"""Read the one-based selection, allowing change handlers to settle for verification."""
 	if not live:
 		for ordinal, option in enumerate(_options(node), 1):
 			if _states(option).get('selected'):
@@ -590,7 +590,17 @@ async def selected_option(
 			result = await cdp.cdp_client.send.Runtime.callFunctionOn(
 				params={
 					'objectId': object_id,
-					'functionDeclaration': 'function(){const i=this.selectedIndex;return i>=0?[i+1,this.options[i].text]:null;}',
+					'functionDeclaration': """
+						async function(waitForChange) {
+							// Run on the same timer queue as delayed change handlers before verifying.
+							if (waitForChange) await new Promise(resolve => setTimeout(resolve, 100));
+							if (!this.isConnected || this.selectedIndex < 0) return null;
+							const index = this.selectedIndex;
+							return [index + 1, this.options[index].text];
+						}
+					""",
+					'arguments': [{'value': live}],
+					'awaitPromise': True,
 					'returnByValue': True,
 				},
 				session_id=cdp.session_id,

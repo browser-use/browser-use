@@ -222,6 +222,37 @@ async def test_options_match_values_and_actual_selection(jev_browser: BrowserSes
 	assert [c.states['selected'] for c in after.candidates['SELECT'] if c.name == 'Other'] == [False, True]
 
 
+async def test_live_selection_waits_for_pending_rollback(jev_browser: BrowserSession, httpserver: HTTPServer):
+	await jev_browser.navigate_to(serve_page(httpserver, '/select-with-pending-rollback', SELECT_PAGE))
+	summary = await jev_browser.get_browser_state_summary(include_screenshot=False)
+	node = next(node for node in summary.dom_state.selector_map.values() if node.attributes.get('id') == 'reverting')
+	# Hold the page's rollback until verification gives the browser time to run it.
+	assert (
+		await browser_eval(
+			jev_browser,
+			"""(() => {
+			const select = document.getElementById('reverting');
+			const nativeSetTimeout = window.setTimeout;
+			let rollback;
+			window.setTimeout = (callback) => {
+				rollback = callback;
+				window.setTimeout = (callback, delay) => nativeSetTimeout(() => {
+					window.setTimeout = nativeSetTimeout;
+					if (delay >= 100) rollback();
+					callback();
+				}, 0);
+			};
+			select.selectedIndex = 1;
+			select.dispatchEvent(new Event('change', {bubbles: true}));
+			return select.value;
+		})()""",
+		)
+		== 'second'
+	)
+
+	assert await selected_option(jev_browser, node, live=True) == (1, 'First')
+
+
 async def test_viewport_and_scroll_targets(jev_browser: BrowserSession, httpserver: HTTPServer):
 	await jev_browser.navigate_to(serve_page(httpserver, '/tall', TALL_PAGE))
 	before = await observe_page(jev_browser)
