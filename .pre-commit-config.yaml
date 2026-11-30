@@ -34,7 +34,7 @@ repos:
       # see pyproject.toml for more details on ruff config
 
   - repo: https://github.com/RobertCraigie/pyright-python
-    rev: v1.1.404
+    rev: v1.1.414
     hooks:
     - id: pyright
       pass_filenames: false  # check what [tool.pyright] includes
