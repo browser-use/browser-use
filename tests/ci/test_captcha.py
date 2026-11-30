@@ -389,16 +389,9 @@ async def test_captcha_solver_false_turns_the_cloud_solver_off_at_start(monkeypa
 		Browser('chromium', captcha_solver=False)
 
 
-def _harness_has_captcha() -> bool:
-	"""browser-harness 0.1.14 (solve_captcha, captcha_note); browser-use still pins 0.1.13, where both are absent."""
-	from browser_harness import helpers
-
-	return hasattr(helpers, 'captcha_note')
-
-
 async def test_cli_output_ends_with_the_captcha_solver_lines(cloud):
 	"""bridge: the browser-use CLI never showed the cloud solver's events, so an agent reloaded the page mid-solve. With
-	browser-harness 0.1.14 its output ends with them; with 0.1.13 the output is unchanged."""
+	browser-harness 0.1.14 its output ends with them."""
 	import subprocess
 	import sys
 	from pathlib import Path
@@ -415,9 +408,6 @@ async def test_cli_output_ends_with_the_captcha_solver_lines(cloud):
 	cmd = [sys.executable, '-m', 'browser_use.cli']
 	r = await asyncio.to_thread(subprocess.run, cmd, input='print(1)', env=run_env, capture_output=True, text=True, timeout=60)
 	assert r.returncode == 0, r.stderr
-	if not _harness_has_captcha():
-		assert r.stdout == '1\n', r.stdout
-		return
 	lines = r.stdout.splitlines()
 	assert lines[0] == '1' and len(lines) == 2, r.stdout
 	assert lines[1].startswith('[Captcha solver running (recaptcha) on https://example.com/ for '), r.stdout
@@ -445,17 +435,13 @@ async def test_browser_exec_ends_with_the_captcha_solver_lines_in_their_own_bloc
 		return [c.text for c in r.content if isinstance(c, types.TextContent)]
 
 	exec_tool = next(t for t in server._tool_definitions() if t.name == 'browser_exec')
-	has = _harness_has_captcha()
-	assert ('solve_captcha()' in (exec_tool.description or '')) is has
-	assert (cli_mcp.CAPTCHA_GUIDE in server._instructions()) is has
+	assert 'solve_captcha()' in (exec_tool.description or '')
+	assert cli_mcp.CAPTCHA_GUIDE in server._instructions()
 
 	fake.emit(*started())
 	await asyncio.sleep(0.5)
 	first = await texts('print(1)')
 	assert first[0] == '1\n'
-	if not has:  # browser-harness 0.1.13: no note, and the call still works
-		assert not any('[Captcha solver' in t for t in first), first
-		return
 	assert first[-1].startswith('[Captcha solver running (recaptcha) on https://example.com/ for '), first
 	fake.emit(*finished(success=True))
 	await asyncio.sleep(0.5)

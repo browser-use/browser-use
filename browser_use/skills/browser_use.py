@@ -103,6 +103,8 @@ def as_browser_use_skill(text: str) -> str:
 	body = body.replace('# browser-harness', '# Browser Use', 1).replace('# Browser Harness', '# Browser Use', 1)
 	# browser-harness's install.md installs and runs `browser-harness`, which `uv tool install browser-use` does not provide
 	body = body.replace(HARNESS_INSTALL_LINK, SETUP_HELP)
+	# The installed skill is SKILL.md alone, so the setup files exist only at the repository URL
+	body = body.replace('They sit next to this file in `interaction-skills/` and at', 'They are at')
 	# Rebrand every mention except repo URLs (github.com/browser-use/browser-harness/...)
 	body = re.sub(r'(?<!/)browser-harness', 'browser-use', body)
 	body = body.replace('Browser Harness', 'Browser Use')
