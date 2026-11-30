@@ -225,6 +225,7 @@ def _holds_nothing(v: Any) -> bool:
 	if isinstance(v, str):
 		return not any(
 			char.isalnum()
+			or char == '$'
 			or (
 				not char.isascii() and unicodedata.category(char).startswith('S') and 'ELLIPSIS' not in unicodedata.name(char, '')
 			)

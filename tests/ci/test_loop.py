@@ -808,6 +808,7 @@ async def test_existing_file_link_and_short_answer_pass(daemon, tmp_path):
 	[
 		(str, '✓', True, 1),
 		(str, '€', False, 1),
+		(str, '$', False, 1),
 		(dict[str, str], {'status': '✓'}, False, 1),
 		(str, '~~~', True, 2),
 		(str, '===', False, 2),
