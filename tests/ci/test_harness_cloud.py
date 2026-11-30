@@ -437,6 +437,11 @@ def test_cli_fails_closed_for_a_name_that_ran_a_cloud_browser(cli_env):
 	assert result.returncode == 1
 	assert f'Cloud browser {name!r} has ended' in result.stderr, result.stderr
 
+	del cli_env['BU_CDP_URL']  # browser-harness 0.1.15 then renamed BU_NAME to default, which ran on a local browser
+	result = _cli(stdin='print(NAME)\n', env={**cli_env, 'BU_NAME': name})
+	assert result.returncode == 1 and f'Cloud browser {name!r} has ended' in result.stderr, (result.stdout, result.stderr)
+	cli_env['BU_CDP_URL'] = 'http://127.0.0.1:9'
+
 	reload = _cli('--reload', stdin='', env={**cli_env, 'BU_NAME': name})  # on purpose: the name may go local again
 	assert reload.returncode == 0 and not marker.exists(), reload.stderr
 

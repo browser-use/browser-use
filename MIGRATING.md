@@ -316,6 +316,10 @@ cloud browser's `start_remote_daemon()` result names it itself). `http_get()` in
 `BROWSER_USE_API_KEY` is set (URLs and headers stay local; localhost and intranet URLs work). On a cloud browser,
 `solve_captcha()` waits for its captcha solver, and CLI output and `browser_exec` results end with
 `[Captcha solver ...]` lines (in `browser_exec`: their own text block) while a solve runs and once when one finishes.
+With browser-harness 0.1.15, each caller drives only its own tabs: `list_tabs()` shows an `owner` and hides the title
+and URL of another agent's tab, `new_tab()` prints `new_tab: <id> <url>` in the CLI and in `browser_exec`, and
+`close_tab()` returns the tab id. A sub-agent of Claude Code needs its own `BH_OWNER=<name>`: without it `close_tab()`
+and `release_tabs()` raise `owner-shared`. The CLI keeps one daemon per `BU_NAME`, as before.
 `--mcp` (and `python -m browser_use.mcp`)
 keeps the `allowed_domains` / `prohibited_domains` of the default `browser_profile` in the 0.x `config.json` and
 `BROWSER_USE_ALLOWED_DOMAINS` (with either set, `start_remote_daemon()` is off: a cloud browser would open any site); a configured proxy (`proxy`, `BROWSER_USE_PROXY_*`) exits 2 instead of being dropped. `browser-use init` templates were removed.

@@ -1306,9 +1306,13 @@ def browser_use_tui_main() -> int | None:
 
 def main() -> int | None:
 	global _delegated_to_harness
+	import os
+
 	from browser_use.telemetry.auth_events import set_entry
 
 	_delegated_to_harness = False
+	# browser-harness 0.1.15 else turns BU_NAME into an owner on the default daemon, so two names shared one browser
+	os.environ.setdefault('BH_NAMED_LOCAL_DAEMON', '1')
 	set_entry('cli')  # library_auth entry; --mcp / --cli-mcp name themselves mcp
 	args = sys.argv[1:]
 	start_time = time.monotonic()
