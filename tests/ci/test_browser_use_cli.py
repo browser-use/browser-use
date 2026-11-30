@@ -364,7 +364,7 @@ def test_piped_http_get_fetches_from_this_machine_with_a_key_set(monkeypatch):
 	import threading
 
 	import fetch_use
-	from browser_harness import run
+	from browser_harness import helpers, run
 
 	from browser_use import cli
 
@@ -388,6 +388,7 @@ def test_piped_http_get_fetches_from_this_machine_with_a_key_set(monkeypatch):
 	got = []
 	monkeypatch.setattr(fetch_use, 'fetch_sync', proxied)
 	monkeypatch.setattr(run, 'http_get', run.http_get)  # put back after the test
+	monkeypatch.setattr(helpers, '_proxy_can_reach', lambda url, headers: True)  # as browser-harness sees a public URL
 	# the piped code runs in browser-harness's run module: its names are the module's
 	monkeypatch.setattr(run, 'main', lambda: got.append(vars(run)['http_get'](url, headers={'Authorization': 'Bearer t'})))
 	monkeypatch.setattr(sys, 'argv', ['browser-use'])

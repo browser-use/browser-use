@@ -1,5 +1,5 @@
 """MCP server exposing the CLI 3.0
-Run with: browser-use --mcp (or its alias, browser-use --cli-mcp)
+Run with: browser-use --cli-mcp
 """
 
 import asyncio
