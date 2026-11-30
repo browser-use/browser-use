@@ -320,8 +320,7 @@ With browser-harness 0.1.15, each caller drives only its own tabs: `list_tabs()`
 and URL of another agent's tab, `new_tab()` prints `new_tab: <id> <url>` in the CLI and in `browser_exec`, and
 `close_tab()` returns the tab id. A sub-agent of Claude Code needs its own `BH_OWNER=<name>`: without it `close_tab()`
 and `release_tabs()` raise `owner-shared`. The CLI keeps one daemon per `BU_NAME`, as before.
-`--mcp` (and `python -m browser_use.mcp`)
-keeps the `allowed_domains` / `prohibited_domains` of the default `browser_profile` in the 0.x `config.json` and
+`--mcp` (and `python -m browser_use.mcp`) keeps the `allowed_domains` / `prohibited_domains` of the default `browser_profile` in the 0.x `config.json` and
 `BROWSER_USE_ALLOWED_DOMAINS` (with either set, `start_remote_daemon()` is off: a cloud browser would open any site); a configured proxy (`proxy`, `BROWSER_USE_PROXY_*`) exits 2 instead of being dropped. `browser-use init` templates were removed.
 
 The `bu` and `browser` command aliases were removed (`uv tool install` aborts when another tool already owns a name):
