@@ -6,11 +6,13 @@ import hashlib
 import json
 import logging
 import math
-from collections import Counter
+import re
+from collections import Counter, defaultdict
 from collections.abc import Iterator
 from dataclasses import dataclass, fields
 from difflib import SequenceMatcher
 from functools import partial
+from math import isfinite
 from typing import Any
 from urllib.parse import urljoin
 
@@ -262,7 +264,108 @@ async def capture_aligned_state(
 	)
 
 
-_STATES = frozenset({'checked', 'selected', 'expanded', 'pressed', 'disabled', 'required', 'readonly'})
+def captured_document(summary: BrowserStateSummary | None) -> tuple[str, float, str] | None:
+	viewport = summary.jev_viewport if summary else None
+	if viewport and (target := viewport.get('target_id')) and type(viewport.get('document')) in (int, float):
+		return target, viewport['document'], viewport['url']
+	return None
+
+
+async def click_location(
+	browser: BrowserSession, node: EnhancedDOMTreeNode, document: tuple[str, float, str]
+) -> tuple[float, float, int] | None:
+	"""Resolve the regular native click point without scrolling, focusing, or dispatching input."""
+	target, epoch, url = document
+	if browser.agent_focus_target_id != target or node.target_id != target:
+		return None
+	try:
+		cdp = await browser.get_or_create_cdp_session(target, focus=False)
+		send, session_id = cdp.cdp_client.send, cdp.session_id
+		rect = await browser.get_element_coordinates(node.backend_node_id, cdp)
+		if not rect or rect.width <= 0 or rect.height <= 0:
+			return None
+		x, y = rect.x + rect.width / 2, rect.y + rect.height / 2
+		if not (isfinite(x) and isfinite(y) and rect.x >= 0 and rect.y >= 0):
+			return None
+		object_id = (await send.DOM.resolveNode(params={'backendNodeId': node.backend_node_id}, session_id=session_id))[
+			'object'
+		].get('objectId')
+		if not object_id:
+			return None
+		try:
+			tested = await send.Runtime.callFunctionOn(
+				params={
+					'objectId': object_id,
+					'functionDeclaration': """function(x, y, right, bottom) {
+						if (!this.isConnected || this.getRootNode() !== document || right > innerWidth || bottom > innerHeight)
+							return null;
+						const hit = document.elementFromPoint(x, y);
+						return hit && this.contains(hit) ? [performance.timeOrigin, location.href] : null;
+					}""",
+					'arguments': [{'value': v} for v in (x, y, rect.x + rect.width, rect.y + rect.height)],
+					'returnByValue': True,
+				},
+				session_id=session_id,
+			)
+			if tested['result'].get('value') != [epoch, url]:
+				return None
+			hit = await send.DOM.getNodeForLocation(params={'x': int(x), 'y': int(y)}, session_id=session_id)
+			if browser.agent_focus_target_id != target or (node.frame_id and hit.get('frameId') != node.frame_id):
+				return None
+			return x, y, hit['backendNodeId']
+		finally:
+			await send.Runtime.releaseObject(params={'objectId': object_id}, session_id=session_id)
+	except Exception as exc:
+		logger.debug('Could not verify native click location for node %s: %s', node.backend_node_id, exc)
+		return None
+
+
+async def still_focused(browser: BrowserSession, node: EnhancedDOMTreeNode, document: tuple[str, float, str]) -> bool:
+	"""A key goes to the actual focus, so verify the typed element again just before dispatch."""
+	target, epoch, url = document
+	if browser.agent_focus_target_id != target:
+		return False
+	try:
+		tab = await browser.get_or_create_cdp_session(target, focus=False)
+		page = await tab.cdp_client.send.Runtime.evaluate(
+			params={'expression': '[performance.timeOrigin, location.href]', 'returnByValue': True}, session_id=tab.session_id
+		)
+		if page['result'].get('value') != [epoch, url]:
+			return False
+		cdp = await browser.cdp_client_for_node(node)
+		resolved = await cdp.cdp_client.send.DOM.resolveNode(
+			params={'backendNodeId': node.backend_node_id}, session_id=cdp.session_id
+		)
+		object_id = resolved['object'].get('objectId')
+		if not object_id:
+			return False
+		try:
+			result = await cdp.cdp_client.send.Runtime.callFunctionOn(
+				params={
+					'objectId': object_id,
+					'functionDeclaration': """function() {
+						if (!this.isConnected || !this.ownerDocument.hasFocus()) return false;
+						let node = this;
+						while (node.getRootNode().activeElement === node) {
+							const host = node.getRootNode().host;
+							if (!host) return true;
+							node = host;
+						}
+						return false;
+					}""",
+					'returnByValue': True,
+				},
+				session_id=cdp.session_id,
+			)
+			return result['result'].get('value') is True and browser.agent_focus_target_id == target
+		finally:
+			await cdp.cdp_client.send.Runtime.releaseObject(params={'objectId': object_id}, session_id=cdp.session_id)
+	except Exception as exc:
+		logger.debug('Could not verify focus for node %s: %s', node.backend_node_id, exc)
+		return False
+
+
+_STATES = frozenset({'checked', 'selected', 'expanded', 'pressed', 'disabled', 'required', 'readonly', 'focused'})
 _HEADINGS = frozenset({'h1', 'h2', 'h3', 'h4', 'h5', 'h6'})
 _TEXT_INPUTS = frozenset({'text', 'search', 'email', 'url', 'tel', 'number'})
 
@@ -395,7 +498,7 @@ def _context(node: EnhancedDOMTreeNode) -> tuple[dict[str, str], str | None, str
 	)
 
 
-def _scope_text(scope: EnhancedDOMTreeNode) -> str:
+def _scope_text(scope: EnhancedDOMTreeNode, *, exclude: EnhancedDOMTreeNode) -> str:
 	parts = []
 	length = 0
 	pending = [scope]
@@ -403,7 +506,13 @@ def _scope_text(scope: EnhancedDOMTreeNode) -> str:
 		if not pending or length >= 120:
 			break
 		node = pending.pop()
-		if node.is_visible is False or 'hidden' in node.attributes or node.attributes.get('aria-hidden') == 'true':
+		if (
+			node is exclude
+			or node.is_visible is False
+			or 'hidden' in node.attributes
+			or node.attributes.get('aria-hidden') == 'true'
+			or node.attributes.get('role') == 'tooltip'
+		):
 			continue
 		if node.tag_name == '#text':
 			if text := _short(node.node_value, 120):
@@ -414,20 +523,75 @@ def _scope_text(scope: EnhancedDOMTreeNode) -> str:
 	return ' '.join(parts)[:120]
 
 
-def _nearby_text(node: EnhancedDOMTreeNode, name: str) -> str:
-	"""Describe the closest content around a repeated control without using page-wide text."""
-	fallback = ''
+def _control_ancestors(node: EnhancedDOMTreeNode) -> Iterator[EnhancedDOMTreeNode]:
 	parent = node.parent
-	for _ in range(6):
+	for _ in range(12):
 		if parent is None or parent.tag_name in {'body', 'html', '#document'}:
-			break
-		text = _scope_text(parent)
-		if text and text != name:
-			fallback = fallback or text
-			if parent.tag_name in {'article', 'li'} or parent.attributes.get('role') in {'article', 'listitem'}:
-				return text
+			return
+		yield parent
 		parent = parent.parent
-	return fallback
+
+
+def _item_shape(node: EnhancedDOMTreeNode) -> tuple[str, str | None, tuple[str, ...] | None]:
+	identity = (node.tag_name, node.attributes.get('role'))
+	if node.tag_name in {'article', 'li', 'tr'} or identity[1] in {'article', 'listitem', 'row'}:
+		return (*identity, None)
+	return (*identity, tuple(child.tag_name for child in node.children if child.tag_name != '#text'))
+
+
+def _describe_repeated_controls(clicks: list[Candidate], nodes: dict[int, EnhancedDOMTreeNode]) -> None:
+	"""Use exclusive item branches to tell equal-label controls apart, without merging their identities."""
+	groups: dict[tuple[str, str], list[tuple[Candidate, EnhancedDOMTreeNode]]] = defaultdict(list)
+	indexed = {id(nodes[field.index]): field for field in clicks if field.index is not None and field.name}
+	for field in clicks:
+		if field.index is not None and field.name:
+			node = nodes[field.index]
+			groups[field.role, field.name].append((field, node))
+			for ancestor in _control_ancestors(node):
+				if (container := indexed.get(id(ancestor))) and container.name == field.name:
+					field.context['inside_same_label'] = 'true'
+					container.context['contains_same_label'] = 'true'
+					break
+	for group in groups.values():
+		if len(group) < 2:
+			continue
+		paths = [list(_control_ancestors(node)) for _, node in group]
+		counts = Counter(id(parent) for path in paths for parent in path)
+		positions: dict[tuple, dict[int, int]] = {}
+		for (field, node), path in zip(group, paths, strict=True):
+			fallback = ''
+			for scope in path:
+				if counts[id(scope)] != 1:
+					break  # A shared container can leak a neighboring item's content.
+				text = _scope_text(scope, exclude=node)
+				if not text or text == field.name:
+					continue
+				shape = _item_shape(scope)
+				fallback = text if shape[2] is None else fallback or text
+				parent = scope.parent
+				if parent is None or counts[id(parent)] < 2:
+					continue
+				position_key = (id(parent), shape)
+				if position_key not in positions:
+					peers = [
+						child
+						for child in parent.children
+						if 'hidden' not in child.attributes
+						and child.attributes.get('aria-hidden') != 'true'
+						and _item_shape(child) == shape
+					]
+					positions[position_key] = (
+						{id(child): ordinal for ordinal, child in enumerate(peers, 1)}
+						if sum(counts[id(child)] == 1 for child in peers) > 1
+						else {}
+					)
+				peers_by_id = positions[position_key]
+				if id(scope) in peers_by_id:
+					field.context['item_position'] = f'{peers_by_id[id(scope)]} of {len(peers_by_id)}'
+					fallback = text
+					break
+			if fallback:
+				field.context['nearby_text'] = fallback
 
 
 def _covers_click(surface: EnhancedDOMTreeNode, clicked: EnhancedDOMTreeNode) -> bool:
@@ -436,6 +600,26 @@ def _covers_click(surface: EnhancedDOMTreeNode, clicked: EnhancedDOMTreeNode) ->
 		return False
 	x, y = area.x + area.width / 2, area.y + area.height / 2
 	return rect.x < x < rect.x + rect.width and rect.y < y < rect.y + rect.height
+
+
+def _has_only_layout_attributes(node: EnhancedDOMTreeNode) -> bool:
+	# Vue inserts an empty scope attribute for CSS. Other data attributes can carry delegated action parameters.
+	return all(
+		name in {'class', 'style'} or (not value and re.fullmatch(r'data-v-[0-9a-f]{8}', name) is not None)
+		for name, value in node.attributes.items()
+	)
+
+
+def same_click_surface(first: EnhancedDOMTreeNode, second: EnhancedDOMTreeNode) -> bool:
+	"""Require one containing control and a passive path to the nested label."""
+	for child, container in ((first, second), (second, first)):
+		while child is not None and child is not container:
+			if child.tag_name not in {'div', 'span'} or child.has_js_click_listener or not _has_only_layout_attributes(child):
+				break
+			child = child.parent
+		if child is container:
+			return True
+	return False
 
 
 def _drop_click_wrappers(clicks: list[Candidate], nodes: dict[int, EnhancedDOMTreeNode]) -> list[Candidate]:
@@ -483,6 +667,20 @@ def _drop_click_wrappers(clicks: list[Candidate], nodes: dict[int, EnhancedDOMTr
 			if outer.name == candidate.name and outer.role == candidate.role and _covers_click(node, parent):
 				removed.add(outer.key)
 			parent = parent.parent
+		# Text drawn inside an interactive layout surface can enter the selector map on its own.
+		# Ancestry and a passive path distinguish such labels from a separate same-named control.
+		if not _has_only_layout_attributes(node):
+			continue
+		parent = node.parent
+		while parent is not None and parent.tag_name in {'div', 'span'}:
+			if parent.has_js_click_listener or (parent.snapshot_node and parent.snapshot_node.is_clickable):
+				owner = indexed.get(id(parent))
+				if owner and owner.name == candidate.name and _covers_click(parent, node):
+					removed.add(candidate.key)
+				break
+			if not _has_only_layout_attributes(parent):
+				break
+			parent = parent.parent
 	return [candidate for candidate in clicks if candidate.key not in removed]
 
 
@@ -503,7 +701,7 @@ def _option_text(node: EnhancedDOMTreeNode) -> str:
 async def selected_option(
 	browser_session: BrowserSession, node: EnhancedDOMTreeNode, *, live: bool = False
 ) -> tuple[int, str] | None:
-	"""Return the live one-based option index and label, including duplicate labels."""
+	"""Read the one-based selection, allowing change handlers to settle for verification."""
 	if not live:
 		for ordinal, option in enumerate(_options(node), 1):
 			if _states(option).get('selected'):
@@ -522,7 +720,17 @@ async def selected_option(
 			result = await cdp.cdp_client.send.Runtime.callFunctionOn(
 				params={
 					'objectId': object_id,
-					'functionDeclaration': 'function(){const i=this.selectedIndex;return i>=0?[i+1,this.options[i].text]:null;}',
+					'functionDeclaration': """
+						async function(waitForChange) {
+							// Run on the same timer queue as delayed change handlers before verifying.
+							if (waitForChange) await new Promise(resolve => setTimeout(resolve, 100));
+							if (!this.isConnected || this.selectedIndex < 0) return null;
+							const index = this.selectedIndex;
+							return [index + 1, this.options[index].text];
+						}
+					""",
+					'arguments': [{'value': live}],
+					'awaitPromise': True,
 					'returnByValue': True,
 				},
 				session_id=cdp.session_id,
@@ -655,6 +863,11 @@ async def _add_options(browser: BrowserSession, node: EnhancedDOMTreeNode, field
 	return excluded
 
 
+def _result_states(candidate: Candidate) -> dict[str, bool]:
+	# Focus guides the next action, but moving it alone has no effect on the task result.
+	return {key: value for key, value in candidate.states.items() if key != 'focused'}
+
+
 def fingerprint(obs: Observation) -> str:
 	candidates = {c.key: c for items in obs.candidates.values() for c in items}
 	payload = [
@@ -663,10 +876,27 @@ def fingerprint(obs: Observation) -> str:
 		obs.scroll['y'],
 		sorted(t['url'] for t in obs.tabs),
 		rules.content_lines(obs.visible_text),
-		[[c.key, c.role, c.name, c.value, sorted(c.states.items())] for c in sorted(candidates.values(), key=lambda c: c.key)],
+		[
+			[c.key, c.role, c.name, c.value, sorted(_result_states(c).items())]
+			for c in sorted(candidates.values(), key=lambda c: c.key)
+		],
 	]
 	if obs.scroll_regions:
 		payload.append([(r.key, r.scroll_top, r.scroll_height, r.client_height) for r in obs.scroll_regions])
+	return hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode()).hexdigest()[:16]
+
+
+def evidence_key(obs: Observation) -> str:
+	"""Identify observed evidence across equivalent DOM rebuilds and reloads."""
+	controls = {
+		json.dumps(
+			[c.kind, c.role, c.name, c.href, c.value, _result_states(c), c.context, c.option_text],
+			sort_keys=True,
+		)
+		for items in obs.candidates.values()
+		for c in items
+	}
+	payload = [obs.url, obs.title, rules.content_lines(obs.visible_text), obs.links, sorted(controls)]
 	return hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode()).hexdigest()[:16]
 
 
@@ -821,11 +1051,7 @@ async def observe(browser_session: BrowserSession, summary: BrowserStateSummary,
 				candidates['SCROLL_UP'].append(field)
 				candidates['SCROLL_DOWN'].append(field)
 	clicks = candidates['CLICK'] = _drop_click_wrappers(candidates['CLICK'], summary.dom_state.selector_map)
-	names = Counter((field.role, field.name) for field in clicks if field.name)
-	for field in clicks:
-		if field.index is not None and names[field.role, field.name] > 1:
-			if text := _nearby_text(summary.dom_state.selector_map[field.index], field.name):
-				field.context['nearby_text'] = text
+	_describe_repeated_controls(clicks, summary.dom_state.selector_map)
 	tabs: list[dict[str, str]] = []
 	for tab in summary.tabs:
 		if tab.target_id != browser_session.agent_focus_target_id:

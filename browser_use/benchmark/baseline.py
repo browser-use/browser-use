@@ -461,6 +461,7 @@ class BaselineManager:
 				'min_read_operation_probability': batch['min_read_operation_probability'],
 				'model_profile': profile,
 				'system1': config,
+				**({'jev_probability_thresholds': settings.jev_probability_options()} if settings.jev is not None else {}),
 				'planner': settings.execution.public() if settings.jev is not None else None,
 				'viewport': VIEWPORT,
 				'browser_mode': self._browser_mode,
@@ -876,7 +877,7 @@ class BaselineManager:
 		def event(record: RunEvent):
 			name, payload, snapshot = record.name, record.payload, record.snapshot
 			append(name, payload)
-			if name in {'action_started', 'action_executed', 'action_result'}:
+			if name in {'action_started', 'action_executed', 'action_result', 'observation_error'}:
 				execution_events.append({'event': name, 'time': now(), **deepcopy(payload)})
 			if record.preview is not None:
 				page, preview = snapshot['page'], record.preview

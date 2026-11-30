@@ -119,7 +119,7 @@ async def _route_and_complete_click(agent: Agent, executor: JevExecutor, summary
 	assert result.model_output is not None
 	assert 'click' in result.model_output.action[0].model_dump(exclude_unset=True)
 	# Supply a successful browser action result while routing and the next observation remain separate.
-	executor.on_dispatch(agent)
+	assert await executor.on_dispatch(agent) is None
 	executor.on_executed(agent, [ActionResult()])
 	agent.state.n_steps += 1
 
@@ -160,7 +160,7 @@ async def test_smart_planner_true_matches_l1_wire_golden(httpserver, tmp_path, m
 @pytest.mark.parametrize(
 	('trigger', 'steps', 'completed', 'expected_requests'),
 	[
-		('low_confidence', [{**SAVE, 'p': 0.62}, SAVE], 0, 1),
+		('low_confidence', [{**SAVE, 'p': 0.62}, {**SAVE, 'p': 0.62}], 0, 2),
 		('unable', [{'operation': 'UNABLE'}, SAVE], 0, 1),
 		('no_effect', [SAVE, PREVIEW, SAVE], 2, 2),
 		('repeated_action', [SAVE, SAVE, PREVIEW, SAVE, PREVIEW], 3, 4),

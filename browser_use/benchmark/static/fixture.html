@@ -611,7 +611,7 @@
             ? `<canvas class="landscape" style="--sky:${color}" width="600" height="368" aria-hidden="true"></canvas>`
             : `<div class="landscape" style="--sky:${color}"></div>`;
           card.innerHTML = `${illustration}
-            <div class="card-body"><h2>Stay</h2><p>2 guests</p><button type="button">View stay</button></div>`;
+            <div class="card-body"><button type="button">View stay</button></div>`;
           if (plain) {
             const drawing = card.querySelector("canvas").getContext("2d");
             drawing.fillStyle = "#1b2922";

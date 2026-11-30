@@ -87,7 +87,9 @@ def test_only_adjacent_empty_subgoals_count():
 	assert not _is_repeated_empty([a, a], 'A')
 
 
-@pytest.mark.parametrize(('filler_count', 'operation'), [(30, 'CLICK'), (215, 'CLICK'), (619, 'CLICK'), (619, 'TYPE_TEXT')])
+@pytest.mark.parametrize(
+	('filler_count', 'operation'), [(30, 'CLICK'), (215, 'CLICK'), (402, 'TYPE_TEXT'), (619, 'CLICK'), (619, 'TYPE_TEXT')]
+)
 async def test_dense_inbox_keeps_compose_and_search(jev_browser, httpserver, tmp_path, filler_count, operation):
 	filler = ''.join(
 		f'<button style="height:22px;overflow:hidden;white-space:nowrap">邮件 {i}</button>' for i in range(filler_count)
@@ -212,6 +214,26 @@ async def test_replacing_empty_editor_preserves_managed_nodes(jev_browser, https
 	assert await browser_eval(jev_browser, 'editor.querySelector("[data-editor-block]").innerText') == 'hello'
 
 
+async def test_input_does_not_emit_blur_until_the_browser_changes_focus(jev_browser, httpserver):
+	url = serve_page(
+		httpserver,
+		'/inline-search',
+		'<input id="query" onblur="window.closedByBlur=true" '
+		'onkeydown="if (event.key===\'Enter\' && !window.closedByBlur) out.value=this.value">'
+		'<input id="other"><output id="out"></output>',
+	)
+	await jev_browser.navigate_to(url)
+	summary = await jev_browser.get_browser_state_summary(include_screenshot=False)
+	node = next(n for n in summary.dom_state.selector_map.values() if n.attributes.get('id') == 'query')
+	event = jev_browser.event_bus.dispatch(TypeTextEvent(node=node, text='会议', clear=True))
+	await event.event_result(raise_if_any=True, raise_if_none=False)
+	assert await browser_eval(jev_browser, '[document.activeElement===query, Boolean(window.closedByBlur)]') == [True, False]
+	agent = Agent(task='Submit an inline search', llm=create_mock_llm(), browser_session=jev_browser)
+	result = await agent.multi_act([agent.ActionModel.model_validate({'send_keys': {'keys': 'Enter'}})])
+	assert not result[-1].error and await browser_eval(jev_browser, 'out.value') == '会议'
+	assert await browser_eval(jev_browser, 'other.focus(); Boolean(window.closedByBlur)') is True
+
+
 async def test_append_does_not_fall_back_to_focused_field(jev_browser, httpserver, monkeypatch):
 	from browser_use.browser.watchdogs.default_action_watchdog import DefaultActionWatchdog
 
@@ -252,9 +274,9 @@ async def test_jev_reobserves_when_categories_load_during_native_capture(jev_bro
 			answer_llm=create_mock_llm(['{"text":"Beauty selected"}']),
 		),
 	)
+	capture = jev_browser.get_browser_state_summary
 	executor = agent._jev
 	assert executor is not None
-	capture = jev_browser.get_browser_state_summary
 	switched = False
 
 	async def change_during_capture(**kwargs):
@@ -455,6 +477,7 @@ async def start_stage(
 	body=None,
 	requires=False,
 	screenshot_policy: Literal['off', 'always', 'smart'] = 'off',
+	min_operation_probability=0.8,
 	min_read_operation_probability=0.6,
 	screenshot_fields=None,
 	save_conversation_path=None,
@@ -475,6 +498,7 @@ async def start_stage(
 		trace_path=tmp_path / 'trace.jsonl',
 		max_candidates=max_candidates,
 		screenshot_policy=screenshot_policy,
+		min_operation_probability=min_operation_probability,
 		min_read_operation_probability=min_read_operation_probability,
 		checks=checks or JevChecks(),
 	)
@@ -678,26 +702,28 @@ async def test_page_scroll_after_root_locks_counts_no_effect_and_hands_back(jev_
 
 
 @pytest.mark.parametrize(
-	('operation', 'threshold', 'execute'), [('SCROLL_DOWN', 0.6, True), ('CLICK', 0.6, False), ('SCROLL_DOWN', 0.8, False)]
+	('operation', 'threshold', 'operation_floor', 'execute'),
+	[
+		('SCROLL_DOWN', 0.6, 0.8, True),
+		('CLICK', 0.6, 0.8, False),
+		('SCROLL_DOWN', 0.8, 0.8, False),
+		('SCROLL_DOWN', 0.8, 0, True),
+	],
 )
 async def test_read_threshold_only_changes_selected_read_operations(
-	operation, threshold, execute, jev_browser, httpserver, tmp_path
+	operation, threshold, operation_floor, execute, jev_browser, httpserver, tmp_path
 ):
-	FakeJev(
-		httpserver,
-		[
-			{
-				'operation': operation,
-				'target': 'the whole page' if operation == 'SCROLL_DOWN' else 'Plain',
-				'operation_probs': {operation: 0.72, 'WAIT': 0.28},
-			},
-			{'operation': 'STEP_DONE'},
-		],
-	)
+	vote = {
+		'operation': operation,
+		'target': 'the whole page' if operation == 'SCROLL_DOWN' else 'Plain',
+		'operation_probs': {operation: 0.72, 'WAIT': 0.28},
+	}
+	fake = FakeJev(httpserver, [vote, {'operation': 'STEP_DONE'} if execute else vote])
 	agent, executor, _ = await start_stage(
 		jev_browser,
 		httpserver,
 		tmp_path,
+		min_operation_probability=operation_floor,
 		min_read_operation_probability=threshold,
 		body='<main style="height:220vh"><button>Plain</button></main>',
 	)
@@ -716,9 +742,10 @@ async def test_read_threshold_only_changes_selected_read_operations(
 			assert handback is not None and handback.reason == 'low_confidence'
 		events = _events(tmp_path / 'trace.jsonl')
 		assert next(r for r in events if r['event'] == 'run_config')['min_read_operation_probability'] == threshold
-		assert next(r for r in events if r['event'] == 'system1_decision')['read_operation_probability'] == (
-			0.72 if operation == 'SCROLL_DOWN' else None
-		)
+		decisions = [r for r in events if r['event'] == 'system1_decision']
+		assert decisions[0]['read_operation_probability'] == (0.72 if operation == 'SCROLL_DOWN' else None)
+		assert [r['outcome'] for r in decisions] == (['execute', 'handback'] if execute else ['recheck', 'recheck_unresolved'])
+		assert not fake.errors
 	finally:
 		await close_driver(agent)
 
@@ -791,7 +818,8 @@ async def test_planner_image_request_uses_candidate_budget(jev_browser, httpserv
 async def test_low_confidence_request_uses_only_policy_image(
 	policy, declared, disabled, expected_vision, jev_browser, httpserver, tmp_path
 ):
-	fake = _VisionJev(httpserver, [LOW_CLICK])
+	# PR #5 rechecks a low-confidence text decision once; requests that carry an image are not rechecked.
+	fake = _VisionJev(httpserver, [LOW_CLICK] if expected_vision else [LOW_CLICK, LOW_CLICK])
 	agent, executor, _ = await start_stage(
 		jev_browser,
 		httpserver,
@@ -805,8 +833,8 @@ async def test_low_confidence_request_uses_only_policy_image(
 			executor._disable_vision(run, 415)
 		await routed(agent)
 		assert run.handback and run.handback.reason == 'low_confidence'
-		assert len(fake.requests) == 1 and not fake.errors
-		assert all(('assets' in packet) is expected_vision for packet in fake.requests)
+		assert [bool(request.get('assets')) for request in fake.requests] == ([True] if expected_vision else [False, False])
+		assert run.decisions == 1 and not fake.errors
 	finally:
 		await close_driver(agent)
 
@@ -1419,6 +1447,400 @@ async def test_handbacks_use_actual_page_and_results(case, steps, limit, expecte
 			assert len(e.runs[-1].executed_actions) == 4
 		elif case == 'confidence':
 			assert await browser_eval(jev_browser, 'document.querySelector("output").textContent') == 'Default'
+	finally:
+		await close_driver(agent)
+
+
+@pytest.mark.parametrize(
+	('votes', 'expected'),
+	[
+		({'SCROLL_DOWN': 0.40, 'COLLECT': 0.37, 'WAIT': 0.01, 'UNABLE': 0.22}, 'scroll'),
+		({'SCROLL_DOWN': 0.71, 'COLLECT': 0.01, 'CLICK': 0.01, 'WAIT': 0.15, 'UNABLE': 0.12}, 'scroll'),
+		({'SCROLL_DOWN': 0.40, 'COLLECT': 0.33, 'WAIT': 0.01, 'UNABLE': 0.26}, 'unable_probability'),
+		({'SCROLL_DOWN': 0.34, 'COLLECT': 0.10, 'CLICK': 0.31, 'WAIT': 0.09, 'UNABLE': 0.16}, 'low_confidence'),
+	],
+)
+async def test_read_confidence_distinguishes_abstention_from_other_actions(jev_browser, httpserver, tmp_path, votes, expected):
+	step = {'operation': 'SCROLL_DOWN', 'target': 'whole page', 'operation_probs': votes}
+	fake = FakeJev(httpserver, [step, step])
+	agent, executor, _ = await start_stage(
+		jev_browser, httpserver, tmp_path, body='<button>Details</button><main style="height:300vh">Article</main>'
+	)
+	try:
+		response = await routed(agent)
+		assert not fake.errors
+		if expected == 'scroll':
+			assert response.model_output is not None and len(fake.requests) == 1
+			assert await browser_eval(jev_browser, 'scrollY') > 0
+			row = next(r for r in _events(tmp_path / 'trace.jsonl') if r['event'] == 'system1_decision')
+			assert row['read_operation_probability'] == pytest.approx(votes['SCROLL_DOWN'] + votes['COLLECT'])
+			assert row['operation_score'] >= 0.8
+		else:
+			handback = executor.runs[-1].handback
+			assert response.model_output is None and handback is not None and handback.reason == expected
+			assert executor.task_actions == []
+			if expected == 'unable_probability':
+				assert len(fake.requests) == 1
+	finally:
+		await close_driver(agent)
+
+
+async def test_low_confidence_gets_one_recheck_before_handback(jev_browser, httpserver, tmp_path):
+	fake = FakeJev(
+		httpserver,
+		[
+			{'operation': 'CLICK', 'target': 'Enable', 'p': 0.55, 'target_p': 0.95},
+			{'operation': 'CLICK', 'target': 'Enable', 'p': 0.95},
+		],
+	)
+	agent, executor, _ = await start_stage(jev_browser, httpserver, tmp_path)
+	try:
+		assert (await routed(agent)).model_output is not None
+		assert len(fake.requests) == 2 and not fake.errors
+		assert (
+			fake.requests[0]['questions']['click_target']['criteria'] == fake.requests[1]['questions']['click_target']['criteria']
+		)
+		assert await browser_eval(jev_browser, 'document.querySelector("output").textContent') == 'Enabled'
+		assert len(executor.runs[-1].executed_actions) == 1
+	finally:
+		await close_driver(agent)
+
+
+@pytest.mark.parametrize('abstain', [False, True])
+async def test_confident_click_operation_checks_the_ambiguous_target_again(jev_browser, httpserver, tmp_path, abstain):
+	fake = FakeJev(
+		httpserver,
+		[
+			{'operation': 'CLICK', 'target': 'Enable', 'target_p': 0.6},
+			{'operation': 'CLICK', 'target': 'None of these targets is supported' if abstain else 'Enable'},
+		],
+	)
+	agent, executor, _ = await start_stage(jev_browser, httpserver, tmp_path)
+	try:
+		result = await routed(agent)
+		assert not fake.errors and len(fake.requests) == 2
+		review = fake.requests[1]['questions']['click_target']
+		assert review['criteria']['__no_grounded_target__'] == 'None of these targets is supported'
+		assert (result.model_output is not None) is not abstain
+		assert await browser_eval(jev_browser, 'document.querySelector("output").textContent') == (
+			'Default' if abstain else 'Enabled'
+		)
+	finally:
+		await close_driver(agent)
+
+
+@pytest.mark.parametrize('separate', [False, True])
+async def test_click_review_groups_only_the_same_native_pointer_event(jev_browser, httpserver, tmp_path, monkeypatch, separate):
+	from browser_use.agent.jev import state
+
+	monkeypatch.setattr(state, '_drop_click_wrappers', lambda clicks, _nodes: clicks)
+	step = {'operation': 'CLICK', 'target': {'contains_same_label': 'true'}}
+	fake = FakeJev(httpserver, [{**step, 'target_p': 0.55}, step])
+	width = '50%' if separate else '100%'
+	agent, executor, _ = await start_stage(
+		jev_browser,
+		httpserver,
+		tmp_path,
+		body='<style>.control{cursor:pointer;width:280px;height:32px}.caption{display:block;height:32px}</style>'
+		'<div class="control" onclick="out.value+=\'Clicked\'">'
+		f'<span class="caption" style="width:{width}">Open</span></div><output id="out"></output>',
+	)
+	try:
+		assert (await routed(agent)).model_output is not None and not fake.errors
+		before, review = (request['questions']['click_target']['criteria'] for request in fake.requests)
+		count = lambda choices: sum(isinstance(c, dict) and '"Open"' in c['element'] for c in choices.values())
+		assert count(before) == 2 and count(review) == (2 if separate else 1)
+		assert await browser_eval(jev_browser, 'out.value') == 'Clicked'
+		assert len(executor.task_actions) == 1
+	finally:
+		await close_driver(agent)
+
+
+async def test_reviewed_click_is_discarded_if_point_moves_before_dispatch(jev_browser, httpserver, tmp_path):
+	step = {'operation': 'CLICK', 'target': 'Enable'}
+	FakeJev(httpserver, [{**step, 'target_p': 0.6}, step])
+	agent, executor, _ = await start_stage(jev_browser, httpserver, tmp_path)
+	try:
+		decision = await routed(agent, execute=False)
+		assert decision.model_output is not None and executor.has_reviewed_click()
+		await browser_eval(jev_browser, 'document.querySelector("button").style.marginTop="50px"')
+		agent.state.last_model_output = decision.model_output
+		await agent._execute_actions()
+		assert agent.state.last_result
+		error = agent.state.last_result[-1].error
+		assert error and 'reviewed click target changed' in error
+		assert executor.task_actions[-1].status == 'discarded'
+		assert await browser_eval(jev_browser, 'document.querySelector("output").textContent') == 'Default'
+	finally:
+		await close_driver(agent)
+
+
+@pytest.mark.parametrize('answer', ['container', 'unknown', 'outside'])
+async def test_planner_resolves_a_persisting_control_label_split(jev_browser, httpserver, tmp_path, monkeypatch, answer):
+	from browser_use.agent.jev import state
+	from browser_use.agent.jev.helpers import ClickTargetReply
+
+	monkeypatch.setattr(state, '_drop_click_wrappers', lambda clicks, _nodes: clicks)
+	step = {'operation': 'CLICK', 'target': {'contains_same_label': 'true'}, 'target_p': 0.55}
+	fake = FakeJev(httpserver, [step, step])
+	url = '<style>.control{cursor:pointer;width:280px;height:32px}.caption{display:block;width:50%;height:32px}</style>'
+	agent, executor, _ = await start_stage(
+		jev_browser,
+		httpserver,
+		tmp_path,
+		body=url + '<div class="control" onclick="out.value+=\'Opened\'"><span class="caption">Open</span></div>'
+		'<output id="out"></output>',
+	)
+	chosen = []
+
+	async def resolve(_goal, _run, _obs, candidates):
+		key = next(k for k, c in candidates.items() if c.get('context', {}).get('contains_same_label'))
+		chosen.append(key)
+		return ClickTargetReply(
+			key={'container': key, 'unknown': None, 'outside': 'not-a-candidate'}[answer], reason='Observed menu container'
+		)
+
+	try:
+		monkeypatch.setattr(executor.helpers, 'review_click_target', resolve)
+		response = await routed(agent, execute=False)
+		assert chosen and len(chosen) == 1 and not fake.errors
+		assert (response.model_output is not None) == (answer == 'container')
+		assert executor.planner_reviewed_click_key() == (chosen[0] if response.model_output is not None else None)
+		if response.model_output is not None:
+			agent.state.last_model_output = response.model_output
+			await agent._execute_actions()
+		assert await browser_eval(jev_browser, 'out.value') == ('Opened' if answer == 'container' else '')
+	finally:
+		await close_driver(agent)
+
+
+async def test_workbench_waits_for_a_live_delayed_body(jev_browser, httpserver):
+	from browser_use.benchmark.engine import _BoundBrowser
+
+	await jev_browser.navigate_to(serve_page(httpserver, '/body-replaced', '<main>Original document</main>'))
+	bound = _BoundBrowser(None)
+	bound.native = jev_browser
+	target = await bound.bind()
+	await browser_eval(
+		jev_browser,
+		'(function(){const body=document.body;body.remove(); setTimeout(()=>document.documentElement.append(body),180);})()',
+	)
+	first = await bound.send('Runtime.evaluate', {'expression': 'document.body === null', 'returnByValue': True})
+	assert first['result']['value'] is True
+	assert 'Original document' in (await bound._read_page(target))['text']
+
+
+@pytest.mark.parametrize(('target_probability', 'expected'), [(0.55, ''), (0.95, 'Quarterly update')])
+async def test_same_label_does_not_merge_different_item_actions(jev_browser, httpserver, tmp_path, target_probability, expected):
+	step = {'operation': 'CLICK', 'target': {'nearby_text': 'Quarterly update'}, 'target_p': target_probability}
+	fake = FakeJev(httpserver, [step, step])
+	cards = ''.join(
+		f'<div><h2>{title}</h2><div><button onclick="out.value=\'{title}\'">Expand</button></div></div>'
+		for title in ('Weekly review', 'Quarterly update')
+	)
+	agent, executor, _ = await start_stage(jev_browser, httpserver, tmp_path, body=f'<main>{cards}</main><output id="out">')
+	try:
+		result = await routed(agent)
+		assert not fake.errors
+		assert (result.model_output is not None) == bool(expected)
+		assert await browser_eval(jev_browser, 'document.querySelector("output").value') == expected
+		if not expected:
+			handback = executor.runs[-1].handback
+			assert handback is not None and handback.reason == 'low_confidence'
+			assert executor.task_actions == []
+	finally:
+		await close_driver(agent)
+
+
+@pytest.mark.parametrize('case', ['same', 'different', 'uncertain_focus', 'unexpected_newline'])
+async def test_typing_may_include_votes_for_focusing_the_same_field(jev_browser, httpserver, tmp_path, monkeypatch, case):
+	step = {
+		'operation': 'TYPE_TEXT',
+		'operation_probs': {'TYPE_TEXT': 0.71, 'CLICK': 0.28, 'WAIT': 0.01},
+		'target': 'Query',
+		'target_p': 1.0,
+		'focus_target': 'Other' if case == 'different' else 'Query',
+		'focus_target_p': 0.6 if case == 'uncertain_focus' else 0.85,
+	}
+	fake = FakeJev(httpserver, [step, step])
+	agent, executor, _ = await start_stage(
+		jev_browser, httpserver, tmp_path, body='<input id="query" aria-label="Query"><button>Other</button>'
+	)
+
+	async def provide_text(*_args):
+		return 'keyword\n' if case == 'unexpected_newline' else 'keyword'
+
+	try:
+		run = executor.active_run
+		assert run is not None
+		run.params.inputs = 'keyword'
+		monkeypatch.setattr(executor.helpers, 'text', provide_text)
+		result = await routed(agent)
+		assert not fake.errors
+		if case == 'same':
+			assert result.model_output is not None and len(fake.requests) == 1
+			assert await browser_eval(jev_browser, 'document.querySelector("#query").value') == 'keyword'
+		else:
+			handback = executor.runs[-1].handback
+			assert result.model_output is None and handback is not None and handback.reason == 'low_confidence'
+			assert executor.task_actions == []
+	finally:
+		await close_driver(agent)
+
+
+@pytest.mark.parametrize('change', ['none', 'focus', 'node', 'after_prediction'])
+async def test_enter_handoff_preserves_only_the_verified_typed_field(jev_browser, httpserver, tmp_path, monkeypatch, change):
+	steps = [
+		{'operation': 'TYPE_TEXT', 'target': 'Query'},
+		{'operation': 'UNABLE'},
+		{'operation': 'PRESS_ENTER' if change in ('none', 'after_prediction') else 'UNABLE'},
+	]
+	fake = FakeJev(httpserver, steps)
+	agent, executor, params = await start_stage(
+		jev_browser,
+		httpserver,
+		tmp_path,
+		body='<form onsubmit="event.preventDefault(); document.querySelector(\'output\').value=query.value">'
+		'<input id="query" aria-label="Query"><input id="other" aria-label="Other">'
+		'<button type="submit">Search</button><output></output></form>',
+	)
+
+	async def provide_text(*_args):
+		return 'keyword'
+
+	try:
+		monkeypatch.setattr(executor.helpers, 'text', provide_text)
+		assert (await routed(agent)).model_output is not None
+		assert (await routed(agent)).model_output is None
+		next_stage = params.model_copy(update={'objective': 'Submit the query', 'may_submit': True})
+		assert not (await executor.delegate(next_stage, jev_browser)).error
+		if change == 'focus':
+			await browser_eval(jev_browser, 'other.focus()')
+		elif change == 'node':
+			await browser_eval(jev_browser, 'query.replaceWith(query.cloneNode()); query.focus()')
+		result = await routed(agent, execute=change != 'after_prediction')
+		if change == 'after_prediction':
+			await browser_eval(jev_browser, 'other.focus()')
+			agent.state.last_model_output = result.model_output
+			await agent._execute_actions()
+			assert agent.state.last_result
+			error = agent.state.last_result[0].error
+			assert error and 'focus' in error.lower()
+		choice = fake.requests[-1]['questions']['operation']['criteria']
+		assert ('PRESS_ENTER' in choice) == (change in ('none', 'after_prediction'))
+		assert not fake.errors
+		assert await browser_eval(jev_browser, 'document.querySelector("output").value') == (
+			'keyword' if change == 'none' else ''
+		)
+	finally:
+		await close_driver(agent)
+
+
+async def test_uncertain_navigation_gives_planner_both_observed_links(jev_browser, httpserver, tmp_path):
+	step = {'operation': 'CLICK', 'target': {'nearby_text': 'Documentation'}, 'target_p': 0.55}
+	fake = FakeJev(httpserver, [step, step])
+	first = '/topic/' + 'a' * 150
+	second = '/topic/' + 'b' * 150
+	agent, executor, _ = await start_stage(
+		jev_browser,
+		httpserver,
+		tmp_path,
+		body=f'<article>Documentation<a href="{first}">Topic</a></article>'
+		f'<article>Discussion<a href="{second}">Topic</a></article>',
+	)
+	try:
+		result = await routed(agent)
+		assert result.model_output is None and not fake.errors
+		message = '\n'.join(str(item.content) for item in result.context_messages)
+		assert httpserver.url_for(first) in message and httpserver.url_for(second) in message
+		handback = executor.runs[-1].handback
+		assert handback is not None and handback.reason == 'low_confidence'
+		assert executor.task_actions == []
+	finally:
+		await close_driver(agent)
+
+
+@pytest.mark.parametrize('last_probe', ['same', 'new_evidence', 'new_action', 'requires_action'])
+async def test_reworded_probes_must_add_evidence(jev_browser, httpserver, tmp_path, last_probe):
+	last = {
+		'new_action': {'operation': 'CLICK', 'target': 'Details'},
+		'requires_action': {'operation': 'UNABLE'},
+	}.get(last_probe, {'operation': 'STEP_DONE'})
+	fake = FakeJev(httpserver, [{'operation': 'STEP_DONE'}] * 3 + [last])
+	agent, executor, params = await start_stage(
+		jev_browser,
+		httpserver,
+		tmp_path,
+		body="<main>Stable result</main><button onclick=\"document.querySelector('main').textContent='Details'\">Details</button>",
+	)
+	try:
+		for goal in (
+			'Review the result again',
+			'Check this observation from another perspective',
+			'Verify the original data one last time',
+		):
+			assert (await routed(agent)).model_output is None
+			assert not (await executor.delegate(params.model_copy(update={'objective': goal}), jev_browser)).error
+		if last_probe == 'new_evidence':
+			await browser_eval(jev_browser, 'document.querySelector("main").textContent = "Fresh result"')
+		elif last_probe == 'same':
+			await browser_eval(
+				jev_browser, 'const button = document.querySelector("button"); button.replaceWith(button.cloneNode(true))'
+			)
+		elif last_probe == 'requires_action':
+			run = executor.active_run
+			assert run is not None
+			run.params.requires_action = True
+		response = await routed(agent)
+		assert len(fake.requests) == 4
+		should_finish = last_probe in {'same', 'requires_action'}
+		assert executor.finish_only is should_finish
+		assert (agent._planner_output_format() is agent.PlannerDoneAgentOutput) is should_finish
+		assert any('Only the finish action is valid' in str(m.content) for m in response.context_messages) is should_finish
+		if last_probe == 'new_action':
+			assert response.model_output is not None
+			assert await browser_eval(jev_browser, 'document.querySelector("main").textContent') == 'Details'
+		else:
+			assert response.model_output is None
+			handback = executor.runs[-1].handback
+			assert handback is not None and handback.reason == ('verification_stalled' if should_finish else 'step_done')
+	finally:
+		await close_driver(agent)
+
+
+@pytest.mark.parametrize('case', ['still_uncertain', 'stale', 'unauthorized'])
+async def test_confidence_recheck_preserves_execution_guards(jev_browser, httpserver, tmp_path, monkeypatch, case):
+	low = {'operation': 'CLICK', 'target': 'Send', 'p': 0.55, 'target_p': 0.95}
+	fake = FakeJev(httpserver, [low, low] if case == 'still_uncertain' else [low, {'operation': 'CLICK', 'target': 'Send'}])
+	agent, executor, params = await start_stage(
+		jev_browser, httpserver, tmp_path, body='<form><button type="submit">Send</button></form><output></output>'
+	)
+	try:
+		if case == 'unauthorized':
+			run = executor.active_run
+			assert run is not None
+			run.params.may_submit = False
+		if case == 'stale':
+			ask = executor.backend.ask
+
+			async def change_during_recheck(system_state, questions):
+				response = await ask(system_state, questions)
+				if len(fake.requests) == 2:
+					await browser_eval(jev_browser, 'document.querySelector("output").textContent = "Page changed"')
+				return response
+
+			monkeypatch.setattr(executor.backend, 'ask', change_during_recheck)
+		out = await routed(agent)
+		expected = {'still_uncertain': 'low_confidence', 'stale': 'observation_changed', 'unauthorized': 'submit_not_allowed'}
+		handback = executor.runs[-1].handback
+		assert out.model_output is None and handback is not None and handback.reason == expected[case]
+		assert len(fake.requests) == 2
+		assert executor.task_actions == []
+		if case == 'still_uncertain':
+			fake.steps.append(low)
+			assert not (await executor.delegate(params.model_copy(update={'objective': 'Try the form again'}), jev_browser)).error
+			assert (await routed(agent)).model_output is None
+			assert len(fake.requests) == 3 and executor.task_actions == []
 	finally:
 		await close_driver(agent)
 
