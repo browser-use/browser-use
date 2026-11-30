@@ -30,6 +30,7 @@ from browser_use.benchmark.models import (
 )
 from browser_use.benchmark.tasks import CaseProbe
 from browser_use.benchmark.token_usage import aggregate_token_usage, token_usage
+from tests.ci.jev_support import capture_logger
 
 
 def test_attached_isolated_executor_only_accepts_enter():
@@ -248,9 +249,9 @@ def test_workbench_explains_prediction_deadline_before_dispatch(monkeypatch):
 
 
 @pytest.fixture
-def vision_warnings(caplog, monkeypatch):
-	monkeypatch.setattr(logging.getLogger('browser_use'), 'propagate', True)
-	return caplog
+def vision_warnings(caplog):
+	with capture_logger(caplog, 'browser_use.agent.jev.views', logging.WARNING):
+		yield caplog
 
 
 def test_modes_and_model_profiles_are_independent(monkeypatch, tmp_path: Path, vision_warnings):

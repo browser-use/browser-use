@@ -20,7 +20,7 @@ from browser_use.agent.jev.views import ActionRecord, Candidate, DelegateSubgoal
 from browser_use.browser.views import BrowserStateSummary
 from browser_use.dom.views import SerializedDOMState
 from tests.ci.conftest import create_mock_llm
-from tests.ci.jev_support import FakeJev
+from tests.ci.jev_support import FakeJev, capture_logger
 
 FIXTURES = Path(__file__).with_name('fixtures')
 PR5_OFF_REQUEST = FIXTURES / 'jev_off_request_pr5.golden'
@@ -54,10 +54,10 @@ def test_screenshot_configuration():
 
 
 @pytest.mark.parametrize('legacy_value', [True, False])
-def test_legacy_screenshot_setting_is_ignored(legacy_value, caplog, monkeypatch):
-	monkeypatch.setattr(logging.getLogger('browser_use'), 'propagate', True)
+def test_legacy_screenshot_setting_is_ignored(legacy_value, caplog):
 	config = {'screenshot_policy': 'smart', 'vision_escalation': legacy_value}
-	settings = JevSettings.model_validate(config)
+	with capture_logger(caplog, 'browser_use.agent.jev.views', logging.WARNING):
+		settings = JevSettings.model_validate(config)
 	assert settings == JevSettings(screenshot_policy='smart')
 	assert 'vision_escalation' not in settings.model_dump()
 	assert config['vision_escalation'] is legacy_value

@@ -20,7 +20,7 @@ from browser_use.agent.prompts import SystemPrompt
 from browser_use.agent.views import AgentHistoryList, AgentStepInfo
 from browser_use.llm.exceptions import ModelProviderError
 from tests.ci.conftest import create_mock_llm
-from tests.ci.jev_support import FakeJev, serve_page, serve_two_page_site
+from tests.ci.jev_support import FakeJev, capture_logger, serve_page, serve_two_page_site
 from tests.ci.jev_support import jev_browser as _jev_browser_fixture  # noqa: F401
 from tests.ci.jev_support import jev_httpserver as _threaded_server  # noqa: F401
 
@@ -137,10 +137,7 @@ def test_smart_vision_extension_for_all_template_inputs(mode, pr5_planner, caplo
 		},
 		'extend': {'extend_system_message': 'Caller extension.'},
 	}
-	# The Browser Use logger has its own handlers and does not propagate to pytest's root logger.
-	logger = logging.getLogger('browser_use.agent.prompts')
-	logger.addHandler(caplog.handler)
-	try:
+	with capture_logger(caplog, 'browser_use.agent.prompts', logging.WARNING):
 		for variant, kwargs in inputs.items():
 			for policy in ('off', 'always', 'smart'):
 				caplog.clear()
@@ -158,8 +155,6 @@ def test_smart_vision_extension_for_all_template_inputs(mode, pr5_planner, caplo
 					assert text.endswith(suffix)
 					text = text.removesuffix(suffix)
 				assert_pr5_prompt(pr5_planner, f'{mode}/{variant}', text)
-	finally:
-		logger.removeHandler(caplog.handler)
 
 
 @pytest.mark.parametrize('flash,thinking', [(False, True), (False, False), (True, True)])
