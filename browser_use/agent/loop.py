@@ -223,7 +223,13 @@ def _holds_nothing(v: Any) -> bool:
 	if isinstance(v, list):
 		return all(_holds_nothing(x) for x in v)
 	if isinstance(v, str):
-		return not any(char.isalnum() or unicodedata.category(char).startswith('S') for char in v)
+		return not any(
+			char.isalnum()
+			or (
+				not char.isascii() and unicodedata.category(char).startswith('S') and 'ELLIPSIS' not in unicodedata.name(char, '')
+			)
+			for char in v
+		)
 	return v is None
 
 

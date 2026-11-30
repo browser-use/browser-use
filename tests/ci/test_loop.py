@@ -804,16 +804,25 @@ async def test_existing_file_link_and_short_answer_pass(daemon, tmp_path):
 
 
 @pytest.mark.parametrize(
-	'output_type, answer, plain_text',
-	[(str, '✓', True), (str, '€', False), (dict[str, str], {'status': '✓'}, False)],
+	'output_type, answer, plain_text, expected_requests',
+	[
+		(str, '✓', True, 1),
+		(str, '€', False, 1),
+		(dict[str, str], {'status': '✓'}, False, 1),
+		(str, '~~~', True, 2),
+		(str, '===', False, 2),
+		(str, '|||', False, 2),
+		(str, '⋯', False, 2),
+		(dict[str, str], {'status': '⋯'}, False, 2),
+	],
 )
-async def test_a_symbol_only_result_is_delivered_without_a_repair(tmp_path, output_type, answer, plain_text):
+async def test_delivery_distinguishes_symbols_from_placeholders(tmp_path, output_type, answer, plain_text, expected_requests):
 	reply = answer if plain_text else ('finish', {'result': answer, 'success': True})
 	model, seen = script(reply, reply)
 	result = await run(
 		build_agent(model, output_type=output_type), 'Read the displayed symbol', Session(repl=FakeRepl(tmp_path)), 'function:x'
 	)
-	assert (result.status, result.output, len(seen)) == ('completed', answer, 1)
+	assert (result.status, result.output, len(seen)) == ('completed', answer, expected_requests)
 
 
 async def test_partial_result_is_accepted_without_a_continue_turn(daemon, tmp_path):
