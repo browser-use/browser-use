@@ -1153,6 +1153,27 @@ async def test_secrets_in_the_task_never_reach_the_model(fake_browser, tmp_path)
 	assert 'The password is <secret:pw>.' in str(seen[0])
 
 
+async def test_follow_up_during_browser_start_runs_after_the_current_task(fake_browser, tmp_path, monkeypatch):
+	from pydantic_ai.messages import UserPromptPart
+
+	model, seen = script('first answer', 'second answer')
+	agent = Agent('First task', model, browser=Browser(local=True), workspace=tmp_path)
+	start = Browser.start
+
+	async def start_with_follow_up(browser):
+		agent.add_new_task('Second task')
+		return await start(browser)
+
+	with monkeypatch.context() as patch:
+		patch.setattr(Browser, 'start', start_with_follow_up)
+		assert (await agent.run()).final_result() == 'first answer'
+	assert (await agent.run()).final_result() == 'second answer'
+	assert [[p.content for m in messages for p in m.parts if isinstance(p, UserPromptPart)] for messages in seen] == [
+		['First task'],
+		['First task', 'Second task'],
+	]
+
+
 async def test_overlapping_runs_on_one_agent_are_rejected(fake_browser, tmp_path):
 	"""Roast r3-6: two concurrent run() calls on one Agent each created a REPL (one never closed) and either could
 	stop the other's browser."""

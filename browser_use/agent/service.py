@@ -341,6 +341,7 @@ class Agent:
 		self._history: list[ModelMessage] | None = None
 		self._compacted: dict[str, Any] = {}  # the last run's checkpoint (Compaction): a follow-up keeps sending it
 		self._continue = False
+		self._pending_task: str | None = None
 		self._runner: asyncio.Runner | None = None  # run_sync's event loop, kept while the REPL lives
 		self._running = False
 		self._custom_workspace = workspace is not None
@@ -367,6 +368,9 @@ class Agent:
 	def add_new_task(self, task: str) -> None:
 		"""The next run() continues this conversation with a new task."""
 		_check_task_arg(task)
+		if self._running:
+			self._pending_task = task
+			return
 		self.task, self._continue = task, True
 		self._tasks.append(task)
 
@@ -471,6 +475,9 @@ class Agent:
 			return await self._run(max_steps, timeout)
 		finally:
 			self._running, self.browser._user = False, None
+			if self._pending_task is not None:
+				self.add_new_task(self._pending_task)
+				self._pending_task = None
 
 	async def _run(self, max_steps: int, timeout: float) -> AgentHistoryList:
 		self._check_task()
