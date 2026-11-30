@@ -437,6 +437,12 @@ def test_cli_fails_closed_for_a_name_that_ran_a_cloud_browser(cli_env):
 	assert result.returncode == 1
 	assert f'Cloud browser {name!r} has ended' in result.stderr, result.stderr
 
+	# browser-harness 0.1.15 without BU_CDP_URL renamed BU_NAME to default, which ran on a local browser
+	home = cli_env['BH_RUNTIME_DIR']  # an empty home, so a regression finds no Chrome profile of the developer
+	local = {'BH_RUNTIME_DIR': home, 'BH_RUNTIME_DIR_SHARED': '1', 'HOME': home, 'USERPROFILE': home, 'LOCALAPPDATA': home}
+	result = _cli(stdin='print(NAME)\n', env={**local, 'BU_NAME': name})
+	assert result.returncode == 1 and f'Cloud browser {name!r} has ended' in result.stderr, (result.stdout, result.stderr)
+
 	reload = _cli('--reload', stdin='', env={**cli_env, 'BU_NAME': name})  # on purpose: the name may go local again
 	assert reload.returncode == 0 and not marker.exists(), reload.stderr
 
@@ -1075,7 +1081,10 @@ def test_cli_mcp_on_a_headless_box_opens_a_page_in_its_own_chromium(chrome_binar
 		out, failed = mcp._execute(
 			'new_tab("data:text/html,<title>own page</title>"); wait_for_load(); print(page_info()["title"])'
 		)
-		assert not failed and out == 'own page\n' and 'own Chromium' in (mcp._note or ''), (out, mcp._note)
+		# browser-harness 0.1.14's new_tab() prints its tab id for CLI agents, which see only stdout (kept here)
+		opened, title = out.splitlines()
+		assert not failed and opened.startswith('new_tab: ') and title == 'own page', (out, mcp._note)
+		assert 'own Chromium' in (mcp._note or ''), mcp._note
 	finally:
 		if mcp._browser is not None:
 			import asyncio
@@ -1286,3 +1295,25 @@ def test_mcp_http_get_is_plain_http_from_this_machine_even_with_a_key(monkeypatc
 	finally:
 		server.shutdown()
 	assert seen == ['Bearer t', 'Bearer t']
+
+
+def test_harness_runs_under_this_clis_name_where_it_has_the_name_hook():
+	"""bridge: browser-harness 0.1.14's run.main(prog=...) names browser-use in its help, usage and hints; 0.1.13's
+	main() takes no argument and must not get one (the regex rebrand covers it there)."""
+	from browser_use import cli
+
+	calls = []
+
+	class Hooked:
+		@staticmethod
+		def main(prog=None):
+			calls.append(prog)
+
+	class Old:
+		@staticmethod
+		def main():
+			calls.append('no hook')
+
+	cli._harness_main(Hooked)
+	cli._harness_main(Old)
+	assert calls == ['browser-use', 'no hook']

@@ -103,6 +103,14 @@ def as_browser_use_skill(text: str) -> str:
 	body = body.replace('# browser-harness', '# Browser Use', 1).replace('# Browser Harness', '# Browser Use', 1)
 	# browser-harness's install.md installs and runs `browser-harness`, which `uv tool install browser-use` does not provide
 	body = body.replace(HARNESS_INSTALL_LINK, SETUP_HELP)
+	# The browser-use CLI keeps one daemon per BU_NAME (cli.main sets BH_NAMED_LOCAL_DAEMON)
+	body = body.replace(
+		'A `BU_NAME` with no browser of its own is treated as `BH_OWNER` on the shared local daemon (own tabs, no extra '
+		'Allow); `BH_NAMED_LOCAL_DAEMON=1` forces a separate connection, which makes Chrome ask to Allow again.',
+		'Each `BU_NAME` is its own daemon and connection, so Chrome asks to Allow again for each name.',
+	)
+	# The installed skill is SKILL.md alone, so the setup files exist only at the repository URL
+	body = body.replace('They sit next to this file in `interaction-skills/` and at', 'They are at')
 	# Rebrand every mention except repo URLs (github.com/browser-use/browser-harness/...)
 	body = re.sub(r'(?<!/)browser-harness', 'browser-use', body)
 	body = body.replace('Browser Harness', 'Browser Use')

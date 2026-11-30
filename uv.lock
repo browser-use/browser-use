@@ -12,7 +12,7 @@ resolution-markers = [
 exclude-newer = "2026-11-09T09:48:30Z"
 
 [options.exclude-newer-package]
-browser-harness = "2026-11-30T07:00:00Z"
+browser-harness = "2026-11-25T12:00:00Z"
 
 [[package]]
 name = "annotated-types"
@@ -66,7 +66,7 @@ wheels = [
 
 [[package]]
 name = "browser-harness"
-version = "0.1.13.1"
+version = "0.1.15"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "cdp-use" },
@@ -74,14 +74,14 @@ dependencies = [
     { name = "pillow" },
     { name = "websockets" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/57/52/b1deb060987c5cda629e011c707e977f9e31f7faa9fd8507f03b812193b3/browser_harness-0.1.13.1.tar.gz", hash = "sha256:849345a60a086520492bb531d4cbe3d4621a249cf40a306cc9b6e8eb199ce2f9", size = 114908, upload-time = "2026-11-30T06:54:15.427Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/b8/cb/507a8523a9d86d2bbe759962354916cffaa779b7e5337b27f3d93da475b4/browser_harness-0.1.15.tar.gz", hash = "sha256:790d29db12fd84c3eb7d76531385806987fee6bace74a18c3e21ae6f5cdc9a99", size = 150008, upload-time = "2026-11-25T11:56:51.947Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/77/bf/afe533b3683a5f7dce7c311e8d07f7db783c614c21f9c6b4ed6715979fc4/browser_harness-0.1.13.1-py3-none-any.whl", hash = "sha256:f4028ddf1f8e579a37113a6c1d09b1371fbf0258f0cd7d0f9777dfea45816587", size = 121152, upload-time = "2026-11-30T06:54:14.01Z" },
+    { url = "https://files.pythonhosted.org/packages/a6/f4/c9a43db589c78f667e3d858289f8bc2397cf420736c26963c318d12e1de4/browser_harness-0.1.15-py3-none-any.whl", hash = "sha256:a0d7e2913101278abe6cd7b416d6c84b3d9dd8d65dbb37cc9e7cd23af38d9b5e", size = 154972, upload-time = "2026-11-25T11:56:50.824Z" },
 ]
 
 [[package]]
 name = "browser-use"
-version = "1.0.10"
+version = "1.0.11"
 source = { editable = "." }
 dependencies = [
     { name = "browser-harness" },
@@ -112,7 +112,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "browser-harness", specifier = "==0.1.13.1" },
+    { name = "browser-harness", specifier = "==0.1.15" },
     { name = "browser-use", extras = ["anthropic", "google"], marker = "extra == 'all'" },
     { name = "genai-prices", specifier = "==0.2.1" },
     { name = "google-genai", specifier = "==2.34.0" },

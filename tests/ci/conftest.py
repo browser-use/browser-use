@@ -30,6 +30,9 @@ os.environ['BROWSER_USE_AUTO_LOGIN'] = '0'
 # Which login a missing key starts (browser or device code) never depends on how the developer reached this machine.
 for _ssh in ('SSH_CONNECTION', 'SSH_TTY', 'SSH_CLIENT'):
 	os.environ.pop(_ssh, None)
+# The browser-harness tab owner never depends on the coding agent that runs the suite.
+for _session in ('BH_OWNER', 'CLAUDE_CODE_SESSION_ID', 'CODEX_THREAD_ID', 'CLAUDE_CODE_CHILD_SESSION'):
+	os.environ.pop(_session, None)
 # browser-harness's telemetry.json (`browser-use telemetry disable`) turns the library's events off: never the developer's.
 os.environ['BH_CONFIG_DIR'] = str(Path(tempfile.gettempdir()) / 'browser-use-tests-no-bh-config')
 

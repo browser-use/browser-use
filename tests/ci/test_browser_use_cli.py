@@ -364,7 +364,7 @@ def test_piped_http_get_fetches_from_this_machine_with_a_key_set(monkeypatch):
 	import threading
 
 	import fetch_use
-	from browser_harness import run
+	from browser_harness import helpers, run
 
 	from browser_use import cli
 
@@ -388,6 +388,7 @@ def test_piped_http_get_fetches_from_this_machine_with_a_key_set(monkeypatch):
 	got = []
 	monkeypatch.setattr(fetch_use, 'fetch_sync', proxied)
 	monkeypatch.setattr(run, 'http_get', run.http_get)  # put back after the test
+	monkeypatch.setattr(helpers, '_proxy_can_reach', lambda url, headers: True)  # as browser-harness sees a public URL
 	# the piped code runs in browser-harness's run module: its names are the module's
 	monkeypatch.setattr(run, 'main', lambda: got.append(vars(run)['http_get'](url, headers={'Authorization': 'Bearer t'})))
 	monkeypatch.setattr(sys, 'argv', ['browser-use'])
@@ -572,6 +573,24 @@ async def test_the_documented_first_example_waits_for_the_new_document(daemon, t
 	finally:
 		server.shutdown()
 	assert not failed and 'late body True' in out, out
+
+
+def test_page_info_wrapper_is_skipped_when_browser_harness_waits_itself(monkeypatch):
+	"""browser-harness >= 0.1.14 waits for <html> in page_info() (PAGE_INFO_ROOT_WAIT_S): no second wait on top."""
+	from browser_harness import helpers
+
+	from browser_use.repl import page_info
+
+	def harness_page_info():
+		return {}
+
+	monkeypatch.setattr(helpers, 'page_info', harness_page_info)
+	monkeypatch.setattr(helpers, 'PAGE_INFO_ROOT_WAIT_S', 5.0, raising=False)
+	page_info.install()
+	assert helpers.page_info is harness_page_info
+	monkeypatch.delattr(helpers, 'PAGE_INFO_ROOT_WAIT_S')  # 0.1.13: wrapped
+	page_info.install()
+	assert helpers.page_info is not harness_page_info and helpers.page_info.__wrapped__ is harness_page_info
 
 
 async def test_page_info_waiting_for_the_document_still_reports_a_dialog(daemon, monkeypatch):
