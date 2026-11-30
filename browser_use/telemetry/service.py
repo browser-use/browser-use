@@ -423,6 +423,10 @@ class ProductTelemetry:
 			self._unmark(job.run_id)
 			return
 		data = self._body([self._event(job)])
+		if not (self.enabled or job.consent):
+			self._pending.pop(job.run_id, None)
+			self._unmark(job.run_id)
+			return
 		ok = self._online() and self._post(data)
 		if not ok and not self._exiting and (self.enabled or job.consent):
 			time.sleep(1)
@@ -430,7 +434,7 @@ class ProductTelemetry:
 		job.sent = ok
 		if ok:
 			self.send_failures = 0
-		else:
+		elif self.enabled or job.consent:
 			self.send_failures += 1
 			# not after the exit sender took it (sent twice); not with usage stats off (its caller says it was not sent)
 			if job.run_id not in self._handed and self.enabled:
