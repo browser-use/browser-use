@@ -97,6 +97,8 @@ def _scrub_harness_telemetry() -> None:
 
 		event = scrub_cli_event(payload, sys.exc_info()[1])  # browser-harness sends while it handles the piped code's error
 		props = event.get('properties') or {}
+		if _legacy_shim is not None:  # a 0.x command run as its shim: counted apart from 1.0 calls (and their exit 2)
+			props = {**props, 'command': f'legacy:{_legacy_shim[0]}', 'shimmed': True, 'legacy_verb': _legacy_shim[1]}
 		product_telemetry().notice = False  # no log line on the CLI's stderr each call (it never had one)
 		product_telemetry().capture_run(Job(str(event.get('event') or 'cli_event'), lambda steps, keys: props))
 
@@ -978,6 +980,7 @@ _LEGACY_HINTS: dict[str, str] = {
 	'daemon': '# the daemon starts automatically on every call; restart it with `browser-use --reload`',
 	'record': '# session recording was removed; use capture_screenshot() per step',
 	'mcp': '# MCP server mode is now the --cli-mcp flag: `browser-use --cli-mcp`',
+	'--connect': '# connecting is automatic — the default flow attaches to your running Chrome',
 	'--session': '# use BU_NAME=<name> as an env var for named cloud daemons; local runs use one default daemon',
 	'--headed': '# local control always attaches to your real, visible Chrome — no flag needed',
 	'--cdp-url': '# use the BU_CDP_URL=<url> env var instead of a flag',
@@ -995,6 +998,192 @@ def _legacy_command(args: list[str]) -> str | None:
 	if first in _LEGACY_HINTS:
 		return first
 	return None
+
+
+# The most-used 0.x commands still run (they were the most common legacy:* buckets in cli_event, and every one exited 2):
+# a stale 0.x skill keeps working, and each call prints the 1.0 Python on stderr. Every other 0.x command keeps the
+# migration message.
+_LEGACY_VALUE_FLAGS = ('--session', '--cdp-url')  # 0.x global flags taking a value; --profile takes one optionally
+_LEGACY_FLAGS = ('--headed', '--json', '--connect', '--profile', *_LEGACY_VALUE_FLAGS)
+_LEGACY_SHIMS: dict[str, str] = {  # verb -> the 1.0 Python it runs, shown on stderr
+	'open': 'new_tab(url); wait_for_load(); print(page_info())',
+	'state': 'print(page_info())',
+	'screenshot': 'print(capture_screenshot(path))',
+	'eval': 'print(js(expression))',
+	'connect': 'print(current_tab()), attaching is automatic',
+	'close': 'browser-use --reload, which stops the daemon and closes its own Chromium or cloud browser',
+}
+_legacy_shim: tuple[str, str | None] | None = None  # (telemetry bucket, verb) while a 0.x command runs as its shim
+
+
+class _LegacyCall:
+	"""A 0.x invocation split into its global flags (applied or ignored here) and the verb with its arguments."""
+
+	def __init__(self, args: list[str]):
+		self.notes: list[str] = []
+		self.flag_names: list[str] = []
+		self.json = False
+		self.error: str | None = None  # the 0.x name whose migration message to print instead
+		rest: list[str] = []
+		i = 0
+		while i < len(args):
+			arg = args[i]
+			name, has_value, value = arg.partition('=')
+			if name not in _LEGACY_FLAGS:
+				rest.append(arg)
+				i += 1
+				continue
+			if name in _LEGACY_VALUE_FLAGS and not has_value:
+				if i + 1 >= len(args) or args[i + 1].startswith('-'):
+					self.error = name
+					break
+				value, i = args[i + 1], i + 1
+			if name in _LEGACY_VALUE_FLAGS and not value:  # `--cdp-url=`
+				self.error = name
+				break
+			if name == '--profile' and not has_value and i + 1 < len(args):
+				nxt = args[i + 1]
+				if not nxt.startswith('-') and nxt not in _LEGACY_HINTS:  # `--profile Work open ...`; bare `--profile open`
+					value, i = nxt, i + 1
+			self._flag(name, value)
+			i += 1
+		if '--connect' in args and not rest and self.error is None:
+			rest = ['connect']  # 0.12's --connect flag: attach to the running Chrome
+		self.verb = rest[0] if rest else None
+		self.args = rest[1:]
+		self.rest = rest
+
+	def _flag(self, name: str, value: str) -> None:
+		import os
+
+		self.flag_names.append(name)
+		if name == '--headed':
+			self.notes.append('--headed ignored: 1.0 drives your visible Chrome, or its own Chromium where none can be used')
+		elif name == '--session':
+			self.notes.append('--session ignored: 1.0 runs one browser per machine, BU_NAME=<name> names a cloud daemon')
+		elif name == '--profile':
+			self.notes.append("--profile ignored: 1.0 drives the Chrome you have open, with that window's profile")
+		elif name == '--json':
+			self.json = True
+		elif name == '--cdp-url':
+			os.environ['BU_CDP_WS' if value.startswith(('ws://', 'wss://')) else 'BU_CDP_URL'] = value
+			self.notes.append('--cdp-url used as BU_CDP_URL: set that env var instead')
+
+
+def _legacy_note(shown: str, did: str, notes: list[str], close: bool = False) -> str:
+	"""The one stderr line a shimmed 0.x call prints: what ran, what was ignored, and the 1.0 way."""
+	extra = ''.join(f'; {n}' for n in notes)
+	then = 'run `browser-use --reload`' if close else "pipe Python: browser-use <<'PY' ... PY (helpers: browser-use skill show)"
+	return f'browser-use: `{shown}` is 0.x syntax: {did}{extra}. In 1.0 {then}'
+
+
+def _legacy_shim_args_error(verb: str, args: list[str]) -> bool:
+	"""True when the 0.x arguments of verb do not fit its shim (the migration message is printed instead)."""
+	positional = [a for a in args if not a.startswith('--')]
+	flags = [a for a in args if a.startswith('--')]
+	allowed = {'screenshot': {'--full'}, 'close': {'--all'}}.get(verb, set())
+	count = {'open': (1, 1), 'eval': (1, 1), 'screenshot': (0, 1)}.get(verb, (0, 0))
+	return bool(set(flags) - allowed) or not count[0] <= len(positional) <= count[1]
+
+
+def _run_legacy(args: list[str], bucket: str) -> tuple[int | None, str]:
+	"""A 0.x command: its shim when it has one (exit 0 on success), else the 0.x migration message and exit 2. A 0.x
+	global flag in front of piped Python or a 1.0 command (`browser-use --headed <<'PY'`) is applied or ignored, then
+	the rest runs. Telemetry keeps command legacy:<bucket> and adds shimmed=True (_scrub_harness_telemetry)."""
+	global _legacy_shim
+
+	call = _LegacyCall(args)
+	command = f'legacy:{bucket}'
+	verb = call.verb
+	removed = bucket if bucket not in _LEGACY_FLAGS and bucket not in _LEGACY_SHIMS else call.error
+	if removed is None and _legacy_command(call.rest) not in (None, *_LEGACY_SHIMS):  # `--session s click 5`
+		removed = _legacy_command(call.rest)
+	if removed is not None:
+		print(_legacy_migration_message(removed), file=sys.stderr)
+		return 2, command
+	if verb in _LEGACY_SHIMS and _legacy_shim_args_error(verb, call.args):
+		print(_legacy_migration_message(verb), file=sys.stderr)
+		return 2, command
+	_legacy_shim = (bucket, verb if verb in _LEGACY_SHIMS else None)
+	shown = ' '.join([*call.flag_names, *([verb] if verb in _LEGACY_SHIMS and verb in args else [])])
+	if verb in _LEGACY_SHIMS:
+		did = f'ran {_LEGACY_SHIMS[verb]}'
+	else:
+		did = f'ran `browser-use {" ".join(call.rest)}`' if call.rest else 'ran the piped Python'
+	print(_legacy_note(shown, did, call.notes, close=verb == 'close'), file=sys.stderr)
+	argv0 = sys.argv[:1] or ['browser-use']
+	if verb == 'close':  # 0.x: close the browser and stop the daemon
+		sys.argv = [*argv0, '--reload']
+		return _dispatch(['--reload'])[0], command
+	if verb not in _LEGACY_SHIMS:  # only 0.x flags: the rest of the call runs as 1.0 runs it
+		sys.argv = [*argv0, *call.rest]
+		result, rest_command = _dispatch(call.rest)
+		return result, (rest_command if call.rest else command)
+	sys.argv = list(argv0)
+	sys.stdin = StringIO(_legacy_shim_code(verb, call.args, call.json))
+	return _dispatch([])[0], command
+
+
+def _legacy_shim_code(verb: str, args: list[str], as_json: bool) -> str:
+	"""The Python a shimmed 0.x command pipes to browser-harness (the daemon is attached before it runs)."""
+	return f'from browser_use.cli import _legacy_shim_run\n_legacy_shim_run(globals(), {verb!r}, {args!r}, {as_json!r})\n'
+
+
+def _legacy_open_tab(ns: dict[str, Any], url: str) -> None:
+	"""0.x `open` navigated its session's tab: the tab an earlier `open` made (recorded next to the daemon's pid file)
+	is navigated again, else a new tab is opened, never one of the user's own tabs."""
+	from browser_harness import _ipc as ipc
+
+	marker = ipc.pid_path(ns.get('NAME') or 'default').with_suffix('.legacy-tab')
+	try:
+		mine = marker.read_text().strip()
+	except OSError:
+		mine = ''
+	try:
+		current = ns['current_tab']().get('targetId')
+	except Exception:  # the attached tab was closed
+		current = None
+	if mine and current == mine:
+		ns['goto_url'](url)
+		return
+	tab = ns['new_tab'](url)
+	with contextlib.suppress(OSError):
+		marker.write_text(str(tab))
+
+
+def _legacy_shim_run(ns: dict[str, Any], verb: str, args: list[str], as_json: bool) -> None:
+	"""A 0.x command, run in the piped code's namespace (the browser-harness helpers). Prints 0.x's `key: value` lines
+	(or with --json its {"success": true, "data": ...})."""
+	import json
+	import os
+
+	positional = [a for a in args if not a.startswith('--')]
+	if verb == 'open':
+		url = positional[0]
+		if '://' not in url and not url.startswith(('about:', 'data:')):
+			url = 'https://' + url  # as 0.x
+		_legacy_open_tab(ns, url)
+		ns['wait_for_load']()
+		info = ns['page_info']()
+		data = {'url': info.get('url', url), 'title': info.get('title', '')} if 'dialog' not in info else info
+	elif verb == 'state':
+		data = ns['page_info']()
+	elif verb == 'screenshot':
+		path = str(Path(positional[0]).expanduser().resolve()) if positional else None
+		saved = ns['capture_screenshot'](path, full='--full' in args)
+		data = {'saved': saved, 'size': os.path.getsize(saved)}
+	elif verb == 'eval':
+		data = {'result': ns['js'](positional[0])}
+	elif verb == 'connect':
+		tab = ns['current_tab']()
+		data = {'status': 'connected', 'url': tab.get('url'), 'title': tab.get('title')}
+	else:
+		raise ValueError(f'no 0.x shim for {verb!r}')
+	if as_json:
+		print(json.dumps({'success': True, 'data': data}, default=str))
+		return
+	for key, value in data.items():
+		print(f'{key}: {value}')
 
 
 CORE_HELPERS = """Core helpers: new_tab(url), goto_url(url), page_info(), capture_screenshot(),
@@ -1193,8 +1382,7 @@ def _dispatch(args: list[str]) -> tuple[int | None, str]:
 
 	legacy = _legacy_command(args)
 	if legacy is not None:
-		print(_legacy_migration_message(legacy), file=sys.stderr)
-		return 2, f'legacy:{legacy}'
+		return _run_legacy(args, legacy)
 
 	from browser_use.browser.browser import require_harness_dirs
 	from browser_use.exceptions import BrowserConfigError
@@ -1283,7 +1471,9 @@ def main() -> int | None:
 	global _delegated_to_harness
 	from browser_use.telemetry.auth_events import set_entry
 
+	global _legacy_shim
 	_delegated_to_harness = False
+	_legacy_shim = None
 	set_entry('cli')  # library_auth entry; --mcp / --cli-mcp name themselves mcp
 	args = sys.argv[1:]
 	start_time = time.monotonic()

@@ -209,6 +209,184 @@ def test_0x_page_commands_name_the_helper_that_replaced_them(capsys):
 		assert f"'{args[0]}' was removed" in err and helper in err, err
 
 
+class _FakeDaemon:
+	"""The browser-harness helpers a shimmed 0.x command calls, recorded instead of driving a browser."""
+
+	def __init__(self, tmp_path):
+		self.calls: list[tuple] = []
+		self.argv: list[list[str]] = []
+		self.tmp_path = tmp_path
+
+	def namespace(self) -> dict:
+		def record(name, result=None):
+			def helper(*args, **kwargs):
+				self.calls.append((name, args, kwargs))
+				return result(*args, **kwargs) if callable(result) else result
+
+			return helper
+
+		def shot(path=None, full=False):
+			path = path or str(self.tmp_path / 'shot.png')
+			Path(path).write_bytes(b'\x89PNG fake')
+			return path
+
+		return {
+			'NAME': 'legacy-shim-test',
+			'new_tab': record('new_tab', 'T1'),
+			'goto_url': record('goto_url', {}),
+			'wait_for_load': record('wait_for_load', True),
+			'current_tab': record('current_tab', {'targetId': 'T0', 'url': 'https://example.com/', 'title': 'Example Domain'}),
+			'page_info': record('page_info', {'url': 'https://example.com/', 'title': 'Example Domain', 'w': 800, 'h': 600}),
+			'capture_screenshot': record('capture_screenshot', shot),
+			'js': record('js', 'Example Domain'),
+		}
+
+	def run(self, code):
+		"""browser_use.cli._run_browser_harness: the piped code runs in the helpers' namespace (run.py's exec)."""
+		self.argv.append(sys.argv[1:])
+		if code is not None:
+			exec(code, self.namespace())
+
+
+@pytest.fixture
+def fake_daemon(monkeypatch, tmp_path):
+	from browser_harness import _ipc
+
+	import browser_use.cli as cli
+
+	daemon = _FakeDaemon(tmp_path)
+	monkeypatch.setattr(cli, '_run_browser_harness', daemon.run)
+	monkeypatch.setattr(_ipc, 'pid_path', lambda name: tmp_path / f'{name}.pid')  # the open-tab marker
+	monkeypatch.setattr(sys, 'argv', ['browser-use'])
+	monkeypatch.setattr(cli, '_legacy_shim', None)
+	for var in ('BU_CDP_URL', 'BU_CDP_WS'):
+		monkeypatch.delenv(var, raising=False)
+	return daemon
+
+
+@pytest.mark.parametrize(
+	'args, helper, helper_args, out',
+	[
+		(
+			['open', 'https://example.com'],
+			'new_tab',
+			('https://example.com',),
+			'url: https://example.com/\ntitle: Example Domain\n',
+		),
+		(['open', 'example.com'], 'new_tab', ('https://example.com',), 'url: https://example.com/\ntitle: Example Domain\n'),
+		(['--headed', 'open', 'https://example.com'], 'new_tab', ('https://example.com',), 'url: https://example.com/'),
+		(['--profile', 'Default', 'open', 'example.com'], 'new_tab', ('https://example.com',), 'title: Example Domain'),
+		(['state'], 'page_info', (), 'url: https://example.com/\ntitle: Example Domain\nw: 800\nh: 600\n'),
+		(['--session', 'work', 'state'], 'page_info', (), 'title: Example Domain'),
+		(['--cdp-url', 'http://127.0.0.1:9222', 'state'], 'page_info', (), 'w: 800'),
+		(['--json', 'state'], 'page_info', (), '{"success": true, "data": {"url": "https://example.com/"'),
+		(['screenshot', 'page.png'], 'capture_screenshot', (), 'saved: '),
+		(['screenshot', '--full'], 'capture_screenshot', (None,), 'size: 9'),
+		(['eval', 'document.title'], 'js', ('document.title',), 'result: Example Domain\n'),
+		(['connect'], 'current_tab', (), 'status: connected\nurl: https://example.com/\ntitle: Example Domain\n'),
+		(['--connect'], 'current_tab', (), 'status: connected'),
+	],
+)
+def test_top_0x_commands_run_as_their_1_0_helpers(fake_daemon, capsys, monkeypatch, tmp_path, args, helper, helper_args, out):
+	"""Every 0.x command exited 2 with a migration text, and a stale 0.x skill burned turns on it. The most-used ones
+	(open, connect, close, --headed, state, --cdp-url, ...) now run their 1.0 helper, exit 0, and say the 1.0 way in
+	exactly one stderr line."""
+	import browser_use.cli as cli
+
+	monkeypatch.chdir(tmp_path)
+	result, command = cli._dispatch(args)
+	captured = capsys.readouterr()
+	assert (result or 0) == 0, captured.err
+	assert command == f'legacy:{args[0].split("=")[0]}'
+	assert captured.err.count('\n') == 1 and captured.err.startswith('browser-use: `'), captured.err
+	assert "In 1.0 pipe Python: browser-use <<'PY'" in captured.err and 'was removed' not in captured.err
+	called = [c for c in fake_daemon.calls if c[0] == helper]
+	assert called and called[0][1][: len(helper_args)] == helper_args, fake_daemon.calls
+	assert out in captured.out, captured.out
+	assert cli._legacy_shim is not None and cli._legacy_shim[0] == args[0] and cli._legacy_shim[1] in cli._LEGACY_SHIMS
+
+
+def test_0x_flags_are_named_in_the_one_stderr_line(fake_daemon, capsys, monkeypatch):
+	import os
+
+	import browser_use.cli as cli
+
+	assert (cli._dispatch(['--headed', '--session', 's', '--cdp-url=http://127.0.0.1:9333', 'state'])[0] or 0) == 0
+	(line,) = capsys.readouterr().err.splitlines()
+	assert '`--headed --session --cdp-url state`' in line and '9333' not in line  # a CDP URL can carry a token
+	assert '--headed ignored' in line and '--session ignored' in line and 'BU_CDP_URL' in line
+	assert os.environ['BU_CDP_URL'] == 'http://127.0.0.1:9333'
+	monkeypatch.delenv('BU_CDP_URL')
+	cli._dispatch(['--cdp-url', 'ws://127.0.0.1:9222/devtools/browser/x', 'state'])
+	assert os.environ['BU_CDP_WS'] == 'ws://127.0.0.1:9222/devtools/browser/x' and 'BU_CDP_URL' not in os.environ
+
+
+def test_0x_screenshot_saves_where_0x_did(fake_daemon, capsys, monkeypatch, tmp_path):
+	import browser_use.cli as cli
+
+	monkeypatch.chdir(tmp_path)
+	cli._dispatch(['screenshot', 'page.png', '--full'])
+	((_, args, kwargs),) = [c for c in fake_daemon.calls if c[0] == 'capture_screenshot']
+	assert args == (str(tmp_path / 'page.png'),) and kwargs == {'full': True}
+	assert f'saved: {tmp_path / "page.png"}\nsize: 9\n' == capsys.readouterr().out
+
+
+def test_0x_close_runs_reload(fake_daemon, capsys):
+	"""0.x close stopped the browser and its daemon: `browser-use --reload` (daemon stopped, the CLI's own Chromium and
+	a recorded cloud browser closed)."""
+	import browser_use.cli as cli
+
+	for args in (['close'], ['close', '--all'], ['--session', 'x', 'close']):
+		assert (cli._dispatch(args)[0] or 0) == 0
+		assert fake_daemon.argv[-1] == ['--reload']
+		(line,) = capsys.readouterr().err.splitlines()
+		assert 'ran browser-use --reload' in line and line.endswith('In 1.0 run `browser-use --reload`')
+	assert fake_daemon.calls == []
+
+
+def test_0x_open_reuses_the_tab_it_opened_not_the_users(fake_daemon, capsys):
+	"""0.x open navigated its session's one tab: a second `open` navigates the tab the first opened (no pile of tabs in
+	the user's Chrome), and never a tab the user had attached."""
+	import browser_use.cli as cli
+
+	cli._dispatch(['open', 'a.example'])
+	assert [c[0] for c in fake_daemon.calls][:2] == ['current_tab', 'new_tab']  # attached tab T0 is not one it opened
+	(fake_daemon.tmp_path / 'legacy-shim-test.legacy-tab').write_text('T0')  # the attached tab is the one it opened
+	fake_daemon.calls.clear()
+	cli._dispatch(['open', 'b.example'])
+	assert ('goto_url', ('https://b.example',), {}) in fake_daemon.calls
+	assert not [c for c in fake_daemon.calls if c[0] == 'new_tab']
+
+
+def test_0x_flags_before_piped_python_run_it(fake_daemon, capsys, monkeypatch):
+	"""`browser-use --headed <<'PY'`: the 0.x flag is dropped and the piped Python runs."""
+	import browser_use.cli as cli
+
+	monkeypatch.setattr(sys, 'stdin', __import__('io').StringIO('print(js("1+1"))'))
+	result, command = cli._dispatch(['--headed'])
+	assert (result or 0) == 0 and command == 'legacy:--headed'
+	assert fake_daemon.calls == [('js', ('1+1',), {})]
+	(line,) = capsys.readouterr().err.splitlines()
+	assert 'ran the piped Python' in line
+
+
+@pytest.mark.parametrize(
+	'args, named',
+	[
+		(['sessions'], 'sessions'), (['profile', 'list'], 'profile'), (['--session', 's', 'click', '5'], 'click'),
+		(['open'], 'open'), (['open', 'a', 'b'], 'open'), (['state', '--bogus'], 'state'), (['--cdp-url'], '--cdp-url'),
+		(['--cdp-url='], '--cdp-url'), (['cookies', 'get'], 'cookies'),
+	],
+)  # fmt: skip
+def test_unmapped_0x_commands_keep_the_migration_message(fake_daemon, capsys, args, named):
+	import browser_use.cli as cli
+
+	assert cli._dispatch(args) == (2, f'legacy:{args[0].split("=")[0]}')
+	err = capsys.readouterr().err
+	assert f"The browser-use CLI changed in 1.0, and '{named}' was removed." in err, err
+	assert fake_daemon.calls == [] and fake_daemon.argv == [] and cli._legacy_shim is None
+
+
 def test_bh_runtime_dir_keeps_one_socket_per_bu_name(tmp_path):
 	# C47: with BH_RUNTIME_DIR set (the fix our AF_UNIX-too-long error suggests), browser-harness names every daemon's
 	# files plain bu.sock / bu.pid, so `BU_NAME=b browser-use --reload` stopped daemon a and b drove a's browser.
