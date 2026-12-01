@@ -215,6 +215,8 @@ class _FakeDaemon:
 	def __init__(self, tmp_path):
 		self.calls: list[tuple] = []
 		self.argv: list[list[str]] = []
+		self.names: list[str | None] = []  # BU_NAME each call ran as
+		self.alive: set[str] = set()  # daemon names admin.daemon_alive reports live
 		self.tmp_path = tmp_path
 
 	def namespace(self) -> dict:
@@ -231,7 +233,7 @@ class _FakeDaemon:
 			return path
 
 		return {
-			'NAME': 'legacy-shim-test',
+			'NAME': os.environ.get('BU_NAME', 'legacy-shim-test'),
 			'new_tab': record('new_tab', 'T1'),
 			'goto_url': record('goto_url', {}),
 			'wait_for_load': record('wait_for_load', True),
@@ -244,23 +246,26 @@ class _FakeDaemon:
 	def run(self, code):
 		"""browser_use.cli._run_browser_harness: the piped code runs in the helpers' namespace (run.py's exec)."""
 		self.argv.append(sys.argv[1:])
+		self.names.append(os.environ.get('BU_NAME'))
 		if code is not None:
 			exec(code, self.namespace())
 
 
 @pytest.fixture
 def fake_daemon(monkeypatch, tmp_path):
-	from browser_harness import _ipc
+	from browser_harness import _ipc, admin
 
 	import browser_use.cli as cli
 
 	daemon = _FakeDaemon(tmp_path)
+	monkeypatch.setattr(admin, 'daemon_alive', lambda name=None: name in daemon.alive)
 	monkeypatch.setattr(cli, '_run_browser_harness', daemon.run)
 	monkeypatch.setattr(_ipc, 'pid_path', lambda name: tmp_path / f'{name}.pid')  # the open-tab marker
 	monkeypatch.setattr(sys, 'argv', ['browser-use'])
 	monkeypatch.setattr(cli, '_legacy_shim', None)
-	for var in ('BU_CDP_URL', 'BU_CDP_WS'):
-		monkeypatch.delenv(var, raising=False)
+	for var in ('BU_CDP_URL', 'BU_CDP_WS', 'BU_NAME'):  # set first: an unset var delenv'd is not restored after the test
+		monkeypatch.setenv(var, '')
+		monkeypatch.delenv(var)
 	return daemon
 
 
@@ -307,18 +312,70 @@ def test_top_0x_commands_run_as_their_1_0_helpers(fake_daemon, capsys, monkeypat
 
 
 def test_0x_flags_are_named_in_the_one_stderr_line(fake_daemon, capsys, monkeypatch):
-	import os
-
 	import browser_use.cli as cli
 
 	assert (cli._dispatch(['--headed', '--session', 's', '--cdp-url=http://127.0.0.1:9333', 'state'])[0] or 0) == 0
 	(line,) = capsys.readouterr().err.splitlines()
 	assert '`--headed --session --cdp-url state`' in line and '9333' not in line  # a CDP URL can carry a token
-	assert '--headed ignored' in line and '--session ignored' in line and 'BU_CDP_URL' in line
-	assert os.environ['BU_CDP_URL'] == 'http://127.0.0.1:9333'
-	monkeypatch.delenv('BU_CDP_URL')
+	assert '--headed ignored' in line and '--session s runs as BU_NAME=s' in line and 'BU_CDP_URL' in line
+	assert os.environ['BU_CDP_URL'] == 'http://127.0.0.1:9333' and fake_daemon.names == ['s']
 	cli._dispatch(['--cdp-url', 'ws://127.0.0.1:9222/devtools/browser/x', 'state'])
 	assert os.environ['BU_CDP_WS'] == 'ws://127.0.0.1:9222/devtools/browser/x' and 'BU_CDP_URL' not in os.environ
+	(line,) = capsys.readouterr().err.splitlines()
+	assert f'in a daemon of its own, BU_NAME={fake_daemon.names[-1]}' in line and '9222' not in line
+
+
+def test_0x_cdp_url_drives_that_endpoint_not_a_live_daemon_on_another(fake_daemon, capsys):
+	"""A live daemon never reads a new BU_CDP_URL: one reused across --cdp-url values drove the first browser while
+	saying it used the second. Each endpoint gets a daemon of its own."""
+	import browser_use.cli as cli
+
+	cli._dispatch(['--cdp-url', 'http://127.0.0.1:9222', 'open', 'a.example'])
+	fake_daemon.alive.add(fake_daemon.names[-1])
+	assert os.environ['BU_CDP_URL'] == 'http://127.0.0.1:9222'
+	cli._dispatch(['--cdp-url', 'http://127.0.0.1:9223', 'state'])
+	assert os.environ['BU_CDP_URL'] == 'http://127.0.0.1:9223'
+	cli._dispatch(['--cdp-url', 'http://127.0.0.1:9222', 'state'])
+	first, second, again = fake_daemon.names
+	assert first.startswith('cdp-') and second.startswith('cdp-') and first != second and again == first
+	assert 'default' not in fake_daemon.names  # never the user's own Chrome daemon
+	assert all('922' not in line for line in capsys.readouterr().err.splitlines())
+
+
+def test_0x_sessions_run_daemons_of_their_own(fake_daemon, capsys, monkeypatch):
+	"""0.x --session a and --session b were separate browsers: each now has its own daemon and tab, b's open never
+	navigates a's tab, and `--session a close` stops a's daemon only."""
+	import browser_use.cli as cli
+
+	cli._dispatch(['--session', 'a', 'open', 'a.example'])
+	(fake_daemon.tmp_path / 'a.legacy-tab').write_text('T0')  # a's attached tab is the one it opened
+	fake_daemon.calls.clear()
+	cli._dispatch(['--session', 'b', 'open', 'b.example'])
+	assert not [c for c in fake_daemon.calls if c[0] == 'goto_url']  # b opened a tab of its own
+	cli._dispatch(['--session', 'a', 'close'])
+	assert fake_daemon.names == ['a', 'b', 'a'] and fake_daemon.argv[2] == ['--reload']
+	assert capsys.readouterr().err.splitlines()[-1].endswith('In 1.0 run `BU_NAME=a browser-use --reload`')
+	monkeypatch.delenv('BU_NAME')  # each CLI call is a process of its own
+	cli._dispatch(['--session', 'default', 'state'])
+	assert fake_daemon.names[-1] is None
+
+
+def test_0x_session_attached_to_another_browser_is_refused(fake_daemon, capsys):
+	import browser_use.cli as cli
+
+	assert (cli._dispatch(['--session', 'w', '--cdp-url', 'http://127.0.0.1:9222', 'state'])[0] or 0) == 0
+	fake_daemon.alive.add('w')
+	assert (cli._dispatch(['--session', 'w', '--cdp-url', 'http://127.0.0.1:9222', 'state'])[0] or 0) == 0
+	assert (cli._dispatch(['--session', 'w', 'state'])[0] or 0) == 0  # 0.x: the session keeps its browser
+	capsys.readouterr()
+	calls, cli._legacy_shim = len(fake_daemon.argv), None  # main() resets it per call
+	assert cli._dispatch(['--session', 'w', '--cdp-url', 'http://127.0.0.1:9333', 'state']) == (2, 'legacy:--session')
+	assert len(fake_daemon.argv) == calls and cli._legacy_shim is None
+	err = capsys.readouterr().err
+	assert 'already attached to another browser' in err and '`browser-use --session w close`' in err and '9333' not in err
+	assert (cli._dispatch(['--session', 'w', '--cdp-url', 'http://127.0.0.1:9333', 'close'])[0] or 0) == 0
+	fake_daemon.alive.clear()  # closed: the next call starts it on the new endpoint
+	assert (cli._dispatch(['--session', 'w', '--cdp-url', 'http://127.0.0.1:9333', 'state'])[0] or 0) == 0
 
 
 def test_0x_screenshot_saves_where_0x_did(fake_daemon, capsys, monkeypatch, tmp_path):
@@ -340,7 +397,7 @@ def test_0x_close_runs_reload(fake_daemon, capsys):
 		assert (cli._dispatch(args)[0] or 0) == 0
 		assert fake_daemon.argv[-1] == ['--reload']
 		(line,) = capsys.readouterr().err.splitlines()
-		assert 'ran browser-use --reload' in line and line.endswith('In 1.0 run `browser-use --reload`')
+		assert 'ran browser-use --reload' in line and line.endswith('browser-use --reload`')
 	assert fake_daemon.calls == []
 
 
@@ -375,7 +432,8 @@ def test_0x_flags_before_piped_python_run_it(fake_daemon, capsys, monkeypatch):
 	[
 		(['sessions'], 'sessions'), (['profile', 'list'], 'profile'), (['--session', 's', 'click', '5'], 'click'),
 		(['open'], 'open'), (['open', 'a', 'b'], 'open'), (['state', '--bogus'], 'state'), (['--cdp-url'], '--cdp-url'),
-		(['--cdp-url='], '--cdp-url'), (['cookies', 'get'], 'cookies'),
+		(['--cdp-url='], '--cdp-url'), (['cookies', 'get'], 'cookies'), (['--session', 'open', 'https://x'], '--session'),
+		(['--session', 'a.b', 'state'], '--session'),
 	],
 )  # fmt: skip
 def test_unmapped_0x_commands_keep_the_migration_message(fake_daemon, capsys, args, named):

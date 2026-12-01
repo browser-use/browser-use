@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import re
 import shutil
 import sys
 import time
@@ -1023,6 +1024,8 @@ class _LegacyCall:
 		self.notes: list[str] = []
 		self.flag_names: list[str] = []
 		self.json = False
+		self.session: str | None = None  # --session <name>; 'default' is 0.x's own default session
+		self.cdp_url: str | None = None
 		self.error: str | None = None  # the 0.x name whose migration message to print instead
 		rest: list[str] = []
 		i = 0
@@ -1054,26 +1057,97 @@ class _LegacyCall:
 		self.rest = rest
 
 	def _flag(self, name: str, value: str) -> None:
-		import os
-
 		self.flag_names.append(name)
 		if name == '--headed':
 			self.notes.append('--headed ignored: 1.0 drives your visible Chrome, or its own Chromium where none can be used')
 		elif name == '--session':
-			self.notes.append('--session ignored: 1.0 runs one browser per machine, BU_NAME=<name> names a cloud daemon')
+			if not _LEGACY_SESSION_RE.match(value) or value in _LEGACY_HINTS:  # `--session open https://x`
+				self.error = name
+			self.session = value
 		elif name == '--profile':
 			self.notes.append("--profile ignored: 1.0 drives the Chrome you have open, with that window's profile")
 		elif name == '--json':
 			self.json = True
 		elif name == '--cdp-url':
-			os.environ['BU_CDP_WS' if value.startswith(('ws://', 'wss://')) else 'BU_CDP_URL'] = value
-			self.notes.append('--cdp-url used as BU_CDP_URL: set that env var instead')
+			self.cdp_url = value
+
+	@property
+	def daemon(self) -> str | None:
+		"""The BU_NAME this call runs as: 0.x --session <name> was a browser of its own, and so was each --cdp-url
+		(a daemon reused across endpoints would drive the browser of the first one). None: the daemon BU_NAME names."""
+		if self.session and self.session != 'default':
+			return self.session
+		if self.cdp_url:
+			import hashlib
+
+			return 'cdp-' + hashlib.sha256(self.cdp_url.encode()).hexdigest()[:12]  # never the URL: it can carry a token
+		return None
+
+	def daemon_notes(self) -> list[str]:
+		notes = []
+		if self.session and self.daemon == self.session:
+			notes.append(f'--session {self.session} runs as BU_NAME={self.session}, a daemon and tab of its own')
+		elif self.session and not self.cdp_url:
+			notes.append('--session default is the default daemon')
+		if self.cdp_url:
+			own = '' if self.daemon == self.session else f' in a daemon of its own, BU_NAME={self.daemon}'
+			notes.append(f'--cdp-url used as BU_CDP_URL{own}: set those env vars instead')
+		return notes
 
 
-def _legacy_note(shown: str, did: str, notes: list[str], close: bool = False) -> str:
+_LEGACY_SESSION_RE = re.compile(r'[A-Za-z0-9_-]{1,40}\Z')  # a BU_NAME with room for its '-chromium' daemon
+
+
+def _legacy_attach(call: _LegacyCall, closing: bool) -> str | None:
+	"""Point this process at the daemon a 0.x --session / --cdp-url call means (BU_NAME, BU_CDP_URL or BU_CDP_WS, read
+	by browser-harness when imported, which has not happened yet). A live daemon of that name never reads a new
+	endpoint, so a named --session already attached elsewhere is refused (the error text) rather than silently driving
+	the other browser. The endpoint a daemon was started on is recorded (hashed) next to its pid file."""
+	import hashlib
+	import os
+
+	name = call.daemon
+	if name is None:
+		return None
+	os.environ['BU_NAME'] = name
+	if call.cdp_url:
+		ws = call.cdp_url.startswith(('ws://', 'wss://'))
+		os.environ['BU_CDP_WS' if ws else 'BU_CDP_URL'] = call.cdp_url
+		os.environ.pop('BU_CDP_URL' if ws else 'BU_CDP_WS', None)  # the flag wins over an env var set for another
+	try:
+		from browser_harness import _ipc as ipc
+		from browser_harness import admin
+
+		from browser_use.browser.browser import _name_daemon_files
+	except OSError:  # an unwritable harness dir: the call itself reports it
+		return None
+	_name_daemon_files()  # with BH_RUNTIME_DIR set every name would be 'bu' here, not the bu-<name> the call runs as
+	marker = ipc.pid_path(name).with_suffix('.legacy-cdp')
+	want = hashlib.sha256(call.cdp_url.encode()).hexdigest() if call.cdp_url else ''
+	if not admin.daemon_alive(name):
+		with contextlib.suppress(OSError):
+			marker.write_text(want)
+		return None
+	try:
+		have = marker.read_text().strip()
+	except OSError:
+		have = ''
+	if closing or not call.cdp_url or have == want:
+		return None
+	return (
+		f'browser-use: --session {name} is already attached to another browser, and its daemon would keep driving that '
+		f'one. Run `browser-use --session {name} close` first, or use another --session name.'
+	)
+
+
+def _legacy_note(shown: str, did: str, notes: list[str], close: bool = False, daemon: str | None = None) -> str:
 	"""The one stderr line a shimmed 0.x call prints: what ran, what was ignored, and the 1.0 way."""
 	extra = ''.join(f'; {n}' for n in notes)
-	then = 'run `browser-use --reload`' if close else "pipe Python: browser-use <<'PY' ... PY (helpers: browser-use skill show)"
+	then = (
+		f'run `{f"BU_NAME={daemon} " if daemon else ""}browser-use --reload`'
+		if close
+		else "pipe Python: browser-use <<'PY' ... PY (helpers: browser-use skill show)"
+	)
 	return f'browser-use: `{shown}` is 0.x syntax: {did}{extra}. In 1.0 {then}'
 
 
@@ -1104,13 +1178,18 @@ def _run_legacy(args: list[str], bucket: str) -> tuple[int | None, str]:
 	if verb in _LEGACY_SHIMS and _legacy_shim_args_error(verb, call.args):
 		print(_legacy_migration_message(verb), file=sys.stderr)
 		return 2, command
+	if (refused := _legacy_attach(call, closing=verb == 'close')) is not None:
+		print(refused, file=sys.stderr)
+		return 2, command
 	_legacy_shim = (bucket, verb if verb in _LEGACY_SHIMS else None)
 	shown = ' '.join([*call.flag_names, *([verb] if verb in _LEGACY_SHIMS and verb in args else [])])
 	if verb in _LEGACY_SHIMS:
 		did = f'ran {_LEGACY_SHIMS[verb]}'
 	else:
 		did = f'ran `browser-use {" ".join(call.rest)}`' if call.rest else 'ran the piped Python'
-	print(_legacy_note(shown, did, call.notes, close=verb == 'close'), file=sys.stderr)
+	print(
+		_legacy_note(shown, did, [*call.notes, *call.daemon_notes()], close=verb == 'close', daemon=call.daemon), file=sys.stderr
+	)
 	argv0 = sys.argv[:1] or ['browser-use']
 	if verb == 'close':  # 0.x: close the browser and stop the daemon
 		sys.argv = [*argv0, '--reload']
