@@ -1,6 +1,8 @@
 """Attribute actual model requests independently of planner decision rounds."""
 
 import logging
+from contextlib import contextmanager
+from contextvars import ContextVar
 from time import monotonic
 from typing import Any, Literal
 
@@ -9,12 +11,26 @@ from pydantic import BaseModel
 from browser_use.agent.jev.trace import JevTrace
 from browser_use.agent.jev.views import JEV_INPUT_USD_PER_MTOK, System1Reply
 from browser_use.llm.base import BaseChatModel
+from browser_use.llm.exceptions import ModelOutputFormatError
 from browser_use.llm.messages import BaseMessage
 from browser_use.llm.views import ChatInvokeUsage
 from browser_use.tokens.service import TokenCost
 
 logger = logging.getLogger(__name__)
 Role = Literal['planner', 'system1', 'text', 'summary', 'answer', 'risk', 'other']
+
+
+_planner_feedback_scope = ContextVar('jev_planner_feedback_scope', default=False)
+
+
+@contextmanager
+def planner_feedback_scope():
+	# The retry controller records rejected planner calls after it selects the feedback disposition.
+	token = _planner_feedback_scope.set(True)
+	try:
+		yield
+	finally:
+		_planner_feedback_scope.reset(token)
 
 
 class RoleUsage(BaseModel):
@@ -46,6 +62,9 @@ class UsageLedger:
 		self.cost = token_cost
 		self.trace = trace
 		self.cursor = len(token_cost.usage_history)
+		self.vision_requests = 0
+		self.vision_rejections = 0
+		self.vision_disabled: dict[str, int] | None = None
 		self.roles = {name: RoleUsage() for name in ('planner', 'system1', 'text', 'summary', 'answer', 'risk', 'other')}
 
 	async def _price(self, model: str, usage: ChatInvokeUsage | None) -> float | None:
@@ -99,6 +118,37 @@ class UsageLedger:
 		for entry in pending:
 			await self._record_llm('other', entry.model, entry.usage, step, None, True, None, 1)
 
+	async def _claim_usage(self, step: int, model: str, usage: ChatInvokeUsage | None):
+		# Claim this response's entry. Unrelated calls still belong to 'other'.
+		entries = self.cost.usage_history
+		pending = entries[self.cursor :]
+		self.cursor = len(entries)
+		claimed = False
+		for entry in reversed(pending):
+			if not claimed and usage is not None and entry.model == model and entry.usage == usage:
+				claimed = True
+			else:
+				await self._record_llm('other', entry.model, entry.usage, step, None, True, None, 1)
+
+	async def record_format_error(
+		self,
+		step: int,
+		role: Role,
+		model: str,
+		error: ModelOutputFormatError,
+		*,
+		start: float,
+		attempt: int,
+		planner_feedback_retry: bool = False,
+	):
+		record = error.trace_record(role=role, model=model, planner_feedback_retry=planner_feedback_retry)
+		self.trace.write('llm_output_parse_error', step, **record)
+		# TokenCost tracks successful returns. A rejected provider reply is billable as well.
+		if error.usage is not None:
+			self.cost.add_usage(model, error.usage)
+		await self._claim_usage(step, model, error.usage)
+		await self._record_llm(role, model, error.usage, step, start, False, type(error).__name__, attempt)
+
 	async def invoke(
 		self, step: int, role: Role, llm: BaseChatModel, messages: list[BaseMessage], *, attempt: int = 1, **kwargs: Any
 	):
@@ -106,26 +156,22 @@ class UsageLedger:
 		start = monotonic()
 		try:
 			response = await llm.ainvoke(messages, **kwargs)
+		except ModelOutputFormatError as error:
+			if role != 'planner' or not _planner_feedback_scope.get():
+				await self.record_format_error(step, role, llm.model, error, start=start, attempt=attempt)
+			raise
 		except BaseException as exc:
 			await self._record_llm(role, llm.model, None, step, start, False, type(exc).__name__, attempt)
 			raise
-		# TokenCost.register_llm wraps ainvoke and appends its usage before returning.
-		# Claim only this response's entry; unrelated entries still go to 'other'.
-		entries = self.cost.usage_history
-		pending = entries[self.cursor :]
-		self.cursor = len(entries)
-		claimed = False
-		for entry in reversed(pending):
-			if not claimed and response.usage is not None and entry.model == llm.model and entry.usage == response.usage:
-				claimed = True
-			else:
-				await self._record_llm('other', entry.model, entry.usage, step, None, True, None, 1)
+		await self._claim_usage(step, llm.model, response.usage)
 		await self._record_llm(role, llm.model, response.usage, step, start, True, None, attempt)
 		return response
 
-	def record_jev(self, reply: System1Reply | None, elapsed_ms: int, attempts: int = 1):
+	def record_jev(self, reply: System1Reply | None, elapsed_ms: int, attempts: int = 1, *, vision: bool = False):
 		# A transport retry is a separate HTTP request. Only the final reply reports usage.
 		attempts = max(1, len(reply.attempts)) if reply is not None else attempts
+		if vision or (reply is not None and reply.image_count):
+			self.vision_requests += attempts
 		for i in range(max(1, attempts)):
 			final = i == attempts - 1 and reply is not None
 			prompt = reply.input_tokens if final and reply else None
@@ -135,8 +181,19 @@ class UsageLedger:
 				prompt=prompt, completion=completion, cached=None, latency=elapsed_ms if i == 0 else 0, cost=cost
 			)
 
+	def record_vision_rejection(self, status: int, step: int, *, disable: bool = True) -> None:
+		self.vision_rejections += 1
+		if disable and self.vision_disabled is None:
+			self.vision_disabled = {'status': status, 'step': step}
+
 	def summary(self) -> dict[str, dict]:
 		rows = {role: counters.model_dump() for role, counters in self.roles.items()}
+		rows['system1'].update(
+			vision_requests=self.vision_requests,
+			text_requests=self.roles['system1'].calls - self.vision_requests,
+			vision_rejections=self.vision_rejections,
+			vision_disabled=self.vision_disabled.copy() if self.vision_disabled else None,
+		)
 		# Native BU does not publish an entry or its latency when no usage is returned.
 		# Keep these observed totals usable without implying complete coverage for other.
 		rows['other'].update(call_coverage='reported_usage_only', latency_coverage='unavailable')

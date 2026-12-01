@@ -2,16 +2,23 @@
 
 import asyncio
 import json
+import threading
 import time
+from dataclasses import replace
 from pathlib import Path
+from typing import Literal
+from unittest.mock import AsyncMock, Mock
 
+import httpx
 import pytest
 from pytest_httpserver import HTTPServer
+from werkzeug.wrappers import Request, Response
 
 from browser_use import Agent
-from browser_use.agent.jev import JevChecks, JevSettings
-from browser_use.agent.jev.service import _is_repeated_empty
-from browser_use.agent.jev.views import ActionRecord, DelegateSubgoalParams, SubgoalRun
+from browser_use.agent.jev import JevChecks, JevSettings, backends, service
+from browser_use.agent.jev.questions import VISION_RULES
+from browser_use.agent.jev.service import _is_repeated_empty, _is_review_delegation
+from browser_use.agent.jev.views import ActionRecord, DelegateSubgoalParams, DelegateSubgoalParamsSmart, Handback, SubgoalRun
 from browser_use.agent.views import AgentStepInfo
 from browser_use.benchmark.tasks import INSPECT_PAGE
 from browser_use.browser.events import TypeTextEvent
@@ -20,6 +27,17 @@ from tests.ci.conftest import create_mock_llm
 from tests.ci.jev_support import FakeJev, browser_eval, serve_page
 from tests.ci.jev_support import jev_browser as _jev_browser_fixture  # noqa: F401
 from tests.ci.jev_support import jev_httpserver as _threaded_server  # noqa: F401
+
+REVIEW_REMINDER = 'Your next delegate_subgoal is a review: set screenshot_required (true or false) with screenshot_reason.'
+
+
+class _VisionJev(FakeJev):
+	"""Run the same scripted choices against the JSON part of a real multipart request."""
+
+	def _handle(self, request: Request) -> Response:
+		if request.mimetype == 'multipart/form-data':
+			request = Request.from_values(method='POST', json=json.loads(request.form['request']))
+		return super()._handle(request)
 
 
 def planner_action(name, **params):
@@ -431,12 +449,13 @@ async def close_driver(agent):
 		await agent._jev.aclose()
 
 
-async def routed(agent, *, execute=True):
+async def routed(agent, *, execute=True, summary=None):
 	executor = agent._jev
 	assert executor is not None
 	agent.step_start_time = time.time()
 	step_info = AgentStepInfo(agent.state.n_steps - 1, 30)
-	summary = await agent._prepare_context(step_info)
+	if summary is None:
+		summary = await agent._prepare_context(step_info)
 	out = await executor.route(agent, summary)
 	if out.model_output is not None and execute:
 		agent.state.last_model_output = out.model_output
@@ -457,6 +476,11 @@ async def start_stage(
 	max_candidates=200,
 	body=None,
 	requires=False,
+	screenshot_policy: Literal['off', 'always', 'smart'] = 'off',
+	min_operation_probability=0.8,
+	min_read_operation_probability=0.6,
+	screenshot_fields=None,
+	save_conversation_path=None,
 ):
 	url = serve_page(
 		server,
@@ -473,9 +497,19 @@ async def start_stage(
 		jev_base_url=server.url_for('/'),
 		trace_path=tmp_path / 'trace.jsonl',
 		max_candidates=max_candidates,
+		screenshot_policy=screenshot_policy,
+		min_operation_probability=min_operation_probability,
+		min_read_operation_probability=min_read_operation_probability,
 		checks=checks or JevChecks(),
 	)
-	agent = Agent(task=goal, llm=create_mock_llm(), browser_session=session, use_judge=False, jev=settings)
+	agent = Agent(
+		task=goal,
+		llm=create_mock_llm(),
+		browser_session=session,
+		use_judge=False,
+		jev=settings,
+		save_conversation_path=save_conversation_path,
+	)
 	e = agent._jev
 	assert e is not None
 	params = DelegateSubgoalParams(
@@ -486,9 +520,941 @@ async def start_stage(
 		max_actions=max_actions,
 		requires_action=requires,
 	)
-	out = await e.delegate(params, session)
+	if screenshot_policy == 'smart':
+		params = DelegateSubgoalParamsSmart.model_validate({**params.model_dump(exclude_unset=True), **(screenshot_fields or {})})
+		out = await agent.tools.registry.execute_action(
+			'delegate_subgoal', params.model_dump(exclude_unset=True), browser_session=session
+		)
+	else:
+		out = await e.delegate(params, session)
 	assert not out.error
 	return agent, e, params
+
+
+async def test_missing_screenshot_uses_text_in_the_same_decision(jev_browser, httpserver, tmp_path):
+	fake = FakeJev(httpserver, [{'operation': 'STEP_DONE'}])
+	agent, executor, _ = await start_stage(jev_browser, httpserver, tmp_path, screenshot_policy='always')
+	try:
+		summary = await agent._prepare_context(AgentStepInfo(0, 10))
+		result = await executor.route(agent, replace(summary, screenshot=None))
+		handback = executor.runs[-1].handback
+		assert handback is not None and handback.reason == 'step_done'
+		assert 'Screenshots: 0 of 1 System1 decisions' in result.context_messages[-1].content
+		assert len(fake.requests) == 1 and 'screenshot' not in fake.requests[0]['state']['page']
+		events = _events(tmp_path / 'trace.jsonl')
+		assert any(row['event'] == 'vision_unavailable' for row in events)
+		row = next(row for row in events if row['event'] == 'system1_decision')
+		assert row['vision'] is False and row['vision_trigger'] is None and row['image_bytes'] == row['rect_count'] == 0
+		usage = executor.usage_by_role()['system1']
+		assert (usage['text_requests'], usage['vision_requests']) == (1, 0)
+	finally:
+		await close_driver(agent)
+
+
+async def scroll_stage(jev_browser, httpserver, tmp_path, **settings):
+	agent, executor, _ = await start_stage(jev_browser, httpserver, tmp_path, **settings)
+	fixture = Path(__file__).resolve().parents[2] / 'browser_use/benchmark/static/fixture.html'
+	httpserver.expect_request('/region-fixture').respond_with_data(fixture.read_bytes(), content_type='text/html; charset=utf-8')
+	await jev_browser.navigate_to(httpserver.url_for('/region-fixture') + '?scenario=scroll-panel')
+	return agent, executor
+
+
+async def test_region_scroll_moves_only_panel_and_consumes_budget(jev_browser, httpserver, tmp_path):
+	fake = _VisionJev(httpserver, [{'operation': 'SCROLL_DOWN', 'target': 'Filters'}])
+	agent, executor = await scroll_stage(jev_browser, httpserver, tmp_path, max_actions=1, screenshot_policy='always')
+	try:
+		assert (await routed(agent)).model_output is not None
+		assert await browser_eval(jev_browser, "document.querySelector('#filter-panel').scrollTop > 0 && scrollY === 0")
+		run = executor.runs[-1]
+		assert len(run.executed_actions) == 1 and 'scroll_region' in run.executed_actions[0].bu_action
+		assert (await routed(agent)).model_output is None and run.handback is not None and run.handback.reason == 'action_budget'
+		effect = run.executed_actions[0].scroll_effect
+		assert effect and effect.measurable and effect.root_delta_y == 0
+		assert effect.target_delta_y is not None and effect.target_delta_y > 0
+		assert run.executed_actions[0].page_changed is True
+		criteria = fake.requests[0]['questions']['scroll_down_target']['criteria']
+		assert 'rect' in criteria[run.executed_actions[0].target_key]
+		assert 'scroll_region' not in str(agent._planner_output_format().model_json_schema())
+	finally:
+		await close_driver(agent)
+
+
+@pytest.mark.parametrize(
+	'mutation',
+	[
+		'p.remove()',
+		'p.replaceWith(p.cloneNode(true))',
+		'p.scrollTop=p.scrollHeight',
+		"document.body.insertAdjacentHTML('beforeend','<div style=\"position:fixed;inset:0;background:gray;z-index:2147483647\"></div>')",
+	],
+)
+async def test_region_scroll_rechecks_selected_node_before_wheel(mutation, jev_browser, httpserver, tmp_path):
+	FakeJev(httpserver, [{'operation': 'SCROLL_DOWN', 'target': 'Filters'}])
+	agent, executor = await scroll_stage(jev_browser, httpserver, tmp_path)
+	try:
+		summary = await agent._prepare_context(AgentStepInfo(0, 10))
+		out = await routed(agent, summary=summary, execute=False)
+		assert out.model_output is not None
+		await browser_eval(jev_browser, f"(()=>{{const p=document.querySelector('#filter-panel');{mutation};return true}})()")
+		agent.state.last_model_output = out.model_output
+		await agent._execute_actions()
+		await agent._post_process()
+		await agent._finalize(summary)
+		run = executor.runs[-1]
+		assert len(run.executed_actions) == 1 and run.executed_actions[0].status == 'executed_failed'
+		assert (await routed(agent)).model_output is None and run.handback is not None and run.handback.reason == 'action_error'
+	finally:
+		await close_driver(agent)
+
+
+async def test_cancelled_region_wheels_still_trigger_no_effect(jev_browser, httpserver, tmp_path):
+	FakeJev(httpserver, [{'operation': 'SCROLL_DOWN', 'target': 'Filters'}] * 2)
+	agent, executor = await scroll_stage(jev_browser, httpserver, tmp_path)
+	try:
+		await browser_eval(
+			jev_browser,
+			"let wheelCount=0; const counter=document.createElement('output'); document.body.prepend(counter); "
+			"document.querySelector('#filter-panel').addEventListener('wheel',e=>{e.preventDefault(); "
+			"counter.textContent='Wheel '+ ++wheelCount;},{passive:false}); true",
+		)
+		await routed(agent)
+		await routed(agent)
+		assert (await routed(agent)).model_output is None
+		assert await browser_eval(jev_browser, "document.querySelector('output').textContent") == 'Wheel 2'
+		run = executor.runs[-1]
+		assert len(run.executed_actions) == 2 and run.handback is not None and run.handback.reason == 'no_effect'
+		for action in run.executed_actions:
+			assert action.scroll_effect and action.scroll_effect.target_delta_y == 0 and action.page_changed is False
+	finally:
+		await close_driver(agent)
+
+
+async def test_page_scroll_after_root_locks_counts_no_effect_and_hands_back(jev_browser, httpserver, tmp_path):
+	fake = _VisionJev(httpserver, [{'operation': 'SCROLL_DOWN', 'target': 'the whole page'}] * 2 + [{'operation': 'STEP_DONE'}])
+	agent, executor, _ = await start_stage(
+		jev_browser,
+		httpserver,
+		tmp_path,
+		screenshot_policy='smart',
+		body=(
+			'<main style="height:220vh"><p id="activity">Initial content</p></main>'
+			'<aside aria-label="Side panel" style="position:fixed;left:0;top:100px;width:180px;height:220px;overflow:auto">'
+			'<div style="height:800px">Scrollable content</div></aside>'
+		),
+	)
+	try:
+		run = executor.runs[-1]
+		for n in range(2):
+			summary = await agent._prepare_context(AgentStepInfo(agent.state.n_steps - 1, 30))
+			prediction = await routed(agent, execute=False, summary=summary)
+			assert prediction.model_output is not None and run.no_effect_streak == n
+			assert run.actions[-1].target_key == 'page'
+			# The page locked after prediction, when the offered page action was already selected.
+			await browser_eval(jev_browser, "document.documentElement.style.overflowY='hidden'")
+			agent.state.last_model_output = prediction.model_output
+			await agent._execute_actions()
+			await agent._post_process()
+			await agent._finalize(summary)
+			assert await browser_eval(
+				jev_browser, "scrollY === 0 && getComputedStyle(document.documentElement).overflowY === 'hidden'"
+			)
+			await browser_eval(jev_browser, f"activity.textContent='New viewport text {n}'")
+			if n == 0:
+				await browser_eval(jev_browser, "document.documentElement.style.overflowY=''")
+
+		assert (await routed(agent)).model_output is None
+		assert run.handback and run.handback.reason == 'no_effect'
+		assert run.no_effect_streak == 2 and len(fake.requests) == 2
+		next_stage = DelegateSubgoalParamsSmart(
+			objective='Inspect the scrollable side panel',
+			completion='Panel content identified',
+			reason='Page scroll stopped',
+			screenshot_required=False,
+			screenshot_reason='The panel has a visible label.',
+		)
+		assert not (await executor.delegate(next_stage, jev_browser)).error
+		assert (await routed(agent)).model_output is None
+		assert len(fake.requests) == 3 and not fake.errors
+		assert all('assets' not in request for request in fake.requests)
+		for request, expected in zip(
+			fake.requests, ('Initial content', 'New viewport text 0', 'New viewport text 1'), strict=True
+		):
+			assert expected in request['state']['page']['text']
+		assert 'page' not in fake.requests[-1]['questions']['scroll_down_target']['criteria']
+		assert 'Side panel' in str(fake.requests[-1]['questions']['scroll_down_target']['criteria'])
+		events = _events(tmp_path / 'trace.jsonl')
+		results = [event for event in events if event['event'] == 'action_result' and event['operation'] == 'SCROLL_DOWN']
+		assert len(results) == 2
+		for event in results:
+			assert event['status'] == 'executed_ok' and event['page_changed'] is False
+			assert event['scroll_effect'] == {
+				'target_key': 'page',
+				'root_delta_y': 0,
+				'center_delta_y': None,
+				'target_delta_y': None,
+				'url_changed': False,
+				'measurable': True,
+			}
+		locked = next(event for event in events if event['event'] == 'scroll_page_suppressed')
+		assert locked['reason'] == 'root_locked_without_center_scroll' and locked['overflow_y'] == 'hidden'
+	finally:
+		await close_driver(agent)
+
+
+@pytest.mark.parametrize(
+	('operation', 'threshold', 'operation_floor', 'execute'),
+	[
+		('SCROLL_DOWN', 0.6, 0.8, True),
+		('CLICK', 0.6, 0.8, False),
+		('SCROLL_DOWN', 0.8, 0.8, False),
+		('SCROLL_DOWN', 0.8, 0, True),
+	],
+)
+async def test_read_threshold_only_changes_selected_read_operations(
+	operation, threshold, operation_floor, execute, jev_browser, httpserver, tmp_path
+):
+	vote = {
+		'operation': operation,
+		'target': 'the whole page' if operation == 'SCROLL_DOWN' else 'Plain',
+		'operation_probs': {operation: 0.72, 'WAIT': 0.28},
+	}
+	fake = FakeJev(httpserver, [vote, {'operation': 'STEP_DONE'} if execute else vote])
+	agent, executor, _ = await start_stage(
+		jev_browser,
+		httpserver,
+		tmp_path,
+		min_operation_probability=operation_floor,
+		min_read_operation_probability=threshold,
+		body='<main style="height:220vh"><button>Plain</button></main>',
+	)
+	try:
+		result = await routed(agent)
+		assert (result.model_output is not None) is execute
+		if execute:
+			assert await browser_eval(jev_browser, 'scrollY') > 0
+			assert (await routed(agent)).model_output is None
+			action = executor.runs[-1].executed_actions[0]
+			effect = action.scroll_effect
+			assert action.page_changed and effect and effect.measurable
+			assert effect.root_delta_y is not None and effect.root_delta_y > 0
+		else:
+			handback = executor.runs[-1].handback
+			assert handback is not None and handback.reason == 'low_confidence'
+		events = _events(tmp_path / 'trace.jsonl')
+		assert next(r for r in events if r['event'] == 'run_config')['min_read_operation_probability'] == threshold
+		decisions = [r for r in events if r['event'] == 'system1_decision']
+		assert decisions[0]['read_operation_probability'] == (0.72 if operation == 'SCROLL_DOWN' else None)
+		assert [r['outcome'] for r in decisions] == (['execute', 'handback'] if execute else ['recheck', 'recheck_unresolved'])
+		assert not fake.errors
+	finally:
+		await close_driver(agent)
+
+
+def image_requests(server):
+	return server.expect_request('/v1/systemone', method='POST', headers={'TypeSafe-Danger-Zone-Images': 'true'})
+
+
+LOW_CLICK = {'operation': 'CLICK', 'target': 'Plain', 'p': 0.62, 'target_p': 0.68}
+
+
+async def test_planner_image_request_uses_candidate_budget(jev_browser, httpserver, tmp_path, monkeypatch):
+	fake = _VisionJev(httpserver, [{'operation': 'CLICK', 'target': 'Enable'}])
+	fillers = ''.join(f'<button aria-label="{i} {"x" * 115}">Other</button>' for i in range(48))
+	body = "<button>Plain</button><button onclick=\"document.querySelector('output').value='Enabled'\">Enable</button>"
+	agent, executor, _ = await start_stage(
+		jev_browser,
+		httpserver,
+		tmp_path,
+		screenshot_policy='smart',
+		screenshot_fields={'screenshot_required': True, 'screenshot_reason': 'Check the targets from the viewport.'},
+		max_candidates=32,
+		body=body + fillers + '<output></output>',
+	)
+	try:
+		measured_sizes = []
+		request_size = service.decision.request_size
+
+		def measure_request(*args, **kwargs):
+			size = request_size(*args, **kwargs)
+			if not measured_sizes:
+				# Force exactly the 32-target request over budget, independent of Chrome's assigned node IDs.
+				monkeypatch.setattr(service, 'MAX_REQUEST_CHARS', size - 1)
+			measured_sizes.append(size)
+			return size
+
+		monkeypatch.setattr(service.decision, 'request_size', measure_request)
+		select_targets = Mock(wraps=service.decision.select_targets)
+		monkeypatch.setattr(service.decision, 'select_targets', select_targets)
+		assert (await routed(agent)).model_output is not None
+		assert await browser_eval(jev_browser, 'document.querySelector("output").value') == 'Enabled'
+		(image,) = fake.requests
+		assert 'assets' in image
+		keys = list(image['questions']['click_target']['criteria'])
+		assert 1 < len(keys) < executor.settings.max_candidates
+		limits = [call.args[-1] for call in select_targets.call_args_list]
+		assert limits == [32 >> i for i in range(len(limits))] and limits[-1] == len(keys)
+		full_size, limited_size = measured_sizes
+		assert limits == [32, 16]
+		assert limited_size <= service.MAX_REQUEST_CHARS < full_size
+		rows = [r for r in _events(tmp_path / 'trace.jsonl') if r['event'] == 'system1_decision']
+		for row, packet in zip(rows, fake.requests, strict=True):
+			assert row['request_chars'] == len(json.dumps(packet, ensure_ascii=False)) <= service.MAX_REQUEST_CHARS
+			assert row['observed_candidate_counts']['click_target'] > executor.settings.max_candidates
+			assert row['candidate_counts']['click_target'] == len(keys)
+	finally:
+		await close_driver(agent)
+
+
+@pytest.mark.parametrize(
+	('policy', 'declared', 'disabled', 'expected_vision'),
+	[
+		('off', None, False, False),
+		('always', None, False, True),
+		('smart', False, False, False),
+		('smart', True, False, True),
+		('smart', True, True, False),
+	],
+)
+async def test_low_confidence_request_uses_only_policy_image(
+	policy, declared, disabled, expected_vision, jev_browser, httpserver, tmp_path
+):
+	# PR #5 rechecks a low-confidence text decision once; requests that carry an image are not rechecked.
+	fake = _VisionJev(httpserver, [LOW_CLICK] if expected_vision else [LOW_CLICK, LOW_CLICK])
+	agent, executor, _ = await start_stage(
+		jev_browser,
+		httpserver,
+		tmp_path,
+		screenshot_policy=policy,
+		screenshot_fields={'screenshot_required': declared, 'screenshot_reason': 'Review the target.'},
+	)
+	try:
+		run = executor.runs[-1]
+		if disabled:
+			executor._disable_vision(run, 415)
+		await routed(agent)
+		assert run.handback and run.handback.reason == 'low_confidence'
+		assert [bool(request.get('assets')) for request in fake.requests] == ([True] if expected_vision else [False, False])
+		assert run.decisions == 1 and not fake.errors
+	finally:
+		await close_driver(agent)
+
+
+async def test_cancelled_planner_image_request_archives_actual_attempt(jev_browser, httpserver, tmp_path):
+	arrived = asyncio.Event()
+	release = threading.Event()
+	loop = asyncio.get_running_loop()
+
+	def block(request):
+		assert request.files['page-screenshot'].read()
+		loop.call_soon_threadsafe(arrived.set)
+		release.wait(timeout=15)
+		return Response('{}', mimetype='application/json')
+
+	image_requests(httpserver).respond_with_handler(block)
+	conversations = tmp_path / 'conversations'
+	agent, executor, _ = await start_stage(
+		jev_browser,
+		httpserver,
+		tmp_path,
+		screenshot_policy='smart',
+		screenshot_fields={'screenshot_required': True, 'screenshot_reason': 'Check the selected control.'},
+		save_conversation_path=conversations,
+	)
+	task = asyncio.create_task(routed(agent, execute=False))
+	try:
+		await asyncio.wait_for(arrived.wait(), 15)
+		task.cancel()
+		with pytest.raises(asyncio.CancelledError):
+			await task
+		assert executor.pending_record is None
+		(interrupted,) = (r for r in _events(tmp_path / 'trace.jsonl') if r['event'] == 'system1_decision')
+		assert interrupted['outcome'] == 'interrupted' and interrupted['vision_trigger'] == 'planner'
+		assert [a['error_type'] for a in interrupted['attempts']] == ['CancelledError']
+		assert len(list(conversations.glob('system1_*.json'))) == 1 and len(list(conversations.glob('system1_*.jpg'))) == 1
+		usage = executor.usage_by_role()['system1']
+		assert (usage['decisions'], usage['vision_requests'], usage['text_requests']) == (1, 1, 0)
+	finally:
+		release.set()
+		task.cancel()
+		await asyncio.gather(task, return_exceptions=True)
+		await close_driver(agent)
+
+
+async def test_repeated_type_text_uses_one_text_helper_and_one_jev_request(jev_browser, httpserver, tmp_path, monkeypatch):
+	fake = _VisionJev(httpserver, [{'operation': 'TYPE_TEXT', 'target': 'Town'}])
+	agent, executor, _ = await start_stage(
+		jev_browser, httpserver, tmp_path, screenshot_policy='smart', body='<label>Town <input></label>'
+	)
+	try:
+		run = executor.runs[-1]
+		summary = await agent._prepare_context(AgentStepInfo(0, 10))
+		obs = await service.state.observe(jev_browser, summary, executor.settings, executor.step)
+		target = obs.candidates['TYPE_TEXT'][0]
+		for n in (1, 2):
+			run.actions.append(
+				ActionRecord(
+					n=n,
+					step=1,
+					run_id=run.id,
+					operation='TYPE_TEXT',
+					target_key=target.key,
+					bu_action={'input': {'index': target.index, 'text': 'Luzern'}},
+					text='Luzern',
+					fingerprint_before=obs.fingerprint,
+					url_before=obs.url,
+					status='executed_ok',
+				)
+			)
+		helper = AsyncMock(return_value='Luzern')
+		monkeypatch.setattr(executor.helpers, 'text', helper)
+		await routed(agent, summary=summary)
+		assert len(fake.requests) == 1 and helper.await_count == 1 and 'assets' not in fake.requests[0]
+		assert run.handback and run.handback.reason == 'repeated_action'
+	finally:
+		await close_driver(agent)
+
+
+async def test_discarded_planner_image_prediction_is_not_an_execution(jev_browser, httpserver, tmp_path):
+	fake = _VisionJev(httpserver, [{'operation': 'CLICK', 'target': 'Enable'}])
+	agent, executor, _ = await start_stage(
+		jev_browser,
+		httpserver,
+		tmp_path,
+		screenshot_policy='smart',
+		screenshot_fields={'screenshot_required': True, 'screenshot_reason': 'Check the selected control.'},
+	)
+	try:
+		assert (await routed(agent, execute=False)).model_output is not None
+		assert len(fake.requests) == 1 and 'assets' in fake.requests[0]
+		await executor.aclose()
+		run = executor.runs[-1]
+		assert run.vision_at_start and run.vision and not run.executed_actions
+		assert run.actions[-1].status == 'discarded'
+		assert _is_repeated_empty([run, run], run.identity, True) and not _is_repeated_empty([run, run], run.identity, False)
+		assert await browser_eval(jev_browser, 'document.querySelector("output").textContent') == 'Default'
+	finally:
+		await close_driver(agent)
+
+
+@pytest.mark.parametrize('budget_exhausted', [False, True])
+async def test_no_effect_hands_back_before_another_request(budget_exhausted, jev_browser, httpserver, tmp_path):
+	fake = _VisionJev(httpserver, [{'operation': 'CLICK', 'target': 'Plain'}])
+	agent, executor, _ = await start_stage(jev_browser, httpserver, tmp_path, screenshot_policy='smart')
+	try:
+		run = executor.runs[-1]
+		run.no_effect_streak = 2
+		if budget_exhausted:
+			run.actions.append(
+				ActionRecord(
+					n=1,
+					step=1,
+					run_id=run.id,
+					operation='WAIT',
+					bu_action={'wait': {}},
+					fingerprint_before='old',
+					url_before=run.start_url,
+					status='executed_ok',
+				)
+			)
+			run.max_actions = 1
+		assert (await routed(agent)).model_output is None
+		assert run.handback and run.handback.reason == 'no_effect'
+		assert run.no_effect_streak == 2 and not fake.requests
+	finally:
+		await close_driver(agent)
+
+
+@pytest.mark.parametrize(
+	('previous_reason', 'rejected', 'review'),
+	[(None, False, False), ('step_done', False, False), ('step_done', True, True)]
+	+ [
+		(reason, False, True)
+		for reason in ('unable', 'low_confidence', 'no_effect', 'repeated_action', 'action_budget', 'system1_error')
+	],
+)
+def test_review_delegation(previous_reason, rejected, review):
+	previous = None
+	if previous_reason is not None:
+		previous = SubgoalRun(
+			id='sg1',
+			identity='stage',
+			params=DelegateSubgoalParams(objective='stage', completion='done', reason='review'),
+			max_actions=1,
+			started_step=1,
+			start_url='http://localhost',
+			start_site='localhost',
+			handback=Handback(reason=previous_reason, detail='observed', step=2),
+		)
+	assert _is_review_delegation(previous, rejected) is review
+
+
+async def test_smart_sends_each_stage_its_declared_input(jev_browser, httpserver, tmp_path, monkeypatch):
+	reason = 'Find Enable in the correct row.'
+	fake = _VisionJev(httpserver, [{'operation': 'CLICK', 'target': 'Enable'}] + [{'operation': 'STEP_DONE'}] * 3)
+	agent, executor, _ = await start_stage(
+		jev_browser,
+		httpserver,
+		tmp_path,
+		screenshot_policy='smart',
+		screenshot_fields={'screenshot_required': True, 'screenshot_reason': reason},
+	)
+	triggers = []
+	ask = executor.backend.ask
+
+	async def capture(state, questions, *, images=None):
+		triggers.append(executor.current_vision_trigger)
+		return await ask(state, questions, images=images)
+
+	monkeypatch.setattr(executor.backend, 'ask', capture)
+	try:
+		await routed(agent)
+		done = await routed(agent)
+		assert f'2 of 2 System1 decisions in this subgoal used the viewport image (requested by you: {reason})' in str(
+			done.context_messages[-1].content
+		)
+		assert REVIEW_REMINDER not in str(done.context_messages[-1].content)
+		for n, declaration in enumerate(({}, {'screenshot_required': False, 'screenshot_reason': 'Label is sufficient.'}), 1):
+			args = {'objective': f'Read stage {n}', 'completion': 'Page visible', 'reason': 'Advanced', **declaration}
+			out = await agent.tools.registry.execute_action('delegate_subgoal', args, browser_session=jev_browser)
+			assert not out.error
+			result = await routed(agent)
+			assert '(text-only stage)' in str(result.context_messages[-1].content)
+		assert triggers == ['planner', 'planner', None, None] and executor.current_vision_trigger is None
+		assert [req.mimetype for req, _ in httpserver.log if req.path == '/v1/systemone'] == [
+			'multipart/form-data',
+			'multipart/form-data',
+			'application/json',
+			'application/json',
+		]
+		for packet in fake.requests[:2]:
+			assert packet['state']['current_subgoal']['screenshot_guidance'] == {
+				'required': True,
+				'reason': reason,
+				'source': 'planner',
+			}
+			assert packet['state']['page']['screenshot'] in packet['assets']
+		for packet in fake.requests[2:]:
+			assert 'screenshot_guidance' not in packet['state']['current_subgoal']
+			assert 'assets' not in packet and 'screenshot' not in packet['state']['page']
+		events = _events(tmp_path / 'trace.jsonl')
+		assert [r['vision_trigger'] for r in events if r['event'] == 'system1_decision'] == triggers
+		starts = [r for r in events if r['event'] == 'subgoal_start']
+		assert [
+			(r['screenshot_required'], r['vision'], r['review_delegation'], r['previous_handback_reason']) for r in starts
+		] == [(True, True, False, None), (None, False, False, 'step_done'), (False, False, False, 'step_done')]
+		assert not any(r['event'] == 'screenshot_decision_missing' for r in events)
+		assert not fake.errors
+	finally:
+		await close_driver(agent)
+
+
+async def test_smart_review_missing_fields_and_changed_vision(jev_browser, httpserver, tmp_path):
+	fake = _VisionJev(httpserver, [{'operation': op} for op in ('UNABLE', 'UNABLE', 'STEP_DONE', 'UNABLE')])
+	agent, executor, params = await start_stage(
+		jev_browser, httpserver, tmp_path, screenshot_policy='smart', checks=JevChecks(confidence='off')
+	)
+	try:
+		first = await routed(agent)
+		assert REVIEW_REMINDER in str(first.context_messages[-1].content)
+		assert not (await executor.delegate(params, jev_browser)).error
+		assert executor.runs[-1].review_delegation and executor.runs[-1].screenshot_declared is None
+		await routed(agent)
+		assert (await executor.delegate(params, jev_browser)).error
+
+		requested = DelegateSubgoalParamsSmart.model_validate(
+			{**params.model_dump(), 'screenshot_required': True, 'screenshot_reason': '  '}
+		)
+		assert not (await executor.delegate(requested, jev_browser)).error
+		done = await routed(agent)
+		assert REVIEW_REMINDER not in str(done.context_messages[-1].content)
+		default_reason = 'Planner requested the image without a specific reason.'
+		assert fake.requests[2]['state']['current_subgoal']['screenshot_guidance']['reason'] == default_reason
+		assert f'(requested by you: {default_reason})' in str(done.context_messages[-1].content)
+		assert (await executor.delegate(requested, jev_browser)).error
+		rejected = requested.model_copy(
+			update={'screenshot_required': False, 'screenshot_reason': None, 'review_note': 'The result is still missing.'}
+		)
+		assert not (await executor.delegate(rejected, jev_browser)).error
+		assert executor.runs[-1].review_delegation and executor.runs[-1].screenshot_declared is False
+		await routed(agent)
+		assert 'assets' not in fake.requests[-1]
+		executor.on_new_task()
+		assert not (await executor.delegate(params, jev_browser)).error
+		assert not executor.runs[-1].review_delegation
+		events = _events(tmp_path / 'trace.jsonl')
+		assert [(r['run_id'], r['previous_handback_reason']) for r in events if r['event'] == 'screenshot_decision_missing'] == [
+			('sg2', 'unable')
+		]
+		assert [(r['run_id'], r['screenshot_required']) for r in events if r['event'] == 'screenshot_reason_missing'] == [
+			('sg3', True),
+			('sg4', False),
+		]
+		assert [r['reason'] for r in events if r['event'] == 'delegate_refused'] == ['no_action_twice', 'review_note_missing']
+		assert not fake.errors
+	finally:
+		await close_driver(agent)
+
+
+async def test_smart_image_rejection_overrides_later_planner_requests(jev_browser, httpserver, tmp_path):
+	fake = _VisionJev(httpserver, [{'operation': 'CLICK', 'target': 'Enable'}, {'operation': 'UNABLE'}, {'operation': 'UNABLE'}])
+	agent, executor, params = await start_stage(
+		jev_browser,
+		httpserver,
+		tmp_path,
+		screenshot_policy='smart',
+		screenshot_fields={'screenshot_required': True, 'screenshot_reason': 'Identify the row by color.'},
+	)
+	try:
+		assert (await routed(agent)).model_output is not None
+		httpserver.expect_oneshot_request(
+			'/v1/systemone', method='POST', headers={'TypeSafe-Danger-Zone-Images': 'true'}
+		).respond_with_data(status=415)
+		first = await routed(agent)
+		assert 'disabled for this task after Jev rejected an image (HTTP 415); 1 of 2' in str(first.context_messages[-1].content)
+		assert REVIEW_REMINDER not in str(first.context_messages[-1].content)
+		assert not (await executor.delegate(params, jev_browser)).error
+		assert executor.runs[-1].screenshot_declared is True
+		second = await routed(agent)
+		assert 'disabled for this task after Jev rejected an image (HTTP 415); 0 of 1' in str(second.context_messages[-1].content)
+		assert REVIEW_REMINDER not in str(second.context_messages[-1].content)
+		rows = [r for r in _events(tmp_path / 'trace.jsonl') if r['event'] == 'system1_decision']
+		assert [r['vision_trigger'] for r in rows] == ['planner', 'planner', None, None]
+		assert rows[1]['outcome'] == rows[2]['fallback_from'] == 'vision_rejected'
+		assert 'screenshot_guidance' not in fake.requests[1]['state']['current_subgoal']
+		assert [req.mimetype for req, _ in httpserver.log if req.path == '/v1/systemone'] == [
+			'multipart/form-data',
+			'multipart/form-data',
+			'application/json',
+			'application/json',
+		]
+		assert executor.current_vision_trigger is None and not fake.errors
+	finally:
+		await close_driver(agent)
+
+
+async def test_rejected_image_falls_back_to_text_for_the_task(jev_browser, httpserver, tmp_path, monkeypatch):
+	wire_jpeg = tmp_path / 'received-image.jpg'
+	wire_image_request = tmp_path / 'received-image-request.json'
+
+	def reject(request):
+		wire_jpeg.write_bytes(request.files['page-screenshot'].read())
+		wire_image_request.write_text(request.form['request'], encoding='utf-8')
+		return Response(status=415)
+
+	image_requests(httpserver).respond_with_handler(reject)
+	click = {'operation': 'CLICK', 'target': 'Enable'}
+	fake = FakeJev(httpserver, [click, click, {'operation': 'STEP_DONE'}, {'operation': 'CLICK', 'target': 'Reset'}])
+	conversations = tmp_path / 'conversations'
+	agent, executor, params = await start_stage(
+		jev_browser, httpserver, tmp_path, screenshot_policy='always', save_conversation_path=conversations
+	)
+	off_agent = Agent(
+		task=agent.task,
+		llm=create_mock_llm(),
+		browser_session=jev_browser,
+		use_judge=False,
+		jev=executor.settings.model_copy(update={'screenshot_policy': 'off', 'trace_path': tmp_path / 'off.jsonl'}),
+	)
+	try:
+		# Send a real off request against this exact summary without executing its prediction.
+		assert off_agent._jev is not None
+		await off_agent._jev.delegate(params, jev_browser)
+		summary = await agent._prepare_context(AgentStepInfo(0, 30))
+		assert (await off_agent._jev.route(off_agent, summary)).model_output is not None
+		off_body = httpserver.log[-1][0].get_data()
+		(tmp_path / 'received-off.json').write_bytes(off_body)
+		cut = len(httpserver.log)
+
+		observe = AsyncMock(wraps=service.state.observe)
+		prepare = Mock(wraps=service.prepare_screenshot)
+		monkeypatch.setattr(service.state, 'observe', observe)
+		monkeypatch.setattr(service, 'prepare_screenshot', prepare)
+		run = executor.runs[-1]
+		step = executor.step
+		assert (await routed(agent, summary=summary)).model_output is not None
+		observe.assert_awaited_once_with(jev_browser, summary, executor.settings, step)
+		prepare.assert_called_once()
+		assert (run.decisions, run.vision_decisions) == (1, 0) and run.handback is None
+		assert [action.operation for action in run.executed_actions] == ['CLICK']
+		assert await browser_eval(jev_browser, 'document.querySelector("output").textContent') == 'Enabled'
+
+		received = [(req, res.status_code) for req, res in httpserver.log[cut:] if req.path == '/v1/systemone']
+		assert [(req.mimetype, status) for req, status in received] == [('multipart/form-data', 415), ('application/json', 200)]
+		text_body = received[1][0].get_data()
+		(tmp_path / 'received-fallback.json').write_bytes(text_body)
+		assert text_body == off_body
+		wire = json.loads(text_body)
+		assert 'assets' not in wire and not {'screenshot', 'viewport'} & wire['state']['page'].keys()
+		assert all(
+			'rect' not in item for key, q in wire['questions'].items() if key != 'operation' for item in q['criteria'].values()
+		)
+		assert VISION_RULES not in wire['questions']['operation']['instructions']
+		events = _events(tmp_path / 'trace.jsonl')
+		assert not any(row['event'] == 'handback' for row in events)
+		assert [
+			(r['event'], r['status'], r['run_id'], r['step'])
+			for r in events
+			if r['event'] in {'vision_rejected', 'vision_disabled'}
+		] == [('vision_rejected', 415, run.id, step), ('vision_disabled', 415, run.id, step)]
+		rejected, fallback = (r for r in events if r['event'] == 'system1_decision')
+		assert (rejected['outcome'], rejected['vision'], rejected['vision_trigger']) == ('vision_rejected', True, 'policy')
+		assert (fallback['outcome'], fallback['vision'], fallback['vision_trigger'], fallback['fallback_from']) == (
+			'execute',
+			False,
+			None,
+			'vision_rejected',
+		)
+		assert rejected['image_bytes'] == wire_jpeg.stat().st_size and rejected['rect_count'] > 0
+		assert fallback['image_bytes'] == fallback['rect_count'] == 0 and fallback['image_size'] is None
+
+		saved = [json.loads(path.read_text(encoding='utf-8')) for path in conversations.glob('system1_*.json')]
+		assert len(saved) == 2
+		records = {r['decision']['outcome']: r for r in saved}
+		image_record = records['vision_rejected']
+		assert image_record['request'] == json.loads(wire_image_request.read_bytes())
+		ref = image_record['request']['state']['page']['screenshot']
+		part = image_record['request']['assets'][ref]['part']
+		assert (conversations / image_record['request_images'][part]).read_bytes() == wire_jpeg.read_bytes()
+		assert records['execute']['request'] == wire and not records['execute'].get('request_images')
+		usage = executor.usage_by_role()['system1']
+		assert (
+			usage['decisions'],
+			usage['calls'],
+			usage['vision_requests'],
+			usage['text_requests'],
+			usage['vision_rejections'],
+		) == (1, 2, 1, 1, 1)
+		assert usage['vision_disabled'] == {'status': 415, 'step': step}
+
+		prepare.reset_mock()
+		next_step = await routed(agent)
+		assert next_step.model_output is None and run.handback and run.handback.reason == 'step_done'
+		assert 'HTTP 415); 0 of 2 System1 decisions' in next_step.context_messages[-1].content
+		await close_driver(agent)
+		agent.add_new_task('Reset the controls')
+		assert executor.active_run is None
+		assert not (await executor.delegate(params, jev_browser)).error
+		assert (await routed(agent)).model_output is not None
+		assert await browser_eval(jev_browser, 'document.querySelector("output").textContent') == 'Default'
+		prepare.assert_not_called()
+		events = _events(tmp_path / 'trace.jsonl')
+		assert [r['event'] for r in events if r['event'].startswith('vision_')] == ['vision_rejected', 'vision_disabled']
+		subsequent = [r for r in events if r['event'] == 'system1_decision'][2:]
+		assert len(subsequent) == 2 and all(
+			r['vision'] is False and r['vision_trigger'] is None and r['vision_disabled'] is True for r in subsequent
+		)
+		assert len(fake.requests) == 4 and not fake.errors
+		assert fake.requests[-1]['state']['original_goal'] == 'Reset the controls'
+		assert executor.usage_by_role()['system1']['vision_disabled'] == usage['vision_disabled']
+	finally:
+		await close_driver(off_agent)
+		await close_driver(agent)
+
+
+@pytest.mark.parametrize('status', [400, 415])
+async def test_last_attempt_image_rejection_falls_back(jev_browser, httpserver, tmp_path, monkeypatch, status):
+	# The first attempt failed transiently. Only the final status decides whether to disable images.
+	monkeypatch.setattr(backends, 'JEV_RETRY_DELAYS', (0, 0))
+	httpserver.expect_oneshot_request('/v1/systemone', method='POST').respond_with_data(status=503)
+	image_requests(httpserver).respond_with_data(status=status)
+	fake = FakeJev(httpserver, [{'operation': 'CLICK', 'target': 'Enable'}])
+	agent, executor, _ = await start_stage(jev_browser, httpserver, tmp_path, screenshot_policy='always')
+	try:
+		assert (await routed(agent)).model_output is not None
+		assert len(fake.requests) == 1 and not fake.errors
+		usage = executor.usage_by_role()['system1']
+		assert (
+			usage['decisions'],
+			usage['calls'],
+			usage['vision_requests'],
+			usage['text_requests'],
+			usage['vision_rejections'],
+		) == (1, 3, 2, 1, 1)
+		assert usage['vision_disabled']['status'] == status
+	finally:
+		await close_driver(agent)
+
+
+async def test_oversized_image_falls_back_for_that_request_only(jev_browser, httpserver, tmp_path, monkeypatch):
+	# 413 says this upload was too large, not that Jev refuses images. The next decision may send a smaller one.
+	# The image upload first fails transiently; only the final 413 decides how the rejection is handled.
+	monkeypatch.setattr(backends, 'JEV_RETRY_DELAYS', (0, 0))
+	for status in (503, 413):
+		httpserver.expect_oneshot_request(
+			'/v1/systemone', method='POST', headers={'TypeSafe-Danger-Zone-Images': 'true'}
+		).respond_with_data(status=status)
+
+	def accepted_image(request):
+		answers = {}
+		for name, question in json.loads(request.form['request'])['questions'].items():
+			keys = question['criteria']
+			choice = 'STEP_DONE' if name == 'operation' else next(iter(keys))
+			answers[name] = {'choice': choice, 'confidence': 1, 'probabilities': {key: float(key == choice) for key in keys}}
+		return Response(json.dumps({'answers': answers}), mimetype='application/json')
+
+	image_requests(httpserver).respond_with_handler(accepted_image)
+	fake = FakeJev(httpserver, [{'operation': 'CLICK', 'target': 'Enable'}])
+	agent, executor, _ = await start_stage(jev_browser, httpserver, tmp_path, screenshot_policy='always')
+	try:
+		assert (await routed(agent)).model_output is not None
+		assert len(fake.requests) == 1 and not fake.errors
+		run = executor.runs[-1]
+		assert executor._vision_wanted(run)
+		handback = await routed(agent)
+		assert handback.model_output is None and run.handback and run.handback.reason == 'step_done'
+		assert (run.decisions, run.vision_decisions) == (2, 1)
+		usage = executor.usage_by_role()['system1']
+		assert (usage['decisions'], usage['calls'], usage['vision_requests'], usage['text_requests']) == (2, 4, 3, 1)
+		assert usage['vision_rejections'] == 1 and usage['vision_disabled'] is None
+		assert 'disabled for this task' not in str(handback.context_messages[-1].content)
+		events = _events(tmp_path / 'trace.jsonl')
+		assert [(r['event'], r.get('status'), r.get('scope')) for r in events if r['event'].startswith('vision_')] == [
+			('vision_rejected', 413, 'request')
+		]
+		decisions = [r for r in events if r['event'] == 'system1_decision']
+		assert [(r['outcome'], r['vision']) for r in decisions] == [
+			('vision_rejected', True),
+			('execute', False),
+			('handback', True),
+		]
+	finally:
+		await close_driver(agent)
+
+
+@pytest.mark.parametrize(
+	('failure', 'attempts'), [(401, 1), (403, 1), (408, 1), (429, 3), (500, 1), (503, 3), ('transport', 3), ('malformed', 1)]
+)
+async def test_other_image_failures_keep_vision(jev_browser, httpserver, tmp_path, monkeypatch, failure, attempts):
+	monkeypatch.setattr(backends, 'JEV_RETRY_DELAYS', (0, 0))
+	agent, executor, params = await start_stage(jev_browser, httpserver, tmp_path, screenshot_policy='always')
+	transports = []
+
+	def accepted_image(request):
+		answers = {}
+		for name, question in json.loads(request.form['request'])['questions'].items():
+			keys = question['criteria']
+			choice = 'STEP_DONE' if name == 'operation' else next(iter(keys))
+			answers[name] = {'choice': choice, 'confidence': 1, 'probabilities': {key: float(key == choice) for key in keys}}
+		return Response(json.dumps({'answers': answers}), mimetype='application/json')
+
+	try:
+		with monkeypatch.context() as network:
+			if failure == 'transport':
+
+				async def disconnect(request):
+					transports.append(request.headers['Content-Type'].split(';')[0])
+					raise httpx.ReadError('connection closed', request=request)
+
+				assert isinstance(executor.backend, backends.JevBackend)
+				network.setattr(executor.backend._client, 'send', disconnect)
+			else:
+				for _ in range(attempts):
+					httpserver.expect_oneshot_request('/v1/systemone', method='POST').respond_with_data(
+						'not JSON' if failure == 'malformed' else '', status=200 if failure == 'malformed' else failure
+					)
+			handback = await routed(agent)
+			assert handback.model_output is None and REVIEW_REMINDER not in str(handback.context_messages[-1].content)
+		failed = executor.runs[-1]
+		assert failed.handback and failed.handback.reason == 'system1_error'
+		assert (failed.decisions, failed.vision_decisions) == (1, 0)
+
+		image_requests(httpserver).respond_with_handler(accepted_image)
+		assert not (await executor.delegate(params, jev_browser)).error
+		accepted = await routed(agent)
+		run = executor.runs[-1]
+		assert run.handback and run.handback.reason == 'step_done'
+		assert (run.decisions, run.vision_decisions) == (1, 1)
+		assert (
+			'Screenshots: 1 of 1 System1 decisions in this subgoal used the viewport image.'
+			in accepted.context_messages[-1].content
+		)
+		request_types = transports + [req.mimetype for req, _ in httpserver.log if req.path == '/v1/systemone']
+		assert request_types == ['multipart/form-data'] * (attempts + 1)
+		usage = executor.usage_by_role()['system1']
+		assert usage['vision_requests'] == usage['calls'] == attempts + 1
+		assert usage['text_requests'] == usage['vision_rejections'] == 0 and usage['vision_disabled'] is None
+		events = _events(tmp_path / 'trace.jsonl')
+		assert not any(r['event'] in ('vision_disabled', 'vision_rejected') for r in events)
+	finally:
+		await close_driver(agent)
+
+
+@pytest.mark.parametrize('rejected', [415, 413])
+@pytest.mark.parametrize(('status', 'attempts'), [(500, 1), (503, 3)])
+async def test_fallback_text_failure_reports_image_rejection(
+	jev_browser, httpserver, tmp_path, monkeypatch, status, attempts, rejected
+):
+	monkeypatch.setattr(backends, 'JEV_RETRY_DELAYS', (0, 0))
+	image_requests(httpserver).respond_with_data(status=rejected)
+	httpserver.expect_request('/v1/systemone', method='POST').respond_with_data(status=status)
+	agent, executor, _ = await start_stage(jev_browser, httpserver, tmp_path, screenshot_policy='always')
+	try:
+		out = await routed(agent)
+		run = executor.runs[-1]
+		assert out.model_output is None and run.handback and run.handback.reason == 'system1_error'
+		disabled = 'Screenshots: disabled for this task after Jev rejected an image (HTTP 415); 0 of 1 System1 decisions in this subgoal used the viewport image.'
+		if rejected == 415:
+			assert run.handback.detail.endswith('Screenshots were disabled after Jev rejected an image (HTTP 415).')
+			assert disabled in out.context_messages[-1].content
+		else:
+			assert run.handback.detail.endswith(
+				'Jev rejected the image as too large (HTTP 413), and the text-only retry also failed.'
+			)
+			assert 'disabled for this task' not in out.context_messages[-1].content
+			assert executor._vision_wanted(run)
+		assert not run.actions and executor.pending_record is None
+		usage = executor.usage_by_role()['system1']
+		assert (usage['decisions'], usage['vision_requests'], usage['text_requests'], usage['vision_rejections']) == (
+			1,
+			1,
+			attempts,
+			1,
+		)
+		assert (usage['vision_disabled'] or {}).get('status') == (415 if rejected == 415 else None)
+	finally:
+		await close_driver(agent)
+
+
+async def test_cancelled_fallback_is_archived_as_text(jev_browser, httpserver, tmp_path):
+	arrived = asyncio.Event()
+	release = threading.Event()
+	loop = asyncio.get_running_loop()
+
+	def wait_for_cancellation(request):
+		assert request.mimetype == 'application/json'
+		loop.call_soon_threadsafe(arrived.set)
+		release.wait(timeout=10)
+		return Response('{}', mimetype='application/json')
+
+	image_requests(httpserver).respond_with_data(status=415)
+	httpserver.expect_request('/v1/systemone', method='POST').respond_with_handler(wait_for_cancellation)
+	conversations = tmp_path / 'conversations'
+	agent, executor, _ = await start_stage(
+		jev_browser, httpserver, tmp_path, screenshot_policy='always', save_conversation_path=conversations
+	)
+	task = asyncio.create_task(routed(agent, execute=False))
+	try:
+		await asyncio.wait_for(arrived.wait(), timeout=10)
+		task.cancel()
+		with pytest.raises(asyncio.CancelledError):
+			await task
+		rejected, interrupted = (r for r in _events(tmp_path / 'trace.jsonl') if r['event'] == 'system1_decision')
+		assert rejected['outcome'] == 'vision_rejected' and rejected['vision'] is True
+		assert interrupted['outcome'] == 'interrupted' and interrupted['fallback_from'] == 'vision_rejected'
+		assert interrupted['vision'] is False and interrupted['image_bytes'] == 0 and interrupted['vision_trigger'] is None
+		assert [a['error_type'] for a in interrupted['attempts']] == ['CancelledError']
+		records = [json.loads(path.read_text(encoding='utf-8')) for path in conversations.glob('system1_*.json')]
+		assert len(records) == 2
+		interrupted_record = next(r for r in records if r['decision']['outcome'] == 'interrupted')
+		assert 'assets' not in interrupted_record['request'] and not interrupted_record.get('request_images')
+		assert executor.pending_record is None and not executor.runs[-1].actions
+		usage = executor.usage_by_role()['system1']
+		assert (usage['decisions'], usage['calls'], usage['vision_requests'], usage['text_requests']) == (1, 2, 1, 1)
+	finally:
+		release.set()
+		task.cancel()
+		await asyncio.gather(task, return_exceptions=True)
+		await close_driver(agent)
 
 
 @pytest.mark.parametrize(
@@ -524,7 +1490,9 @@ async def test_handbacks_use_actual_page_and_results(case, steps, limit, expecte
 	)
 	try:
 		for _ in range(len(steps) + 1):
-			if (await routed(agent)).model_output is None:
+			handback_result = await routed(agent)
+			if handback_result.model_output is None:
+				assert REVIEW_REMINDER not in str(handback_result.context_messages[-1].content)
 				break
 		handback = e.runs[-1].handback
 		assert handback and handback.reason == expected, handback

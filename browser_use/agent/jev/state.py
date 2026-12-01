@@ -5,23 +5,26 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import re
 from collections import Counter, defaultdict
 from collections.abc import Iterator
-from dataclasses import replace
+from dataclasses import dataclass, fields
+from difflib import SequenceMatcher
+from functools import partial
 from math import isfinite
 from typing import Any
 from urllib.parse import urljoin
 
-from browser_use.agent.jev import rules
-from browser_use.agent.jev.views import Candidate, JevSettings, Observation
+from browser_use.agent.jev import rules, scroll_regions
+from browser_use.agent.jev.views import Candidate, JevSettings, Observation, ScrollEffect, ScrollObservation, ScrollRegion
 from browser_use.browser.session import BrowserSession
 from browser_use.browser.views import BrowserStateSummary
 from browser_use.dom.views import EnhancedDOMTreeNode, SerializedDOMState
 
 logger = logging.getLogger(__name__)
 
-VISIBLE_TEXT_SCRIPT = r"""(() => {
+_VIEWPORT_BODY = r"""(() => {
 	const LIMIT = 50000;
 	const vw = window.innerWidth || document.documentElement.clientWidth;
 	const vh = window.innerHeight || document.documentElement.clientHeight;
@@ -81,56 +84,183 @@ VISIBLE_TEXT_SCRIPT = r"""(() => {
 		const text = (a.innerText || a.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
 		if (text) links.push({ text: text.slice(0, 300), url: a.href });
 	}
-	let scrollAtCenter = null;
-	for (let el = document.elementFromPoint(vw / 2, vh / 2); el; el = el.parentElement) {
-		if (el === document.scrollingElement || !/^(auto|scroll)$/.test(getComputedStyle(el).overflowY)) continue;
-		const total = el.scrollHeight - el.clientHeight;
-		if (total < 1) continue;
-		scrollAtCenter = [Math.max(0, el.scrollTop), Math.max(0, total - el.scrollTop)];
-		break;
+	const html = document.documentElement;
+	const nearestVerticalScroller = (hit) => {
+		for (let el = hit; el; el = el.parentElement) {
+			if (el === document.scrollingElement || !/^(auto|scroll)$/.test(getComputedStyle(el).overflowY)) continue;
+			if (el.scrollHeight - el.clientHeight >= 1) return el;
+		}
+		return null;
+	};
+	const centerHit = document.elementFromPoint(vw / 2, vh / 2);
+	const centerElement = nearestVerticalScroller(centerHit);
+	const scrollAtCenter = centerElement ? [Math.max(0, centerElement.scrollTop),
+		Math.max(0, centerElement.scrollHeight - centerElement.clientHeight - centerElement.scrollTop)] : null;
+	// Browser Use's native scroll gesture uses the center of the layout viewport, excluding scrollbars.
+	const gestureHit = document.elementFromPoint((html.clientWidth || vw) / 2, (html.clientHeight || vh) / 2);
+	const gestureCenter = gestureHit === centerHit ? centerElement : nearestVerticalScroller(gestureHit);
+	const rootStyle = getComputedStyle(html);
+	const overflowFromBody = document.body && rootStyle.overflowX === 'visible' && rootStyle.overflowY === 'visible';
+	const rootOverflowY = overflowFromBody ? getComputedStyle(document.body).overflowY : rootStyle.overflowY;
+	const centerPath = [];
+	for (let el = gestureCenter; el; el = el.parentElement) {
+		let index = 0;
+		for (let sibling = el.previousElementSibling; sibling; sibling = sibling.previousElementSibling) index++;
+		centerPath.push(el.localName + ':' + index);
 	}
-	return { centerScroll: scrollAtCenter, url: location.href, title: document.title, document: performance.timeOrigin, scroll: [scrollX, scrollY], text: lines.join('\n').slice(0, LIMIT), links, viewport: { width: vw, height: vh } };
-})()"""
+	const scrollDiagnostics = {rootOverflowY, centerY: gestureCenter?.scrollTop ?? null,
+		centerMatchesCandidate: gestureCenter === centerElement,
+		centerPath: gestureCenter ? centerPath.reverse().join('/') : null,
+		centerEmbedded: Boolean(gestureHit?.matches('iframe,frame') || gestureHit?.shadowRoot)};
+	const viewport = {centerScroll: scrollAtCenter, url: location.href, title: document.title, document: performance.timeOrigin,
+		scroll: [scrollX, scrollY], text: lines.join('\n').slice(0, LIMIT), links, viewport: {width: vw, height: vh},
+		scrollDiagnostics};
+"""
+VISIBLE_TEXT_SCRIPT = _VIEWPORT_BODY + 'return viewport; })()'
+_VIEWPORT_WITH_REGIONS = (
+	_VIEWPORT_BODY
+	+ scroll_regions.OBSERVE_JS
+	+ 'return [JSON.stringify({...viewport, regions}), centerElement, ...regionNodes]; })()'
+)
 
 
-async def read_visible_text(browser_session: BrowserSession) -> dict[str, Any]:
+async def _legacy_viewport(cdp) -> dict:
+	result = await cdp.cdp_client.send.Runtime.evaluate(
+		params={'expression': VISIBLE_TEXT_SCRIPT, 'returnByValue': True}, session_id=cdp.session_id
+	)
+	value = result['result'].get('value')
+	if not isinstance(value, dict) or 'text' not in value:
+		raise ValueError('Invalid viewport response')
+	return {**value, 'target_id': cdp.target_id}
+
+
+async def read_visible_text(browser_session: BrowserSession, *, include_regions: bool = True) -> dict[str, Any]:
 	"""Read main-document text and links from a single viewport in one CDP request."""
 	try:
 		cdp = await browser_session.get_or_create_cdp_session()
-		result = await cdp.cdp_client.send.Runtime.evaluate(
-			params={'expression': VISIBLE_TEXT_SCRIPT, 'returnByValue': True}, session_id=cdp.session_id
-		)
-		value = result['result'].get('value')
-		if isinstance(value, dict) and 'text' in value:
-			return {**value, 'target_id': cdp.target_id}
+		if not include_regions:
+			return await _legacy_viewport(cdp)
+		try:
+			result = await cdp.cdp_client.send.Runtime.evaluate(
+				params={
+					'expression': _VIEWPORT_WITH_REGIONS,
+					'serializationOptions': {'serialization': 'deep', 'maxDepth': 2, 'additionalParameters': {'maxNodeDepth': 0}},
+				},
+				session_id=cdp.session_id,
+			)
+		except Exception as exc:
+			message = str(exc).lower()
+			if any(name in message for name in ('serializationoptions', 'maxnodedepth')) and any(
+				word in message for word in ('invalid', 'unknown', 'unsupported', 'not found', 'unrecognized')
+			):
+				return await _legacy_viewport(cdp)
+			raise
+		remote = result['result']
+		try:
+			items = remote.get('deepSerializedValue', {}).get('value', [])
+			if items and 'exceptionDetails' not in result:
+				value = json.loads(items[0]['value'])
+				center = items[1].get('value') or {}
+				value['centerBackendNodeId'] = center.get('backendNodeId')
+				for region, item in zip(value['regions'], items[2:], strict=True):
+					region['backendNodeId'] = (item.get('value') or {}).get('backendNodeId')
+				return {**value, 'target_id': cdp.target_id}
+		finally:
+			if object_id := remote.get('objectId'):
+				await cdp.cdp_client.send.Runtime.releaseObject(params={'objectId': object_id}, session_id=cdp.session_id)
+		if 'exceptionDetails' not in result and 'deepSerializedValue' not in remote:
+			# Older endpoints ignore the serialization option and return an ordinary array handle.
+			return await _legacy_viewport(cdp)
 		logger.debug('Could not read viewport: %s', result.get('exceptionDetails', {}).get('text'))
 	except Exception as exc:
 		logger.debug('Could not read viewport: %s', exc)
 	return {'text': '', 'links': [], 'viewport': {'width': 0, 'height': 0}, 'url': '', 'title': ''}
 
 
-async def capture_aligned_state(browser: BrowserSession, *, include_recent_events: bool) -> BrowserStateSummary:
+def _alignment(view: dict) -> dict:
+	# The PR5 fields include the document identity. Only a region's node identity and scroll position
+	# affect this comparison; labels, lazy-loaded dimensions and moving boxes can change independently.
+	stable = {k: v for k, v in view.items() if k not in ('regions', 'scrollDiagnostics')}
+	stable['regions'] = [(r['backendNodeId'], r['scrollTop']) for r in view.get('regions', []) if r.get('backendNodeId')]
+	return stable
+
+
+@dataclass(kw_only=True)
+class UnalignedState(BrowserStateSummary):
+	"""The two rejected comparisons belong to this exact failed observation."""
+
+	alignment_attempts: list[dict[str, Any]]
+
+
+def _alignment_attempt(attempt: int, before: dict, after: dict, summary_url: str) -> dict[str, Any]:
+	old, new = _alignment(before), _alignment(after)
+	components = sorted(
+		k for k in old.keys() | new.keys() if k != 'regions' and (k not in old or k not in new or old[k] != new[k])
+	)
+	if ('url' not in components) and (not after.get('url') or (summary_url and summary_url != after['url'])):
+		components.append('url')
+	old_regions = {r['backendNodeId']: r for r in before.get('regions', []) if r.get('backendNodeId')}
+	new_regions = {r['backendNodeId']: r for r in after.get('regions', []) if r.get('backendNodeId')}
+	same_document = before.get('document') == after.get('document') and before.get('target_id') == after.get('target_id')
+	if list(old_regions) != list(new_regions) or ((old_regions or new_regions) and not same_document):
+		components.append('regions.identity')
+	shared = old_regions.keys() & new_regions.keys() if same_document else set()
+	ignored = []
+	for name, keys in [
+		('regions.scroll', ('scrollTop',)),
+		('regions.name', ('name',)),
+		('regions.size', ('scrollHeight', 'clientHeight')),
+	]:
+		if any(old_regions[node].get(k) != new_regions[node].get(k) for node in shared for k in keys):
+			(components if name == 'regions.scroll' else ignored).append(name)
+	removed = added = 0
+	if 'text' in components:
+		diff = SequenceMatcher(
+			None, before.get('text', '').splitlines(keepends=True), after.get('text', '').splitlines(keepends=True)
+		)
+		for operation, i, j, k, end in diff.get_opcodes():
+			if operation != 'equal':
+				removed += j - i
+				added += end - k
+	return {
+		'attempt': attempt,
+		'components': components,
+		'ignored_components': ignored,
+		'text': {'before_changed_lines': removed, 'after_changed_lines': added},
+	}
+
+
+async def capture_aligned_state(
+	browser: BrowserSession, *, include_recent_events: bool, include_regions: bool = True
+) -> BrowserStateSummary:
 	"""Bracket the native DOM capture with viewport reads to catch navigation and delayed content."""
-	before = await read_visible_text(browser)
+	read = read_visible_text if include_regions else partial(read_visible_text, include_regions=False)
+	before = await read(browser)
+	rejected: list[tuple[dict, dict, str]] = []
 	for _ in range(2):
 		summary = await browser.get_browser_state_summary(include_screenshot=True, include_recent_events=include_recent_events)
-		after = await read_visible_text(browser)
+		after = await read(browser)
 		matches_url = not summary.url or summary.url == after['url']
-		if matches_url and after['url'] and before == after:
+		if matches_url and after['url'] and _alignment(before) == _alignment(after):
 			summary.jev_viewport = after
 			return summary
+		rejected.append((before, after, summary.url))
 		before = after
 
 	# These selectors must not survive a capture made across two versions of the page.
 	browser.update_cached_selector_map({})
 	detail = 'Page changed while taking its DOM snapshot. Observe again before choosing an element.'
-	return replace(
-		summary,
+	data = {f.name: getattr(summary, f.name) for f in fields(BrowserStateSummary)}
+	data.update(
 		dom_state=SerializedDOMState(_root=None, selector_map={}),
 		screenshot=None,
 		url=after['url'] or summary.url,
 		title=after['title'] or summary.title,
 		state_error=summary.state_error or detail,
+		jev_viewport=None,
+	)
+	return UnalignedState(
+		**data, alignment_attempts=[_alignment_attempt(index, old, new, url) for index, (old, new, url) in enumerate(rejected, 1)]
 	)
 
 
@@ -631,7 +761,26 @@ def _visible(node: EnhancedDOMTreeNode, width: int, height: int) -> bool:
 	)
 
 
-def _element(index: int, node: EnhancedDOMTreeNode, url: str, settings: JevSettings) -> Candidate:
+def _viewport_rect(node: EnhancedDOMTreeNode, width: int, height: int) -> dict[str, int] | None:
+	rect = node.absolute_position
+	if rect is None:
+		return None
+	x, y = rect.x, rect.y
+	# BU adds each iframe's border-box origin. Its document starts inside the border.
+	parent = node.parent
+	while parent is not None:
+		if parent.tag_name in {'iframe', 'frame'} and parent.snapshot_node and (client := parent.snapshot_node.clientRects):
+			x += client.x
+			y += client.y
+		parent = parent.parent
+	left, top = max(0, math.floor(x)), max(0, math.floor(y))
+	right, bottom = min(width, math.ceil(x + rect.width)), min(height, math.ceil(y + rect.height))
+	if left >= right or top >= bottom:
+		return None
+	return {'x': left, 'y': top, 'w': right - left, 'h': bottom - top}
+
+
+def _element(index: int, node: EnhancedDOMTreeNode, url: str, settings: JevSettings, width: int, height: int) -> Candidate:
 	attrs, tag, role, states = node.attributes, node.tag_name, _role(node), _states(node)
 	context, form_key, dialog_key = _context(node)
 	kind = attrs.get('type', 'text').lower() if tag == 'input' else None
@@ -663,6 +812,7 @@ def _element(index: int, node: EnhancedDOMTreeNode, url: str, settings: JevSetti
 		placeholder=_short(attrs.get('placeholder'), 80) or None,
 		href=href[:200] if href and rules.http_url(href) else None,
 		context=context,
+		rect=_viewport_rect(node, width, height),
 		editable=editable,
 		is_submit=rules.is_ordinary_submit(tag, kind, attrs.get('type'), bool(form_key or 'form' in attrs)),
 		risky_effect=rules.risky_effect(role, name, settings.risky_action_labels)
@@ -731,6 +881,8 @@ def fingerprint(obs: Observation) -> str:
 			for c in sorted(candidates.values(), key=lambda c: c.key)
 		],
 	]
+	if obs.scroll_regions:
+		payload.append([(r.key, r.scroll_top, r.scroll_height, r.client_height) for r in obs.scroll_regions])
 	return hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode()).hexdigest()[:16]
 
 
@@ -748,14 +900,54 @@ def evidence_key(obs: Observation) -> str:
 	return hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode()).hexdigest()[:16]
 
 
+def scroll_effect(before: Observation | None, after: Observation, target: Candidate | None) -> ScrollEffect:
+	effect = ScrollEffect(target_key=target.key if target else None)
+	if before is None:
+		return effect
+	if before.url and after.url:
+		effect.url_changed = before.url != after.url
+	first, last = before.scroll_observation, after.scroll_observation
+	if first is None or last is None or (first.target_id, first.document) != (last.target_id, last.document):
+		return effect
+
+	effect.root_delta_y = last.root_y - first.root_y
+	if first.center_id is not None and last.center_id is not None:
+		same_center = first.center_id == last.center_id
+	else:
+		same_center = first.center_path is not None and first.center_path == last.center_path
+	if same_center and first.center_y is not None and last.center_y is not None:
+		effect.center_delta_y = last.center_y - first.center_y
+	if target is None:
+		return effect
+
+	if target.key == 'page' or target.index == 0:
+		# A gesture can enter a frame or shadow tree whose internal scroll position the top-level read cannot see.
+		center_measured = effect.center_delta_y is not None or first.center_y is None and last.center_y is None
+		effect.measurable = center_measured and not (first.center_embedded or last.center_embedded)
+	elif target.key.startswith('region:'):
+		start = next((r.scroll_top for r in before.scroll_regions if r.key == target.key), None)
+		end = next((r.scroll_top for r in after.scroll_regions if r.key == target.key), None)
+		if start is not None and end is not None:
+			effect.target_delta_y = end - start
+			effect.measurable = True
+	elif target.index is not None and (start_indexed := first.indexed.get(target.index)) is not None:
+		end_indexed = next((point for point in last.indexed.values() if point[:3] == start_indexed[:3]), None)
+		if end_indexed is not None:
+			effect.target_delta_y = end_indexed[3] - start_indexed[3]
+			effect.measurable = True
+	return effect
+
+
 async def observe(browser_session: BrowserSession, summary: BrowserStateSummary, settings: JevSettings, step: int) -> Observation:
+	pipeline = settings.effective_candidate_pipeline
 	rendered = summary.jev_viewport
 	if rendered is None:
-		rendered = (
-			await read_visible_text(browser_session)
-			if not summary.state_error
-			else {'text': '', 'links': [], 'viewport': {}, 'title': ''}
-		)
+		if summary.state_error:
+			rendered = {'text': '', 'links': [], 'viewport': {}, 'title': ''}
+		elif pipeline == 'pr5':
+			rendered = await read_visible_text(browser_session, include_regions=False)
+		else:
+			rendered = await read_visible_text(browser_session)
 	# A newly focused target can have an empty cached URL before TargetInfoChanged arrives.
 	page_url = summary.url or rendered.get('url', '')
 	info = summary.page_info
@@ -776,24 +968,88 @@ async def observe(browser_session: BrowserSession, summary: BrowserStateSummary,
 	center_above, center_below = rendered.get('centerScroll') or (0, 0)
 	if center_above or center_below:
 		scroll.update(center_pixels_above=round(center_above), center_pixels_below=round(center_below))
-	if center_above or above > 0:
-		candidates['SCROLL_UP'].append(page)
-	if center_below or below > 0:
-		candidates['SCROLL_DOWN'].append(page)
+	target_id = rendered.get('target_id')
+	center_id = rendered.get('centerBackendNodeId')
+	diagnostics = rendered.get('scrollDiagnostics') or {}
+	root_overflow_y = diagnostics.get('rootOverflowY')
+	center_embedded = diagnostics.get('centerEmbedded', False)
+	center_y = diagnostics.get('centerY')
+	suppress_page = (
+		root_overflow_y in ('hidden', 'clip')
+		and rendered.get('centerScroll') is None
+		and center_y is None
+		and not center_embedded
+	)
+	scroll_observation = None
+	if target_id and (document := rendered.get('document')) is not None and (position := rendered.get('scroll')):
+		scroll_observation = ScrollObservation(
+			target_id=target_id,
+			document=document,
+			root_y=position[1],
+			root_overflow_y=root_overflow_y,
+			center_id=center_id if diagnostics.get('centerMatchesCandidate') else None,
+			center_path=diagnostics.get('centerPath'),
+			center_y=center_y,
+			center_embedded=center_embedded,
+			page_suppressed=suppress_page and (above > 0 or below > 0),
+		)
+	if not suppress_page:
+		if center_above or above > 0:
+			candidates['SCROLL_UP'].append(page)
+		if center_below or below > 0:
+			candidates['SCROLL_DOWN'].append(page)
+	regions: list[ScrollRegion] = []
+	indexed_scrollables = {
+		n.backend_node_id
+		for n in summary.dom_state.selector_map.values()
+		if n.target_id == target_id and n.is_actually_scrollable and _visible(n, width, height)
+	}
+	for region in rendered.get('regions', []) if pipeline != 'pr5' else []:
+		backend_id = region.get('backendNodeId')
+		if not backend_id or backend_id in indexed_scrollables or not target_id:
+			continue
+		key = f'region:{backend_id}'
+		record = ScrollRegion(
+			key=key,
+			backend_node_id=backend_id,
+			target_id=target_id,
+			document=rendered['document'],
+			scroll_top=region['scrollTop'],
+			scroll_height=region['scrollHeight'],
+			client_height=region['clientHeight'],
+		)
+		regions.append(record)
+		candidate = Candidate(key=key, kind='scroll', role='region', name=region['name'], rect=region['rect'])
+		if record.scroll_top > 0:
+			candidates['SCROLL_UP'].append(candidate)
+		if record.scroll_top + record.client_height < record.scroll_height:
+			candidates['SCROLL_DOWN'].append(candidate)
+	# Off preserves the PR5 candidate list when the page adds no region.
+	keep_legacy_scrolls = pipeline == 'pr5' or (pipeline == 'pr5_with_regions' and not regions)
 	unselectable = 0
 	for index, node in summary.dom_state.selector_map.items():
 		if not _visible(node, width, height):
 			continue
-		field = _element(index, node, page_url, settings)
+		field = _element(index, node, page_url, settings, width, height)
 		if not field.states.get('disabled') and field.tag not in {'select', 'option'}:
 			candidates['CLICK'].append(field)
 		if field.editable:
 			candidates['TYPE_TEXT'].append(field)
 		if field.tag == 'select' and not field.states.get('disabled'):
 			unselectable += await _add_options(browser_session, node, field, candidates['SELECT'])
+		center_represented = node.target_id == target_id and node.backend_node_id == center_id
 		if node.is_actually_scrollable:
-			candidates['SCROLL_UP'].append(field)
-			candidates['SCROLL_DOWN'].append(field)
+			# An iframe candidate scrolls its inner document. Its element's own scrollTop is unrelated.
+			if scroll_observation and node.tag_name.lower() != 'iframe' and node.snapshot_node and node.snapshot_node.scrollRects:
+				scroll_observation.indexed[index] = (
+					node.target_id,
+					node.frame_id,
+					node.backend_node_id,
+					node.snapshot_node.scrollRects.y,
+				)
+			if keep_legacy_scrolls or not center_represented:
+				candidates['SCROLL_UP'].append(field)
+				candidates['SCROLL_DOWN'].append(field)
 	clicks = candidates['CLICK'] = _drop_click_wrappers(candidates['CLICK'], summary.dom_state.selector_map)
 	_describe_repeated_controls(clicks, summary.dom_state.selector_map)
 	tabs: list[dict[str, str]] = []
@@ -819,10 +1075,15 @@ async def observe(browser_session: BrowserSession, summary: BrowserStateSummary,
 		step=step,
 		url=page_url,
 		title=summary.title or rendered['title'],
+		# A viewport screenshot includes classic scrollbars. PageInfo describes the content area.
+		viewport_width=viewport.get('width') or width,
+		viewport_height=viewport.get('height') or height,
 		scroll=scroll,
 		visible_text=rendered['text'],
 		links=rendered['links'],
 		candidates=candidates,
+		scroll_regions=regions,
+		scroll_observation=scroll_observation,
 		tabs=tabs,
 		can_go_back=go_back,
 		is_pdf=summary.is_pdf_viewer,

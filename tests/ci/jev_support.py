@@ -1,7 +1,9 @@
 """Real localhost pages and a scripted HTTP stand-in for Jev's choice endpoint."""
 
 import json
+import logging
 import os
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -11,6 +13,32 @@ from werkzeug.wrappers import Request, Response
 
 from browser_use.browser import BrowserProfile, BrowserSession
 from browser_use.browser.profile import ViewportSize
+
+
+@contextmanager
+def capture_logger(caplog: pytest.LogCaptureFixture, name: str, level: int = logging.WARNING):
+	"""Capture records from one logger even if another test disabled logging globally."""
+	logger = logging.getLogger(name)
+	prev_disable = logging.root.manager.disable
+	prev_level = logger.level
+	prev_propagate = logger.propagate
+	prev_disabled = logger.disabled
+	prev_handler_level = caplog.handler.level
+	logging.disable(logging.NOTSET)
+	logger.disabled = False
+	logger.setLevel(level)
+	logger.propagate = False
+	caplog.handler.setLevel(min(prev_handler_level, level))
+	logger.addHandler(caplog.handler)
+	try:
+		yield caplog
+	finally:
+		logger.removeHandler(caplog.handler)
+		caplog.handler.setLevel(prev_handler_level)
+		logger.setLevel(prev_level)
+		logger.propagate = prev_propagate
+		logger.disabled = prev_disabled
+		logging.disable(prev_disable)
 
 
 @pytest.fixture(name='httpserver')

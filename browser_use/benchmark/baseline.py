@@ -8,6 +8,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import threading
@@ -23,13 +24,41 @@ from urllib.parse import urlencode
 from .archive import atomic_json
 from .engine import MAX_STEPS, VIEWPORT, BrowserMode, BrowserUnavailable, BrowserUseRun, RunCancelled, RunEvent
 from .evaluation import attempt_status, build_context, evaluate_frozen, freeze_context, outcome_statistics
-from .models import DEBUG_PROFILE, FINAL_REPORT_PROFILE, PROVIDER, RunSettings, redact_secrets, runtime_settings
+from .models import (
+	_LEGACY_SETTING_UNSET,
+	DEBUG_PROFILE,
+	FINAL_REPORT_PROFILE,
+	PROVIDER,
+	RunSettings,
+	redact_secrets,
+	runtime_settings,
+)
 from .observation import indexed_elements
 from .tasks import VERSION, CaseProbe, EnvironmentBlocked, task_catalog
 from .token_usage import TOKEN_FIELDS, aggregate_token_usage, token_usage
 
 TERMINAL = {'completed', 'cancelled', 'error', 'interrupted'}
+SCREENSHOT_DECISION_COUNTS = ('planner_screenshot_requests', 'review_delegations', 'screenshot_decisions_missing')
+# Preserve the archived counters when reading or exporting older batches.
+_LEGACY_ESCALATION_COUNTS = ('escalations', 'escalations_executed')
 CONFIRMED_SUCCESS = json.loads(Path(__file__).with_name('baseline_success.json').read_text(encoding='utf-8'))
+
+
+def _reason_counts(counts):
+	return ';'.join(f'{reason}:{count}' for reason, count in sorted(counts.items()))
+
+
+def _is_junction(path: Path) -> bool:
+	# Path.is_junction was added in Python 3.12; fall back to Windows reparse points on 3.11.
+	isjunction = getattr(os.path, 'isjunction', None)
+	if isjunction is not None:
+		return bool(isjunction(path))
+	if sys.platform != 'win32':
+		return False
+	try:
+		return bool(os.lstat(path).st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+	except OSError:
+		return False
 
 
 class BaselineConflict(ValueError):
@@ -149,6 +178,18 @@ class BaselineManager:
 			except (OSError, ValueError, TypeError):
 				continue
 		batch['token_usage'] = aggregate_token_usage(batch['attempts'])
+		for count in SCREENSHOT_DECISION_COUNTS:
+			if all(count in row for row in batch['attempts']):
+				batch[count] = sum(row[count] for row in batch['attempts'])
+		attempts = batch['attempts']
+		for count in _LEGACY_ESCALATION_COUNTS:
+			if attempts and all(isinstance(row.get(count), int) for row in attempts):
+				batch[count] = sum(row[count] for row in attempts)
+		if attempts and all(isinstance(row.get('escalations_by_reason'), dict) for row in attempts):
+			reasons = Counter()
+			for row in attempts:
+				reasons.update(row['escalations_by_reason'])
+			batch['escalations_by_reason'] = dict(sorted(reasons.items()))
 		batch['task_token_usage'] = {
 			task: aggregate_token_usage([r for r in batch['attempts'] if r['task_id'] == task])
 			for task in dict.fromkeys(r['task_id'] for r in batch['attempts'])
@@ -223,6 +264,9 @@ class BaselineManager:
 		snapshot.setdefault('system1_provider', row.get('system1_provider', 'laya'))
 		snapshot.setdefault('screenshot_mode', row.get('screenshot_mode', False))
 		snapshot.setdefault('screenshot_policy', row.get('screenshot_policy', 'always' if snapshot['screenshot_mode'] else 'off'))
+		snapshot.setdefault('vision_disabled', row.get('vision_disabled'))
+		if 'vision_escalation' in row:
+			snapshot.setdefault('vision_escalation', row['vision_escalation'])
 		# 老归档只在返回对象中补默认值，不迁移或覆写原始文件。
 		snapshot.setdefault('execution_mode', row.get('execution_mode', 'direct'))
 		snapshot.setdefault('model_profile', row.get('model_profile', DEBUG_PROFILE))
@@ -269,10 +313,12 @@ class BaselineManager:
 		return self.clean(snapshot)
 
 	def frame(self, run_id, attempt_id, name):
-		if not isinstance(name, str) or not re.fullmatch(r'\d{6}\.jpg', name):
+		if isinstance(name, str) and re.fullmatch(r'\d{6}\.jpg', name):
+			name = f'screenshots/{name}'
+		elif not isinstance(name, str) or not re.fullmatch(r'system1_images/[0-9]+-[0-9]+\.jpg', name):
 			raise ValueError('Invalid screenshot name')
 		folder = self.attempt_folder(run_id, attempt_id)
-		path = (folder / 'screenshots' / name).resolve()
+		path = (folder / name).resolve()
 		if not path.is_relative_to(folder) or not path.is_file():
 			raise ValueError('Unknown screenshot')
 		return path.read_bytes()
@@ -286,14 +332,23 @@ class BaselineManager:
 		*,
 		screenshot_mode=False,
 		screenshot_policy=None,
+		vision_escalation=_LEGACY_SETTING_UNSET,
+		candidate_pipeline=None,
 		model_profile=None,
 		before_start=None,
 	):
 		"""验证配置后串行启动新批次，运行模式与凭据均冻结。"""
 		settings = runtime_settings(
-			system1_provider, execution_mode, screenshot_mode, screenshot_policy=screenshot_policy, model_profile=model_profile
+			system1_provider,
+			execution_mode,
+			screenshot_mode,
+			screenshot_policy=screenshot_policy,
+			candidate_pipeline=candidate_pipeline,
+			model_profile=model_profile,
+			**({'vision_escalation': vision_escalation} if vision_escalation is not _LEGACY_SETTING_UNSET else {}),
 		)
 		config = settings.system1_config()
+		jev_model = settings.jev.model if settings.jev else None
 		profile, text = settings.profile, settings.evaluation
 		text_endpoint = text.public()['base_url']
 		ids = [t['id'] for t in self.tasks] if task_ids is None else task_ids
@@ -334,13 +389,19 @@ class BaselineManager:
 					laya_calls=0,
 					deepseek_calls=0,
 					jev_calls=0,
+					vision_requests=0,
+					vision_disabled=None,
+					**dict.fromkeys(SCREENSHOT_DECISION_COUNTS, 0),
 					decision_calls=0,
 					decision_rounds=0,
 					system1_provider=config['provider'],
 					text_calls=0,
 					execution_mode=settings.execution_mode,
-					screenshot_mode=False,
-					screenshot_policy='off',
+					jev_model=jev_model,
+					screenshot_mode=settings.screenshot_policy == 'always',
+					screenshot_policy=settings.screenshot_policy,
+					candidate_pipeline=settings.effective_candidate_pipeline,
+					min_read_operation_probability=settings.min_read_operation_probability if settings.jev is not None else None,
 					model_profile=profile,
 					text_model=text.model,
 					text_model_base_url=text_endpoint,
@@ -371,8 +432,11 @@ class BaselineManager:
 				system1=config,
 				execution_mode=settings.execution_mode,
 				planner=settings.execution.public() if settings.jev is not None else None,
-				screenshot_mode=False,
-				screenshot_policy='off',
+				jev_model=jev_model,
+				screenshot_mode=settings.screenshot_policy == 'always',
+				screenshot_policy=settings.screenshot_policy,
+				candidate_pipeline=settings.effective_candidate_pipeline,
+				min_read_operation_probability=settings.min_read_operation_probability if settings.jev is not None else None,
 				model_profile=profile,
 				text_model=text.model,
 				text_model_base_url=text_endpoint,
@@ -403,8 +467,12 @@ class BaselineManager:
 					'seconds': self.timeout,
 				},
 				'execution_mode': settings.execution_mode,
-				'screenshot_mode': False,
-				'screenshot_policy': 'off',
+				'jev_model': jev_model,
+				'screenshot_mode': batch['screenshot_mode'],
+				'screenshot_policy': settings.screenshot_policy,
+				'candidate_pipeline': settings.effective_candidate_pipeline,
+				'candidate_pipeline_requested': settings.candidate_pipeline,
+				'min_read_operation_probability': batch['min_read_operation_probability'],
 				'model_profile': profile,
 				'system1': config,
 				**({'jev_probability_thresholds': settings.jev_probability_options()} if settings.jev is not None else {}),
@@ -450,6 +518,11 @@ class BaselineManager:
 		batch['success_rate'] = batch['outcome_statistics']['success_rate']
 		self.add_token_usage(batch)
 		atomic_json(folder / 'summary.json', self.clean(batch))
+		legacy_escalation_fields = [
+			field
+			for field in (*_LEGACY_ESCALATION_COUNTS, 'escalations_by_reason')
+			if any(field in row for row in batch['attempts'])
+		]
 		fields = [
 			'task_id',
 			'repeat',
@@ -462,9 +535,13 @@ class BaselineManager:
 			'execution_elapsed_ms',
 			'execution_mode',
 			'system1_provider',
+			'jev_model',
 			'model_profile',
 			'text_model',
 			'screenshot_policy',
+			*(['vision_escalation'] if any('vision_escalation' in row for row in batch['attempts']) else []),
+			'candidate_pipeline',
+			'min_read_operation_probability',
 			'screenshot_mode',
 			'actions',
 			'decision_rounds',
@@ -474,6 +551,10 @@ class BaselineManager:
 			'laya_calls',
 			'deepseek_calls',
 			'jev_calls',
+			'vision_requests',
+			'vision_disabled',
+			*SCREENSHOT_DECISION_COUNTS,
+			*legacy_escalation_fields,
 			'text_calls',
 			'planner_calls',
 			'replans',
@@ -496,6 +577,7 @@ class BaselineManager:
 				[
 					{
 						**row,
+						'escalations_by_reason': _reason_counts(row.get('escalations_by_reason') or {}),
 						'verdict': (row.get('evaluation') or {}).get('final', {}).get('verdict'),
 						'evaluation_reason': (row.get('evaluation') or {}).get('final', {}).get('reason'),
 						**{k: v for k, v in row.get('token_usage', {}).items() if k != 'complete'},
@@ -531,12 +613,21 @@ class BaselineManager:
 			'',
 			f'模型配置：{profile_label} (`{profile}`) · Planner：{planner_model} · Text：{text_model}',
 			'',
-			f'截图策略：{screenshot_policy}',
+			f'截图策略：{screenshot_policy}'
+			+ (
+				f' · 运行时升级：{"开启" if batch["vision_escalation"] else "关闭"}'
+				if batch.get('vision_escalation') is not None
+				else ''
+			),
 			'',
 			'| 任务 | 轮次 | 执行状态 / 评估状态 / 模型判决 | 动作 | '
 			'决策轮 / System1 / 文本 / Planner / 收集 / 总结 / 复核 '
-			'| 交回后再委派 | 耗时(ms) |',
-			'|---|---:|---|---:|---:|---:|---:|',
+			'| 带图请求 | 拒图禁用（HTTP） | Planner 请求截图 | 复盘委托 | 复盘漏填 | '
+			+ ('运行时升级 | 升级后执行 | 升级原因 | ' if legacy_escalation_fields else '')
+			+ '交回后再委派 | 耗时(ms) |',
+			'|---|---:|---|---:|---:|---:|---|---:|---:|---:|'
+			+ ('---:|---:|---|' if legacy_escalation_fields else '')
+			+ '---:|---:|',
 		]
 		for row in batch['attempts']:
 			final = (row.get('evaluation') or {}).get('final', {})
@@ -550,8 +641,17 @@ class BaselineManager:
 				f'{row.get("decision_rounds", row.get("decision_calls", row["laya_calls"]))} / '
 				f'{row.get("decision_calls", row["laya_calls"])} / {row["text_calls"]} / '
 				f'{row.get("planner_calls", 0)} / {row.get("collect_calls", 0)} / '
-				f'{row.get("summarize_calls", 0)} / {row.get("verify_calls", 0)} | {row.get("replans", 0)} | '
-				f'{row["elapsed_ms"]} |'
+				f'{row.get("summarize_calls", 0)} / {row.get("verify_calls", 0)} | '
+				f'{row.get("vision_requests", "—")} | {row.get("vision_disabled") or ""} | '
+				f'{row.get("planner_screenshot_requests", "—")} | {row.get("review_delegations", "—")} | '
+				f'{row.get("screenshot_decisions_missing", "—")} | '
+				+ (
+					f'{row.get("escalations", "—")} | {row.get("escalations_executed", "—")} | '
+					f'{_reason_counts(row.get("escalations_by_reason") or {})} | '
+					if legacy_escalation_fields
+					else ''
+				)
+				+ f'{row.get("replans", 0)} | {row["elapsed_ms"]} |'
 			)
 		report += [
 			'',
@@ -633,7 +733,7 @@ class BaselineManager:
 				folder.parent != self.root
 				or folder.name != run_id
 				or (self.root / run_id).is_symlink()
-				or (self.root / run_id).is_junction()
+				or _is_junction(self.root / run_id)
 			):
 				raise ValueError('Invalid run path')
 			if self.batch and self.batch['id'] == run_id and self.active:
@@ -654,7 +754,7 @@ class BaselineManager:
 		with self.io_lock, self.lock:
 			folder = self.folder(run_id)
 			entry = self.root / run_id
-			if folder.parent != self.root or folder.name != run_id or entry.is_symlink() or entry.is_junction():
+			if folder.parent != self.root or folder.name != run_id or entry.is_symlink() or _is_junction(entry):
 				raise ValueError('Invalid run path; linked directories cannot be deleted')
 			current = self.batch and self.batch['id'] == run_id
 			if current and (self.active or (self.thread and self.thread.is_alive())):
@@ -668,7 +768,7 @@ class BaselineManager:
 			for parent, directories, files in os.walk(folder, followlinks=False):
 				for name in directories + files:
 					path = Path(parent) / name
-					if path.is_symlink() or path.is_junction() or not path.resolve().is_relative_to(folder):
+					if path.is_symlink() or _is_junction(path) or not path.resolve().is_relative_to(folder):
 						raise ValueError('Run contains a linked path; deletion refused')
 			try:
 				shutil.rmtree(folder)
@@ -776,6 +876,9 @@ class BaselineManager:
 						jev_usage_by_role=roles,
 						jev_trace_path=snapshot['jev_trace_path'],
 						jev_calls=roles['system1']['calls'],
+						vision_requests=roles['system1']['vision_requests'],
+						vision_disabled=snapshot.get('vision_disabled'),
+						**{count: snapshot[count] for count in SCREENSHOT_DECISION_COUNTS},
 						decision_calls=roles['system1']['calls'],
 						planner_calls=roles['planner']['calls'],
 						replans=snapshot.get('replans', 0),
