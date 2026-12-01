@@ -8,6 +8,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import threading
@@ -45,6 +46,19 @@ CONFIRMED_SUCCESS = json.loads(Path(__file__).with_name('baseline_success.json')
 
 def _reason_counts(counts):
 	return ';'.join(f'{reason}:{count}' for reason, count in sorted(counts.items()))
+
+
+def _is_junction(path: Path) -> bool:
+	# Path.is_junction was added in Python 3.12; fall back to Windows reparse points on 3.11.
+	isjunction = getattr(os.path, 'isjunction', None)
+	if isjunction is not None:
+		return bool(isjunction(path))
+	if sys.platform != 'win32':
+		return False
+	try:
+		return bool(os.lstat(path).st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+	except OSError:
+		return False
 
 
 class BaselineConflict(ValueError):
@@ -719,7 +733,7 @@ class BaselineManager:
 				folder.parent != self.root
 				or folder.name != run_id
 				or (self.root / run_id).is_symlink()
-				or (self.root / run_id).is_junction()
+				or _is_junction(self.root / run_id)
 			):
 				raise ValueError('Invalid run path')
 			if self.batch and self.batch['id'] == run_id and self.active:
@@ -740,7 +754,7 @@ class BaselineManager:
 		with self.io_lock, self.lock:
 			folder = self.folder(run_id)
 			entry = self.root / run_id
-			if folder.parent != self.root or folder.name != run_id or entry.is_symlink() or entry.is_junction():
+			if folder.parent != self.root or folder.name != run_id or entry.is_symlink() or _is_junction(entry):
 				raise ValueError('Invalid run path; linked directories cannot be deleted')
 			current = self.batch and self.batch['id'] == run_id
 			if current and (self.active or (self.thread and self.thread.is_alive())):
@@ -754,7 +768,7 @@ class BaselineManager:
 			for parent, directories, files in os.walk(folder, followlinks=False):
 				for name in directories + files:
 					path = Path(parent) / name
-					if path.is_symlink() or path.is_junction() or not path.resolve().is_relative_to(folder):
+					if path.is_symlink() or _is_junction(path) or not path.resolve().is_relative_to(folder):
 						raise ValueError('Run contains a linked path; deletion refused')
 			try:
 				shutil.rmtree(folder)

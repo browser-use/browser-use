@@ -936,12 +936,12 @@ def test_workbench_recovers_planner_parse_error_with_l1(httpserver, httpserver_i
 	assert all(legacy_fields.isdisjoint(level) for level in (manifest, batch, row, snapshot))
 	assert [bool(image) for _, image in requests] == [True, True]
 	calls = snapshot['model_calls']
-	image, done = [call for call in calls if call['kind'] == 'jev']
+	image, done = (call for call in calls if call['kind'] == 'jev')
 	assert image['vision_trigger'] == done['vision_trigger'] == 'planner'
 	assert all({'escalated_from_call_id', 'escalation_from'}.isdisjoint(call) for call in (image, done))
 	assert image['response']['answers']['operation']['choice'] == 'CLICK'
 	assert snapshot['history'][-1]['model_call_id'] == image['id']
-	first, corrected, finish = [c for c in calls if c['kind'] == 'planner']
+	first, corrected, finish = (c for c in calls if c['kind'] == 'planner')
 	(failure,) = first['parse_failures']
 	assert first['status'] == 'error' and failure['raw_text'] == '{"action":[' and failure['planner_feedback_retry']
 	assert failure['role'] == 'planner' and not {'attempts', 'retried', 'same_as_previous'}.intersection(failure)
@@ -951,7 +951,7 @@ def test_workbench_recovers_planner_parse_error_with_l1(httpserver, httpserver_i
 	assert snapshot['token_usage']['planner_input_tokens'] == snapshot['jev_usage_by_role']['planner']['prompt_tokens'] == 36
 	events = [json.loads(line) for line in Path(snapshot['jev_trace_path']).read_text(encoding='utf-8').splitlines()]
 	assert not any(event['event'] == 'vision_escalation' or 'vision_escalation' in event for event in events)
-	(logged,) = [event for event in events if event['event'] == 'llm_output_parse_error']
+	(logged,) = (event for event in events if event['event'] == 'llm_output_parse_error')
 	assert all(logged[key] == value for key, value in failure.items())
 	with (folder / 'summary.csv').open(encoding='utf-8-sig', newline='') as stream:
 		archived = next(csv.DictReader(stream))
@@ -979,7 +979,7 @@ def test_exhausted_planner_parse_attempts_are_archived(httpserver, httpserver_ip
 	row = batch['attempts'][0]
 	assert row['execution_status'] == 'blocked' and not saved
 	snapshot = manager.read_attempt(batch['id'], row['id'])
-	first, second = [call for call in snapshot['model_calls'] if call['kind'] == 'planner']
+	first, second = (call for call in snapshot['model_calls'] if call['kind'] == 'planner')
 	assert first['status'] == second['status'] == 'error'
 	assert [call['parse_failures'][0]['planner_feedback_retry'] for call in (first, second)] == [True, False]
 	assert first['parse_failures'][0]['usage'] is None

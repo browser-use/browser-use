@@ -867,7 +867,7 @@ async def test_cancelled_planner_image_request_archives_actual_attempt(jev_brows
 		with pytest.raises(asyncio.CancelledError):
 			await task
 		assert executor.pending_record is None
-		(interrupted,) = [r for r in _events(tmp_path / 'trace.jsonl') if r['event'] == 'system1_decision']
+		(interrupted,) = (r for r in _events(tmp_path / 'trace.jsonl') if r['event'] == 'system1_decision')
 		assert interrupted['outcome'] == 'interrupted' and interrupted['vision_trigger'] == 'planner'
 		assert [a['error_type'] for a in interrupted['attempts']] == ['CancelledError']
 		assert len(list(conversations.glob('system1_*.json'))) == 1 and len(list(conversations.glob('system1_*.jpg'))) == 1

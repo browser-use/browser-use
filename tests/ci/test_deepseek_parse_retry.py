@@ -185,7 +185,7 @@ async def test_native_planner_feedback_after_invalid_json(monkeypatch, tmp_path,
 	try:
 		output = await agent._get_model_output_with_retry([UserMessage(content='Review evidence')])
 		assert create.await_count == 2
-		first, second = [call.kwargs['messages'] for call in create.await_args_list]
+		first, second = (call.kwargs['messages'] for call in create.await_args_list)
 		assert second[:-1] == first and 'Invalid JSON' in second[-1]['content']
 		result = output.action[0].model_dump(exclude_unset=True)
 		assert result['finish']['success'] is corrected
