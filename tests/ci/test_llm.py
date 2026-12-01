@@ -260,10 +260,10 @@ async def test_gateway_models_run_stateless_responses_with_compaction(responses_
 	assert (result.status, result.output, result.error) == ('completed', 'Done.', None)
 	assert [path for path, _ in requests] == ['/v1/responses'] * 3
 	for i, (_, body) in enumerate(requests):
-		assert body['model'] == 'bu-fast' and body['store'] is False and 'reasoning.encrypted_content' in body['include']
+		assert body['model'] == 'bu-4.0' and body['store'] is False and 'reasoning.encrypted_content' in body['include']
 		# only once the last request reached the threshold: on every request it cost ~0.8 s per call
 		assert body.get('context_management') == ([{'type': 'compaction', 'compact_threshold': 10}] if i else None)
-		assert 'effort' not in body.get('reasoning', {})  # the gateway applies bu-fast's medium
+		assert 'effort' not in body.get('reasoning', {})  # the gateway applies bu-4.0's own
 	second, third = requests[1][1]['input'], requests[2][1]['input']  # after reply 1, after reply 2 (compaction)
 	assert {'type': 'reasoning', 'encrypted_content': 'sealed-reasoning-1'}.items() <= next(
 		i for i in second if i.get('type') == 'reasoning'
@@ -271,6 +271,19 @@ async def test_gateway_models_run_stateless_responses_with_compaction(responses_
 	assert 'TASK-TEXT' in json.dumps(second) and 'TASK-TEXT' not in json.dumps(third)  # compacted away
 	assert any(i.get('type') == 'compaction' and i['encrypted_content'] == 'sealed-compaction-2' for i in third)
 	assert result.cost_usd == pytest.approx(3 * 0.0002)
+
+
+async def test_gateway_requests_cap_output_at_16k(responses_server, tmp_path):
+	"""The gateway holds credit for a call's worst case (its whole input plus max_output_tokens) before running it, so
+	the 32768 cap made a small balance refuse calls it could pay for. Gateway calls now ask for 16384; agent turns stay
+	far below it, and a turn that hits it is a 'length' finish the loop already recovers from. Direct OpenAI keeps 32768
+	(test_openai_settings_unchanged)."""
+	url, requests, _ = responses_server
+	model, settings = resolve_model(ChatBrowserUse(api_key='fake-test-key', base_url=url))
+	agent = build_agent(model, model_settings=settings, reasoning_effort=None)
+	result = await run(agent, 'task', Session(repl=Repl(tmp_path)), model.model_name)
+	assert (result.status, result.error) == ('completed', None)
+	assert [body['max_output_tokens'] for _, body in requests] == [16_384]
 
 
 async def test_responses_requests_stream_so_the_gateway_never_cuts_a_long_turn(responses_server, tmp_path, monkeypatch):
@@ -636,7 +649,11 @@ async def test_the_gateways_400_on_a_compacted_request_resends_it_once_without_t
 def models_server():
 	"""The gateway's GET /models: answers with `reply` = [status, body, content type]."""
 	reply, seen = (
-		[200, {'data': [{'id': 'bu-ultrafast'}, {'id': 'bu-fast'}, {'id': 'bu-auto'}, {'id': 'gpt-6-luna'}]}, 'application/json'],
+		[
+			200,
+			{'data': [{'id': 'bu-4.0'}, {'id': 'bu-ultrafast'}, {'id': 'bu-fast'}, {'id': 'bu-auto'}, {'id': 'gpt-6-luna'}]},
+			'application/json',
+		],
 		[],
 	)
 
@@ -679,7 +696,10 @@ def test_preflight_checks_the_gateway_key_and_model_before_anything_starts(model
 	assert ChatBrowserUse('openai/gpt-6-luna', api_key='fake-test-key', base_url=url).preflight() is None
 	assert seen[0] == ('/v1/models', 'Bearer fake-test-key')
 	missing = ChatBrowserUse('bu-nonexistent-xyz', api_key='fake-test-key', base_url=url).preflight()
-	assert missing == 'bu-nonexistent-xyz is not on the Browser Use gateway. Listed: bu-auto, bu-fast, bu-ultrafast, gpt-6-luna.'
+	assert (
+		missing
+		== 'bu-nonexistent-xyz is not on the Browser Use gateway. Listed: bu-4.0, bu-auto, bu-fast, bu-ultrafast, gpt-6-luna.'
+	)
 	# the 0.13 README's ChatBrowserUse('anthropic/claude-sonnet-4-6'): the 0.x gateway served it, the error named no class
 	vendor = ChatBrowserUse('anthropic/claude-sonnet-4-6', api_key='fake-test-key', base_url=url).preflight()
 	assert vendor and "in 1.0 use ChatAnthropic('claude-sonnet-4-6') with your own anthropic key" in vendor, vendor
@@ -851,7 +871,7 @@ def test_a_listed_openai_model_on_the_gateway_gets_medium_like_on_openai(monkeyp
 	agent = Agent('t', ChatBrowserUse('gpt-6.1-sol'), browser=None, reasoning='low')
 	agent._build()
 	assert agent._agent.model_settings['openai_reasoning_effort'] == 'low'
-	for alias in ('bu-fast', 'bu-ultrafast', 'bu-smart', 'bu-auto'):
+	for alias in ('bu-4.0', 'bu-4.0-mini', 'bu-4.0-pro', 'bu-fast', 'bu-ultrafast', 'bu-smart', 'bu-auto'):
 		agent = Agent('t', alias, browser=None)
 		agent._build()
 		assert 'openai_reasoning_effort' not in agent._agent.model_settings, alias
@@ -905,13 +925,13 @@ async def test_custom_base_url_runs_end_to_end(chat_server, tmp_path):
 	assert result.usage['input'] == 10 and result.cost_usd is None  # unknown price is not $0
 
 
-def test_default_llm_is_bu_fast_on_the_gateway(monkeypatch):
+def test_default_llm_is_bu_4_on_the_gateway(monkeypatch):
 	monkeypatch.setenv('BROWSER_USE_API_KEY', 'fake-test-key')
 	agent = Agent('t', browser=None)
-	assert isinstance(agent.llm, ChatBrowserUse) and agent.llm.model == 'bu-fast'
-	assert ChatBrowserUse().model == 'bu-fast'
+	assert isinstance(agent.llm, ChatBrowserUse) and agent.llm.model == 'bu-4.0'
+	assert ChatBrowserUse().model == 'bu-4.0'
 	model, _ = resolve_model(agent.llm)
-	assert isinstance(model, OpenAIResponsesModel) and model.model_name == 'bu-fast'
+	assert isinstance(model, OpenAIResponsesModel) and model.model_name == 'bu-4.0'
 	assert str(model.client.base_url).rstrip('/') == GATEWAY_URL
 	assert Agent('t', 'bu-auto').llm.model == 'bu-auto'  # still available; ids are passed through, never renamed
 	assert Agent('t', 'bu-smart').llm.model == 'bu-smart'
@@ -929,7 +949,7 @@ async def test_gateway_errors_are_one_actionable_line():
 	# 403 has several causes: the gateway's own message (body as the OpenAI SDK passes it) names the actual one
 	policy = {'message': 'This project policy does not permit the new Browser Use LLM gateway.', 'code': 'project_policy'}
 	error = ModelHTTPError(403, 'bu-ultrafast', policy, provider_error_code='project_policy')
-	assert llm.explain_error(error) == f'bu-fast is not available for this key (403): {policy["message"]}'
+	assert llm.explain_error(error) == f'bu-4.0 is not available for this key (403): {policy["message"]}'
 	scope = {'message': 'This API key requires v4:runs:create permission.', 'code': 'insufficient_scope'}
 	error = ModelHTTPError(403, 'bu-ultrafast', scope, provider_error_code='insufficient_scope')
 	assert llm.explain_error(error) == f'{scope["message"]} Run `browser-use login` again for a new key.'
@@ -1227,6 +1247,42 @@ def test_anthropic_models_use_prompt_caching():
 	model = AnthropicModel('claude-haiku-5-5', provider=AnthropicProvider(api_key='k'), settings={'cache': False})
 	assert sent(model) == {}
 	assert 'cache' not in build_agent(ChatGoogle('gemini-2.5-pro', api_key='k').pydantic_model()).model_settings
+
+
+async def test_claude_is_cached_on_openrouter_bedrock_and_chatopenai_openrouter(chat_server, tmp_path):
+	"""#6543: only system == 'anthropic' got the cache setting, so Claude via 'openrouter:', 'bedrock:' or
+	ChatOpenAI(base_url=OpenRouter) sent no cache_control / cachePoint and every step re-billed the whole prompt.
+	A non-Claude model on those routes gets nothing, and a caller's own cache setting is left alone."""
+	from openai import AsyncOpenAI
+	from pydantic_ai.models.openrouter import OpenRouterModel
+	from pydantic_ai.providers.openrouter import OpenRouterProvider
+
+	from browser_use.agent.loop import build_agent
+
+	assert build_agent('openrouter:anthropic/claude-sonnet-4.6').model_settings.get('cache') is True
+	assert build_agent('bedrock:us.anthropic.claude-sonnet-4-5-20250929-v1:0').model_settings.get('cache') is True
+	assert 'cache' not in build_agent('openrouter:deepseek/deepseek-v3.2').model_settings
+	assert 'cache' not in build_agent('bedrock:amazon.nova-pro-v1:0').model_settings
+	assert build_agent('openrouter:anthropic/claude-sonnet-4.6', model_settings={'cache': False}).model_settings['cache'] is False
+
+	# ChatOpenAI pointed at OpenRouter becomes Pydantic AI's OpenRouter model, which can send cache_control
+	model, settings = resolve_model(
+		ChatOpenAI('anthropic/claude-sonnet-4.6', api_key='x', base_url='https://openrouter.ai/api/v1')
+	)
+	assert isinstance(model, OpenRouterModel)
+	assert build_agent(model, model_settings=settings).model_settings.get('cache') is True
+	assert isinstance(resolve_model(ChatOpenAI('m', api_key='x', base_url='http://localhost:1/v1'))[0], OpenAIChatModel)
+
+	# and the request really carries the breakpoints (OpenRouter's client pointed at the local chat server)
+	url, requests, _ = chat_server
+	router = OpenRouterModel(
+		'anthropic/claude-sonnet-4.6', provider=OpenRouterProvider(openai_client=AsyncOpenAI(base_url=url, api_key='x'))
+	)
+	result = await run(build_agent(router), 'task', Session(repl=Repl(tmp_path)), 'claude')
+	# the local server's reply lacks OpenRouter's response fields, so the run ends on exactly that validation error and
+	# nothing earlier: a regression that breaks the request or the client fails here instead of passing silently
+	assert result.status == 'error' and 'Invalid response from openrouter' in (result.error or ''), result.error
+	assert requests and 'cache_control' in json.dumps(requests[0][1])
 
 
 def test_base_url_accepts_url_objects():

@@ -17,19 +17,29 @@ from urllib.parse import urlparse
 
 from genai_prices import calc_price
 from pydantic import TypeAdapter
-from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, RetryPromptPart, ToolCallPart, ToolReturnPart
+from pydantic_ai.messages import (
+	BinaryContent,
+	ModelMessage,
+	ModelRequest,
+	ModelResponse,
+	RetryPromptPart,
+	ToolCallPart,
+	ToolReturnPart,
+)
 from pydantic_ai.usage import RequestUsage
 
-from browser_use.agent.loop import Session, build_agent, model_kind, reasoning_supported, run
+from browser_use.agent.judge import FINAL_SCREENSHOT_TIMEOUT_S, judge_cached, judge_run
+from browser_use.agent.loop import Session, _projected, build_agent, model_kind, reasoning_supported, run, usage_and_cost
 from browser_use.agent.prompt import CAPTCHA_PROMPT, CLOUD_PROMPT, LOCAL_PROMPT, NO_CAPTCHA_PROMPT, SEARCH_PROMPT
 from browser_use.agent.views import AgentHistoryList
-from browser_use.auth import browser_use_api_key
+from browser_use.auth import browser_use_api_key, record_auth_event
 from browser_use.browser import Browser
 from browser_use.browser import browser as browser_module
 from browser_use.config import load_env
 from browser_use.exceptions import BrowserConfigError, MissingAPIKeyError, removed
 from browser_use.llm import (
 	GATEWAY_URL,
+	KEY_REJECTED,
 	ChatBrowserUse,
 	as_chat_model,
 	gateway_alias,
@@ -100,7 +110,8 @@ REMOVED = {  # 0.x Agent(...) and run() arguments -> the 1.0 alternative ('' whe
 	'step_timeout': 'agent.run(timeout=seconds) bounds the agent loop.',
 	'calculate_cost': 'result.cost_usd is computed whenever the price is known.',
 	'pricing_url': 'result.cost_usd is computed whenever the price is known.',
-	**dict.fromkeys(('generate_gif', 'demo_mode', 'fallback_llm', 'use_judge', 'judge_llm', 'ground_truth'), ''),
+	**dict.fromkeys(('generate_gif', 'demo_mode', 'fallback_llm'), ''),
+	'judge_llm': "the judge uses the agent's own llm.",
 	**dict.fromkeys(('skill_ids', 'skills', 'skill_service'), ''),  # Cloud Skills
 	# 0.1-0.8 arguments (every tag's Agent.__init__); they raised "not a browser-use 1.0 option" without an answer
 	**dict.fromkeys(('browser_context', 'context', 'page'), 'pass a Browser(...) as browser=...'),
@@ -153,7 +164,6 @@ IGNORED = {  # use_vision=False is kept (no screenshots reach the model); use_vi
 	'flash_mode',
 	'highlight_elements',  # 0.x Agent took it in **kwargs and did nothing with it (a BrowserProfile option)
 	'use_thinking',
-	'use_judge',
 	'max_failures',
 	'final_response_after_failure',
 	'calculate_cost',
@@ -211,14 +221,14 @@ def _unsupported(kwargs: dict[str, Any], where: str) -> TypeError:
 class Agent:
 	"""agent = Agent('task'); result = await agent.run(); result.final_result()
 
-	llm: default ChatBrowserUse('bu-fast'). browser: default Browser() = a Browser Use Cloud browser; Browser('chromium')
+	llm: default ChatBrowserUse('bu-4.0'). browser: default Browser() = a Browser Use Cloud browser; Browser('chromium')
 	for a fresh local one, Browser('chrome') for the Chrome you have open. sensitive_data={'name': 'value'} (or {'https://site': {'name': 'value'}} to type it only on that
 	domain): the model types values with type_secret('name'); values become <secret:name> in cell output, checkpoints,
 	tool results, the task and the result (MIGRATING.md "Trust model" lists exactly where). Not a sandbox: model-written
 	Python can read them; screenshots, page JS and a cloud live view or recording can reveal a typed value. mode='ultrafast'
 	adds accessibility-tree helpers; the default (None) is 'ultrafast' on bu-fast and bu-ultrafast, else 'default'
 	(mode='default' opts out). reasoning: 'low'|'medium'|'high' for OpenAI reasoning models, the gateway, Anthropic and
-	Google (default 'medium'; on the gateway the alias's own: bu-fast medium, bu-ultrafast low, bu-smart high).
+	Google (default 'medium'; on the gateway the model's own: bu-4.0 high, bu-fast medium, bu-ultrafast low, bu-smart high).
 	OpenAI-compatible chat backends (base_url servers) ignore it with a warning: pass ChatOpenAI(..., reasoning_effort=...)
 	to send reasoning_effort there. web_search: the agent gets search() (Browser Use web search, billed per search to the
 	Browser Use key). Off by default; True turns it on (raises without a Browser Use key, or with allowed_domains,
@@ -226,7 +236,10 @@ class Agent:
 	conversation the agent compacts its history into a summary checkpoint (default 4 per token of the model's context
 	window, as Browser Use Pi; not used where the provider compacts server-side, as on OpenAI Responses and the gateway).
 	highlight_actions: orange corner brackets show for 1 s around what the agent clicks or types into (as 0.x); never in
-	the agent's screenshots. False turns them off."""
+	the agent's screenshots. False turns them off. judge: after each run one more request to the same llm judges it
+	against the task: result.judgement (success, failure_reason, description, prompt_injection_detected,
+	bot_block_or_captcha_detected, gotchas), its tokens and cost counted in result.usage and result.cost_usd; False turns
+	it off. judge_context: your criteria or the expected answer, which the judge puts first (0.x ground_truth)."""
 
 	def __init__(
 		self,
@@ -246,8 +259,13 @@ class Agent:
 		web_search: bool = False,
 		max_context_chars: int | None = None,
 		highlight_actions: bool = True,
+		judge: bool = True,
+		judge_context: str | None = None,
 		**kwargs: Any,
 	):
+		# 0.x use_judge and ground_truth: the same options under their old names
+		judge = kwargs.pop('use_judge', judge)
+		judge_context = kwargs.pop('ground_truth', judge_context)
 		# 0.x use_vision=False: no screenshot reaches the model (privacy, cost, text-only models); kept, not ignored
 		self.use_vision = kwargs.get('use_vision') is not False
 		for name in [n for n in kwargs if n in IGNORED]:
@@ -261,12 +279,14 @@ class Agent:
 			raise TypeError(f'web_search must be True or False, not {web_search!r}')
 		if not isinstance(highlight_actions, bool):
 			raise TypeError(f'highlight_actions must be True or False, not {highlight_actions!r}')
+		if not isinstance(judge, bool):
+			raise TypeError(f'judge must be True or False, not {judge!r}')
+		if judge_context is not None and not isinstance(judge_context, str):
+			raise TypeError(f'judge_context must be a str or None, not {type(judge_context).__name__}')
 		if max_context_chars is not None and (type(max_context_chars) is not int or max_context_chars < 1):
 			raise ValueError(f'max_context_chars must be a positive int or None, not {max_context_chars!r}')
-		if llm is None and os.environ.get('DEFAULT_LLM'):  # 0.x read it; 1.0 runs (and bills) bu-fast instead
-			logger.warning(
-				'DEFAULT_LLM is set but browser-use 1.0 does not read it: this run uses bu-fast. Pass llm=... instead.'
-			)
+		if llm is None and os.environ.get('DEFAULT_LLM'):  # 0.x read it; 1.0 runs (and bills) the default instead
+			logger.warning('DEFAULT_LLM is set but browser-use 1.0 does not read it: this run uses bu-4.0. Pass llm=... instead.')
 		if reasoning not in REASONING:  # a typo would start (and bill) a browser, then 400 on the first model request
 			raise ValueError(f"reasoning must be 'low', 'medium', 'high' or None, not {reasoning!r}")
 		if browser and browser_session:
@@ -304,6 +324,10 @@ class Agent:
 		self.sensitive_data = dict(sensitive_data or {})
 		self.extend_system_message, self.reasoning = extend_system_message or '', reasoning
 		self.web_search, self.max_context_chars, self.highlight_actions = web_search, max_context_chars, highlight_actions
+		self.judge, self.judge_context = judge, judge_context or None
+		self._judge_cost: float | None = None  # the last run's judge cost (telemetry)
+		self._final_page: BinaryContent | None = None  # the last run's final page, for the judge
+		self._judge_prefix: tuple[list, Any] = ([], None)  # the last run's sent messages and tool definitions, for the judge
 		self._search: WebSearch | None = None  # set by _build when search() is on
 		# As given, made absolute, symlinks kept: on macOS resolve() turned tempfile's /var/... into /private/var/..., and
 		# result.downloads[0].relative_to(workspace) raised ValueError. Default: made on first use (workspace).
@@ -367,6 +391,11 @@ class Agent:
 		self._gateway = gateway_llm(model)  # any form: ChatBrowserUse, ChatOpenAI(base_url=gateway), pydantic_model()
 		if self._gateway:  # cost is only what the gateway charged (charge_usd), never a retail estimate
 			self._model_ref = f'browser-use:{self._model_name}'
+		# One key runs model and browser: Browser() without BROWSER_USE_API_KEY or a stored key uses the key of
+		# ChatBrowserUse(api_key=...) (it asked for a key it had been given). Only the production gateway's: same cloud.
+		gateway = self._gateway
+		production = gateway is not None and urlparse(gateway.base_url).hostname == urlparse(GATEWAY_URL).hostname
+		self.browser._llm_key = gateway.api_key if gateway and production else None
 		self._provider = getattr(self.llm, 'provider', None) or getattr(model, 'system', '')
 		self._search = self._web_search()
 		if self.reasoning is not None and not reasoning_supported(model):
@@ -415,7 +444,9 @@ class Agent:
 				'Agent(web_search=True) cannot be combined with allowed_domains: search would reach sites the browser may not open'
 			)
 		gateway = self._gateway
-		key = (gateway.api_key if gateway else None) or browser_use_api_key('Agent(web_search=True)')
+		key = (gateway.api_key if gateway else None) or browser_use_api_key(
+			'Agent(web_search=True)', 'web_search', auto_login=True
+		)
 		return WebSearch(key, search_url(gateway.base_url if gateway else GATEWAY_URL))
 
 	async def run(self, max_steps: int = 100, timeout: float = 1700, **kwargs: Any) -> AgentHistoryList:
@@ -445,8 +476,13 @@ class Agent:
 		self._check_task()
 		raise_fd_limit()  # before the first socket: many concurrent Agents exceed macOS's default 256 open files
 		if self._agent is None:
-			self._build()
+			try:
+				self._build()  # a missing key at an interactive terminal signs in here (auth.auto_login_method)
+			except MissingAPIKeyError as e:  # before the run's telemetry starts: no model, no browser
+				self._capture_gate(e, max_steps, timeout)
+				raise
 		started, result, error_type, session, browser_s = time.monotonic(), None, None, None, None
+		gate: MissingAPIKeyError | None = None
 		tools = frozenset(t.name for t in self.tools.functions) if self.tools else frozenset()
 		rec = RunRecorder(tools, self._model_name, bool(self._gateway))
 		run_id, number, concurrent, phase = uuid.uuid4().hex, next(_RUNS), _ACTIVE[0], 'preflight'
@@ -469,6 +505,8 @@ class Agent:
 					error = await asyncio.to_thread(lambda: check() or (search and search.preflight()))
 					rec.phase('preflight', now() - t)
 					if error:
+						if self._gateway and error.startswith(KEY_REJECTED):
+							record_auth_event('key_rejected', key_gate=self._gateway.key_gate, key_reason='rejected')
 						error_type = 'PreflightError'
 						result = self._failed(error, started)
 						return result
@@ -486,6 +524,8 @@ class Agent:
 				raise  # setup errors (no key, a profile name that matches none), raised before anything was created
 			except Exception as e:  # a failed create (402, 5xx, timeout), or a daemon that could not attach to a billed one
 				rec.phase('browser_start', now() - t)
+				if self.browser.use_cloud and 'failed: HTTP 401' in str(e):
+					record_auth_event('key_rejected', key_gate='cloud_browser', key_reason='rejected')
 				error_type = type(e).__name__
 				result = self._failed(str(e) or error_type, started)  # the preflight's shape; finally stops the browser
 				return result
@@ -503,6 +543,10 @@ class Agent:
 					after_cell=self.browser.after_cell if self.browser.domains else None,
 					search=self._search,
 					downloads=self._list_downloads if self.browser.use_cloud or self._launched() else None,
+					rotate_proxy=self.browser.rotate_proxy
+					if self.browser.can_rotate_proxy() and self.browser.has_rotate_key()
+					else None,
+					rotate_proxy_cdp=self.browser.can_rotate_proxy() and browser_module.CDP_ROTATE_SHIPPED,
 					highlight_actions=self.highlight_actions,
 					feedback=self._reports,
 				)
@@ -522,6 +566,17 @@ class Agent:
 				explain_error=self._gateway.explain_error if self._gateway else None,
 			)
 			self._history = session.messages  # raw: result.messages has secrets redacted
+			# the judge's turn resends what the run's last request sent, so the provider reads it from its prompt cache
+			self._judge_prefix = (_projected(session, session.messages), session.request_params)
+			# the judge sees the page as the run left it, before the browser stops
+			judged = self.judge and self.use_vision and result.steps
+			self._final_page = None
+			if judged:
+				with contextlib.suppress(TimeoutError):  # a slow page: the thread ends at its socket timeouts
+					shot = await asyncio.wait_for(
+						asyncio.to_thread(self.browser._screenshot, FINAL_SCREENSHOT_TIMEOUT_S), FINAL_SCREENSHOT_TIMEOUT_S
+					)
+					self._final_page = BinaryContent(shot, media_type='image/jpeg') if shot else None
 			self._compacted = {'checkpoint': session.checkpoint, 'covered': session.covered, 'usage_after': session.usage_after}
 			result.output_schema = self.output_model_schema
 			if result.status == 'error':
@@ -531,6 +586,7 @@ class Agent:
 			return result
 		except BaseException as e:
 			error_type = type(e).__name__
+			gate = e if isinstance(e, MissingAPIKeyError) else None
 			raise
 		finally:
 			_ACTIVE[0] -= 1
@@ -557,8 +613,51 @@ class Agent:
 				phase = loop_phase
 			finally:
 				rec.phase('shutdown', now() - t)
-				meta = {'run_id': run_id, 'rec': rec, 'phase': phase, 'number': number, 'concurrent': concurrent}
-				self._capture(result, session, error_type, max_steps, timeout, prior, browser_s, time.monotonic() - started, meta)
+				try:  # after the browser stopped (a cloud browser bills until then); a cancelled judge still sends the event
+					if error_type is None:
+						await self._judge(result)
+				finally:
+					meta = {
+						'run_id': run_id,
+						'rec': rec,
+						'phase': phase,
+						'number': number,
+						'concurrent': concurrent,
+						'gate': gate,
+					}
+					self._capture(
+						result, session, error_type, max_steps, timeout, prior, browser_s, time.monotonic() - started, meta
+					)
+
+	async def _judge(self, result: AgentHistoryList | None) -> None:
+		"""One request to the agent's own model judges a run that took steps (judge=False: none). Its tokens and cost, also
+		a failed one's, are added to result.usage and result.cost_usd. A failure is logged and leaves result.judgement
+		None: the judge never fails a run."""
+		self._judge_cost = None
+		if not (self.judge and result is not None and result.steps and self._agent is not None):
+			return
+		task, context = (redact(t, self.sensitive_data) for t in (self.task, self.judge_context))
+		final, self._final_page = self._final_page, None
+		judgement, messages = None, []
+		history, params = self._judge_prefix
+		if history and params is not None:
+			judgement, messages = await judge_cached(
+				self._agent, history, params, task, result, context, self.sensitive_data, final
+			)
+		if judgement is None:  # a tool call, no schema-shaped answer or an error: the separate judge, as before
+			judgement, separate = await judge_run(self._agent, task, result, context, self.sensitive_data, final)
+			messages = [*messages, *separate]
+		if not messages:
+			return
+		usage, cost = usage_and_cost(messages, self._model_ref)
+		for key, n in usage.items():
+			result.usage[key] = result.usage.get(key, 0) + n
+		result.cost_usd = None if result.cost_usd is None or cost is None else result.cost_usd + cost
+		result.judgement, self._judge_cost = judgement, cost
+		if judgement is None:
+			return
+		verdict = 'success' if judgement.success else f'failure: {judgement.failure_reason or judgement.description}'
+		logger.info(f'Judge: {verdict}' + ''.join(f'\n  gotcha: {g}' for g in judgement.gotchas))
 
 	def _failed(self, error: str, started: float) -> AgentHistoryList:
 		"""The result of a run that failed before the agent loop (preflight, browser start): status 'error', no steps."""
@@ -646,6 +745,7 @@ class Agent:
 
 	def _config(self, max_steps: int, timeout: float) -> dict[str, Any]:
 		"""The run's configuration fields: counts, bools, enums and names, never values or paths."""
+		from browser_use.telemetry.auth_events import key_source
 		from browser_use.telemetry.stats import cdp_category, host, is_internal, provider_name
 
 		schema = self.output_model_schema
@@ -684,6 +784,8 @@ class Agent:
 			'web_search': self.web_search,
 			'use_vision': self.use_vision,
 			'highlight_actions': self.highlight_actions,
+			'judge': self.judge,
+			'judge_context': self.judge_context is not None,
 			'max_context_chars_set': self.max_context_chars is not None,
 			'captcha_solver': browser.captcha_solver if browser.use_cloud else None,
 			'headless': browser.headless,
@@ -712,6 +814,7 @@ class Agent:
 			'compaction_mode': 'server' if kind == 'responses' else 'client',
 			'context_window': window if isinstance(window, int) and not isinstance(window, bool) else None,
 			'sync': self._sync,
+			'key_source': key_source(self.llm),
 		}
 
 	def _telemetry_started(self, run_id: str, rec: RunRecorder, max_steps: int, timeout: float) -> None:
@@ -733,6 +836,47 @@ class Agent:
 		except Exception as e:  # - telemetry never breaks a run
 			logger.debug('telemetry failed: %s', e)
 
+	def _capture_gate(self, error: MissingAPIKeyError, max_steps: int, timeout: float) -> None:
+		"""The agent_event of a run that stopped at a missing key before it built (no model, no browser): status error,
+		error_phase build, the fields known without a model (_config needs one), so the run is counted."""
+		try:
+			from browser_use.telemetry.auth_events import key_source
+			from browser_use.telemetry.service import Job, telemetry
+			from browser_use.telemetry.stats import MAX_ERROR, is_internal, scrub
+			from browser_use.telemetry.views import AgentTelemetryEvent
+			from browser_use.utils import get_browser_use_version, get_install_source
+
+			if not telemetry().enabled:
+				return
+			alias, run_id = gateway_alias(self.llm), uuid.uuid4().hex
+			event = AgentTelemetryEvent(
+				get_browser_use_version(),
+				get_install_source(),
+				run_id=run_id,
+				model=model_id(alias) if alias else '',
+				gateway=alias is not None,
+				mode=self.mode,
+				max_steps=max_steps,
+				timeout_s=timeout,
+				task_chars=len(self.task),
+				browser_mode=self.browser.kind,
+				web_search=self.web_search,
+				follow_up=self._continue,
+				sync=self._sync,
+				is_internal=is_internal(),
+				run_in_process=next(_RUNS),
+				status='error',
+				error_type=type(error).__name__,
+				error_phase='build',
+				error_messages=[m for m in [scrub(error.summary, [], MAX_ERROR, self._tasks)] if m],
+				key_source=key_source(self.llm),
+				key_gate=error.key_gate,
+				key_reason=error.key_reason,
+			)
+			telemetry().capture_run(Job('agent_event', lambda steps, keys: event.properties, run_id=run_id))
+		except Exception as e:  # - telemetry never breaks a run
+			logger.debug('telemetry failed: %s', e)
+
 	def _capture(
 		self,
 		result: AgentHistoryList | None,
@@ -750,6 +894,7 @@ class Agent:
 		text, code or secrets. Here, on the run's path, only what can change after the run is copied; the event is built
 		in the telemetry thread (build())."""
 		try:
+			from browser_use.telemetry.auth_events import keyed_success
 			from browser_use.telemetry.service import Job, telemetry
 			from browser_use.telemetry.stats import (
 				MAX_ERROR,
@@ -759,6 +904,7 @@ class Agent:
 				MAX_URLS,
 				RunStats,
 				download_ext,
+				judged,
 				scrub,
 				top,
 			)
@@ -796,6 +942,9 @@ class Agent:
 				phase = 'budget'
 			elif phase == 'loop':
 				phase = rec.where or ('delivery' if session and session.finalizing else 'model')
+			gate: MissingAPIKeyError | None = meta.get('gate')
+			if status == 'completed' and (self._gateway or self.browser.use_cloud or self._search):
+				keyed_success()  # the first keyed run of a device that once needed a key: once
 			config = self._config(max_steps, timeout)
 			fields = {
 				**config,
@@ -824,11 +973,16 @@ class Agent:
 				'error_phase': phase,
 				'budget_hit': budget_hit,
 				'feedback_count': self._reports.sent,
+				'key_gate': gate.key_gate if gate else None,
+				'key_reason': gate.key_reason if gate else None,
 			}
 			secrets = self.sensitive_data
-			tasks = list(dict.fromkeys([*self._tasks, self.task]))  # a follow-up's result can quote the first task
-			run_error = result.error if result else None
+			# a follow-up's result can quote the first task; the judgement can quote judge_context
+			tasks: list[str] = list(dict.fromkeys([*self._tasks, self.task, *filter(None, [self.judge_context])]))
+			run_error = result.error if result else gate.summary if gate else None
 			final = result.text if result else None
+			judgement = result.judgement.model_dump() if result and result.judgement else None
+			judge_cost = self._judge_cost
 			known = rec.known
 			function_tools = known - {'finish', 'finish_from_repl'}
 			total_ms = int(duration * 1000)
@@ -879,6 +1033,7 @@ class Agent:
 					urls_visited=[u for u in urls if u],
 					error_messages=[e for e in dict.fromkeys(errors) if e][:MAX_ERRORS],
 					final_result=scrub(final, forms, MAX_RESULT, tasks, stats.typed) or None,
+					judgement=judged(judgement, judge_cost, lambda text: scrub(text, forms, MAX_ERROR, tasks, stats.typed)),
 				)
 				return event.properties
 
