@@ -326,7 +326,7 @@ def test_0x_screenshot_saves_where_0x_did(fake_daemon, capsys, monkeypatch, tmp_
 
 	monkeypatch.chdir(tmp_path)
 	cli._dispatch(['screenshot', 'page.png', '--full'])
-	((_, args, kwargs),) = [c for c in fake_daemon.calls if c[0] == 'capture_screenshot']
+	((_, args, kwargs),) = (c for c in fake_daemon.calls if c[0] == 'capture_screenshot')
 	assert args == (str(tmp_path / 'page.png'),) and kwargs == {'full': True}
 	assert f'saved: {tmp_path / "page.png"}\nsize: 9\n' == capsys.readouterr().out
 
