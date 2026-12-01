@@ -147,9 +147,10 @@ def _run_mcp_stdio_server(module_name: str, **kwargs: Any) -> None:
 
 
 def _mcp_browser_options() -> dict[str, Any]:
-	"""The 0.x --mcp server's browser restrictions (0.x config.py, mcp/server.py): allowed_domains and prohibited_domains
-	of config.json's default browser_profile, BROWSER_USE_ALLOWED_DOMAINS over them. Ignoring them gave an MCP client
-	restricted to one site a browser that goes anywhere. A proxy, which 1.0 cannot run locally, raises."""
+	"""The 0.x --mcp server's browser restrictions (0.x config.py, mcp/server.py): allowed_domains, prohibited_domains and
+	block_ip_addresses of config.json's default browser_profile, BROWSER_USE_ALLOWED_DOMAINS over the domains. Ignoring
+	them gave an MCP client restricted to one site a browser that goes anywhere. A proxy, which 1.0 cannot run locally,
+	raises."""
 	import json
 	import os
 	from pathlib import Path
@@ -169,6 +170,8 @@ def _mcp_browser_options() -> dict[str, Any]:
 	profile = next((p for p in profiles if isinstance(p, dict) and p.get('default')), profiles[0] if profiles else {})
 	profile = profile if isinstance(profile, dict) else {}
 	options = {k: profile[k] for k in ('allowed_domains', 'prohibited_domains') if profile.get(k)}
+	if profile.get('block_ip_addresses'):  # 0.x BrowserProfile's: with the domain lists, the profile's IP block
+		options['block_ip_addresses'] = True
 	if domains := os.environ.pop('BROWSER_USE_ALLOWED_DOMAINS', '').strip():  # Browser() raises on the variable itself
 		options['allowed_domains'] = [d.strip() for d in domains.split(',') if d.strip()]
 	proxy_env = [
