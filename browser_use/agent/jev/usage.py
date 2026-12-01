@@ -181,9 +181,9 @@ class UsageLedger:
 				prompt=prompt, completion=completion, cached=None, latency=elapsed_ms if i == 0 else 0, cost=cost
 			)
 
-	def record_vision_rejection(self, status: int, step: int) -> None:
+	def record_vision_rejection(self, status: int, step: int, *, disable: bool = True) -> None:
 		self.vision_rejections += 1
-		if self.vision_disabled is None:
+		if disable and self.vision_disabled is None:
 			self.vision_disabled = {'status': status, 'step': step}
 
 	def summary(self) -> dict[str, dict]:

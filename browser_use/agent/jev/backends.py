@@ -27,6 +27,10 @@ class System1Error(RuntimeError):
 		self.attempts = attempts or []
 
 
+# A payload-size rejection concerns this one upload, not whether Jev accepts images.
+REQUEST_SCOPED_IMAGE_REJECTIONS = frozenset({413})
+
+
 def image_rejection_status(attempts: list[dict[str, Any]]) -> int | None:
 	"""Exclude authentication failures, timeouts and rate limits from image rejections."""
 	status = attempts[-1].get('status') if attempts else None

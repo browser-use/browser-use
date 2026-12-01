@@ -1251,7 +1251,7 @@ async def test_rejected_image_falls_back_to_text_for_the_task(jev_browser, https
 		await close_driver(agent)
 
 
-@pytest.mark.parametrize('status', [400, 413, 415])
+@pytest.mark.parametrize('status', [400, 415])
 async def test_last_attempt_image_rejection_falls_back(jev_browser, httpserver, tmp_path, monkeypatch, status):
 	# The first attempt failed transiently. Only the final status decides whether to disable images.
 	monkeypatch.setattr(backends, 'JEV_RETRY_DELAYS', (0, 0))
@@ -1271,6 +1271,52 @@ async def test_last_attempt_image_rejection_falls_back(jev_browser, httpserver, 
 			usage['vision_rejections'],
 		) == (1, 3, 2, 1, 1)
 		assert usage['vision_disabled']['status'] == status
+	finally:
+		await close_driver(agent)
+
+
+async def test_oversized_image_falls_back_for_that_request_only(jev_browser, httpserver, tmp_path, monkeypatch):
+	# 413 says this upload was too large, not that Jev refuses images. The next decision may send a smaller one.
+	# The image upload first fails transiently; only the final 413 decides how the rejection is handled.
+	monkeypatch.setattr(backends, 'JEV_RETRY_DELAYS', (0, 0))
+	for status in (503, 413):
+		httpserver.expect_oneshot_request(
+			'/v1/systemone', method='POST', headers={'TypeSafe-Danger-Zone-Images': 'true'}
+		).respond_with_data(status=status)
+
+	def accepted_image(request):
+		answers = {}
+		for name, question in json.loads(request.form['request'])['questions'].items():
+			keys = question['criteria']
+			choice = 'STEP_DONE' if name == 'operation' else next(iter(keys))
+			answers[name] = {'choice': choice, 'confidence': 1, 'probabilities': {key: float(key == choice) for key in keys}}
+		return Response(json.dumps({'answers': answers}), mimetype='application/json')
+
+	image_requests(httpserver).respond_with_handler(accepted_image)
+	fake = FakeJev(httpserver, [{'operation': 'CLICK', 'target': 'Enable'}])
+	agent, executor, _ = await start_stage(jev_browser, httpserver, tmp_path, screenshot_policy='always')
+	try:
+		assert (await routed(agent)).model_output is not None
+		assert len(fake.requests) == 1 and not fake.errors
+		run = executor.runs[-1]
+		assert executor._vision_wanted(run)
+		handback = await routed(agent)
+		assert handback.model_output is None and run.handback and run.handback.reason == 'step_done'
+		assert (run.decisions, run.vision_decisions) == (2, 1)
+		usage = executor.usage_by_role()['system1']
+		assert (usage['decisions'], usage['calls'], usage['vision_requests'], usage['text_requests']) == (2, 4, 3, 1)
+		assert usage['vision_rejections'] == 1 and usage['vision_disabled'] is None
+		assert 'disabled for this task' not in str(handback.context_messages[-1].content)
+		events = _events(tmp_path / 'trace.jsonl')
+		assert [(r['event'], r.get('status'), r.get('scope')) for r in events if r['event'].startswith('vision_')] == [
+			('vision_rejected', 413, 'request')
+		]
+		decisions = [r for r in events if r['event'] == 'system1_decision']
+		assert [(r['outcome'], r['vision']) for r in decisions] == [
+			('vision_rejected', True),
+			('execute', False),
+			('handback', True),
+		]
 	finally:
 		await close_driver(agent)
 
@@ -1333,21 +1379,29 @@ async def test_other_image_failures_keep_vision(jev_browser, httpserver, tmp_pat
 		await close_driver(agent)
 
 
+@pytest.mark.parametrize('rejected', [415, 413])
 @pytest.mark.parametrize(('status', 'attempts'), [(500, 1), (503, 3)])
-async def test_fallback_text_failure_reports_image_rejection(jev_browser, httpserver, tmp_path, monkeypatch, status, attempts):
+async def test_fallback_text_failure_reports_image_rejection(
+	jev_browser, httpserver, tmp_path, monkeypatch, status, attempts, rejected
+):
 	monkeypatch.setattr(backends, 'JEV_RETRY_DELAYS', (0, 0))
-	image_requests(httpserver).respond_with_data(status=415)
+	image_requests(httpserver).respond_with_data(status=rejected)
 	httpserver.expect_request('/v1/systemone', method='POST').respond_with_data(status=status)
 	agent, executor, _ = await start_stage(jev_browser, httpserver, tmp_path, screenshot_policy='always')
 	try:
 		out = await routed(agent)
 		run = executor.runs[-1]
 		assert out.model_output is None and run.handback and run.handback.reason == 'system1_error'
-		assert run.handback.detail.endswith('Screenshots were disabled after Jev rejected an image (HTTP 415).')
-		assert (
-			'Screenshots: disabled for this task after Jev rejected an image (HTTP 415); 0 of 1 System1 decisions in this subgoal used the viewport image.'
-			in out.context_messages[-1].content
-		)
+		disabled = 'Screenshots: disabled for this task after Jev rejected an image (HTTP 415); 0 of 1 System1 decisions in this subgoal used the viewport image.'
+		if rejected == 415:
+			assert run.handback.detail.endswith('Screenshots were disabled after Jev rejected an image (HTTP 415).')
+			assert disabled in out.context_messages[-1].content
+		else:
+			assert run.handback.detail.endswith(
+				'Jev rejected the image as too large (HTTP 413), and the text-only retry also failed.'
+			)
+			assert 'disabled for this task' not in out.context_messages[-1].content
+			assert executor._vision_wanted(run)
 		assert not run.actions and executor.pending_record is None
 		usage = executor.usage_by_role()['system1']
 		assert (usage['decisions'], usage['vision_requests'], usage['text_requests'], usage['vision_rejections']) == (
@@ -1356,7 +1410,7 @@ async def test_fallback_text_failure_reports_image_rejection(jev_browser, httpse
 			attempts,
 			1,
 		)
-		assert usage['vision_disabled']['status'] == 415
+		assert (usage['vision_disabled'] or {}).get('status') == (415 if rejected == 415 else None)
 	finally:
 		await close_driver(agent)
 

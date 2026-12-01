@@ -13,7 +13,13 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 from browser_use.agent.jev import decision, pruning, rules, scroll_regions, state
-from browser_use.agent.jev.backends import JevBackend, System1Error, image_rejection_status, make_backend
+from browser_use.agent.jev.backends import (
+	REQUEST_SCOPED_IMAGE_REJECTIONS,
+	JevBackend,
+	System1Error,
+	image_rejection_status,
+	make_backend,
+)
 from browser_use.agent.jev.checks import CheckGate
 from browser_use.agent.jev.helpers import ModelHelpers
 from browser_use.agent.jev.prompts import render_handback
@@ -934,9 +940,11 @@ class JevExecutor:
 			raise
 
 	def _disable_vision(self, run: SubgoalRun, status: int) -> None:
-		self.trace.write('vision_rejected', self.step, run_id=run.id, status=status)
-		self.usage.record_vision_rejection(status, self.step)
-		if self._vision_disabled is None:
+		# 413 rejects only this upload; the next image may be smaller. Other image rejections disable images for the task.
+		scope = 'request' if status in REQUEST_SCOPED_IMAGE_REJECTIONS else 'task'
+		self.trace.write('vision_rejected', self.step, run_id=run.id, status=status, scope=scope)
+		self.usage.record_vision_rejection(status, self.step, disable=scope == 'task')
+		if scope == 'task' and self._vision_disabled is None:
 			self._vision_disabled = {'status': status, 'step': self.step, 'run_id': run.id}
 			self.trace.write('vision_disabled', **self._vision_disabled)
 
@@ -1266,7 +1274,11 @@ class JevExecutor:
 		if reply is None:
 			detail = f'The System1 request failed: {stats["error"]}'
 			if rejected is not None:
-				detail += f' Screenshots were disabled after Jev rejected an image (HTTP {rejected}).'
+				detail += (
+					f' Jev rejected the image as too large (HTTP {rejected}), and the text-only retry also failed.'
+					if rejected in REQUEST_SCOPED_IMAGE_REJECTIONS
+					else f' Screenshots were disabled after Jev rejected an image (HTTP {rejected}).'
+				)
 			self._record_decision(request, None)
 			return self._handback(run, ('system1_error', detail), obs)
 		choice, text, stop = await self._assess_reply(run, obs, request, reply, enter_field)
