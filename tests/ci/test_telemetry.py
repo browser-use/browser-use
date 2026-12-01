@@ -2655,9 +2655,8 @@ def test_exit_sender_on_windows_gets_no_console_window(monkeypatch):
 	venv) the real interpreter got a new, visible console showing the sender's command line."""
 	import browser_use.telemetry.service as service
 
-	monkeypatch.setattr(sys, 'platform', 'win32')
+	monkeypatch.setattr(service, 'sys', SimpleNamespace(platform='win32'))
 	kw = service._sender_kwargs()
-	monkeypatch.undo()
 	assert kw['creationflags'] == 0x00000200 | 0x08000000  # CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
 	assert not kw['creationflags'] & 0x00000008  # not DETACHED_PROCESS
 	assert 'start_new_session' not in kw
