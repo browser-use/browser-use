@@ -431,16 +431,19 @@ class ProductTelemetry:
 			return True
 
 	def _send(self, job: Job) -> None:
-		if not (self.enabled or job.consent):  # turned off after it was queued (#6542): not sent, not kept
+		def allowed() -> bool:  # re-read before each POST, the retry included: turned off after it was queued (#6542)
+			return self.enabled or job.consent
+
+		data = self._body([self._event(job)]) if allowed() else b''
+		if not data or not allowed():  # not sent, not kept
 			job.sent = False
 			self._pending.pop(job.run_id, None)
 			self._unmark(job.run_id)
 			return
-		data = self._body([self._event(job)])
 		ok = self._online() and self._post(data)
-		if not ok and not self._exiting and (self.enabled or job.consent):
+		if not ok and not self._exiting and allowed():
 			time.sleep(1)
-			ok = self._online() and self._post(data)
+			ok = self._online() and allowed() and self._post(data)
 		job.sent = ok
 		if ok:
 			self.send_failures = 0

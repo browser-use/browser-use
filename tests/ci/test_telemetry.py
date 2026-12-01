@@ -2623,6 +2623,37 @@ def test_runtime_opt_out_stops_the_thread_sending_or_retrying_a_queued_event(pos
 	assert not [p for p in posthog.config.rglob('*.gz')]
 
 
+def test_runtime_opt_out_while_building_or_during_the_retry_wait_sends_nothing_more(posthog, monkeypatch):
+	"""The opt-out is re-read right before each POST: set while the event is built, nothing is POSTed; set during the
+	1 s wait before the retry, the retry is not POSTed."""
+	import browser_use.telemetry.service as service
+	from browser_use.telemetry.service import Job
+
+	t = posthog.telemetry
+	posts: list[bytes] = []
+	monkeypatch.setattr(t, '_post', lambda data, timeout=service.SEND_TIMEOUT_S: posts.append(data) or False)
+	monkeypatch.setattr(t, '_online', lambda: True)
+
+	def turn_off():
+		monkeypatch.setenv('ANONYMIZED_TELEMETRY', 'false')
+
+	def send(job: Job) -> Job:
+		t._pending[job.run_id] = job
+		t._send(job)
+		assert job.run_id not in t._pending
+		return job
+
+	monkeypatch.setenv('ANONYMIZED_TELEMETRY', 'true')
+	assert send(Job('agent_event', lambda s, k: turn_off() or {'case': 'off-while-building'})).sent is False
+	assert posts == []
+
+	monkeypatch.setenv('ANONYMIZED_TELEMETRY', 'true')
+	monkeypatch.setattr(service.time, 'sleep', lambda s: turn_off())
+	assert send(Job('agent_event', lambda s, k: {'case': 'off-during-retry-wait'})).sent is False
+	assert len(posts) == 1  # the first attempt only
+	assert not [p for p in posthog.config.rglob('*.gz')]
+
+
 def test_runtime_opt_out_mid_run_leaves_no_crash_marker(posthog, monkeypatch):
 	"""Turned off mid-run, the run's crash marker stayed on disk (capture_run dropped the run, not its file): a later
 	process with telemetry on reported the opted-out run as crashed."""
