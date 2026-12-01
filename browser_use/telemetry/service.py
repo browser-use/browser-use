@@ -161,6 +161,19 @@ def _once_file(data: bytes, name: str) -> Path | None:
 		return None
 
 
+def _sender_kwargs() -> dict[str, Any]:
+	"""Popen arguments for the exit sender: no stdio, out of this process's session or console group."""
+	kw: dict[str, Any] = {'stdin': subprocess.DEVNULL, 'stdout': subprocess.DEVNULL, 'stderr': subprocess.DEVNULL}
+	if sys.platform == 'win32':
+		# NEW_PROCESS_GROUP, NO_WINDOW: a console with no window, which the venv launcher's child (uv, venv
+		# python.exe) inherits. Not DETACHED: Windows ignores NO_WINDOW with it, and the child then gets a new,
+		# visible console (#6474).
+		kw['creationflags'] = 0x00000200 | 0x08000000
+	else:
+		kw['start_new_session'] = True
+	return kw
+
+
 def _alive(pid: int) -> bool:
 	if sys.platform == 'win32':  # os.kill(pid, 0) would terminate it: ask Windows for its exit code instead
 		try:
@@ -264,7 +277,7 @@ class ProductTelemetry:
 
 	def capture_run(self, job: Job) -> None:
 		if not (self.enabled or job.consent):
-			self._active.pop(job.run_id, None)
+			self.forget(job.run_id)  # turned off mid-run: its crash marker goes too, never reported as crashed later
 			return
 		try:
 			self._own()
@@ -418,9 +431,14 @@ class ProductTelemetry:
 			return True
 
 	def _send(self, job: Job) -> None:
+		if not (self.enabled or job.consent):  # turned off after it was queued (#6542): not sent, not kept
+			job.sent = False
+			self._pending.pop(job.run_id, None)
+			self._unmark(job.run_id)
+			return
 		data = self._body([self._event(job)])
 		ok = self._online() and self._post(data)
-		if not ok and not self._exiting:
+		if not ok and not self._exiting and (self.enabled or job.consent):
 			time.sleep(1)
 			ok = self._online() and self._post(data)
 		job.sent = ok
@@ -516,6 +534,9 @@ class ProductTelemetry:
 			return
 		props, progress, started = entry
 		try:
+			if not self.enabled:  # turned off mid-run: no file on disk a later process would send as a crash
+				self._marker(run_id).unlink(missing_ok=True)
+				return
 			path = self._marker(run_id)
 			path.parent.mkdir(parents=True, exist_ok=True)
 			marker = {'pid': os.getpid(), 'started': started, 'updated': time.time(), **progress()}
@@ -591,6 +612,9 @@ class ProductTelemetry:
 				backlog = []
 			files: list[str] = []
 			for job in jobs:
+				if not (on or job.consent):  # turned off after it was queued: dropped, as capture_run drops it (#6542)
+					self._unmark(job.run_id)
+					continue
 				data = self._body([self._event(job)])
 				# off, or an outbox that cannot be written (a read-only HOME: the MCP error server's browser_feedback):
 				# a temp file the sender sends once or deletes
@@ -606,16 +630,8 @@ class ProductTelemetry:
 			files += [str(f) for f in backlog]
 			if not files:
 				return
-			kw: dict[str, Any] = {'stdin': subprocess.DEVNULL, 'stdout': subprocess.DEVNULL, 'stderr': subprocess.DEVNULL}
-			if sys.platform == 'win32':
-				# NEW_PROCESS_GROUP, NO_WINDOW: a console with no window, which the venv launcher's child (uv, venv
-				# python.exe) inherits. Not DETACHED: Windows ignores NO_WINDOW with it, and the child then gets a new,
-				# visible console.
-				kw['creationflags'] = 0x00000200 | 0x08000000
-			else:
-				kw['start_new_session'] = True
 			try:
-				subprocess.Popen([sys.executable, '-I', '-c', EXIT_SENDER, f'{POSTHOG_HOST}/batch/', *files], **kw)
+				subprocess.Popen([sys.executable, '-I', '-c', EXIT_SENDER, f'{POSTHOG_HOST}/batch/', *files], **_sender_kwargs())
 			except Exception:  # no subprocesses here: the outbox's files wait for the next process; a temp file would stay
 				for f in files:  # forever, with the feedback's text in it
 					if f.startswith('!'):
