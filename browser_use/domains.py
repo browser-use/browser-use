@@ -54,7 +54,7 @@ class Url(NamedTuple):
 	path: str  # path + '?query'
 
 
-def canonical_host(host: str) -> str:
+def canonical_host(host: str, *, normalize_ip: bool = True) -> str:
 	"""As the browser sends it: UTS46-mapped (lowercase, full-width dots and digits -> ASCII), punycode (IDNA2008, as
 	Chrome: faß.de -> xn--fa-hia.de), no trailing dot, IPv4 in dotted decimal (0x7f.1 -> 127.0.0.1)."""
 	h = unquote(host).strip().strip('[]').lower()
@@ -62,12 +62,13 @@ def canonical_host(host: str) -> str:
 		with contextlib.suppress(idna.IDNAError, UnicodeError):
 			h = idna.uts46_remap(h, std3_rules=False, transitional=False)
 	h = h.removesuffix('.')
-	with contextlib.suppress(ValueError):
-		return str(ipaddress.ip_address(h))
-	labels = h.split('.')
-	if re.fullmatch(r'\d+|0x[0-9a-f]*', labels[-1]):  # WHATWG: a host ending in a number is an IPv4 address
-		with contextlib.suppress(OSError):
-			return socket.inet_ntoa(socket.inet_aton(h))
+	if normalize_ip:
+		with contextlib.suppress(ValueError):
+			return str(ipaddress.ip_address(h))
+		labels = h.split('.')
+		if re.fullmatch(r'\d+|0x[0-9a-f]*', labels[-1]):  # WHATWG: a host ending in a number is an IPv4 address
+			with contextlib.suppress(OSError):
+				return socket.inet_ntoa(socket.inet_aton(h))
 	if not h.isascii():
 		with contextlib.suppress(idna.IDNAError, UnicodeError):
 			return idna.encode(h, uts46=True, transitional=False).decode('ascii')
@@ -130,7 +131,7 @@ def _split_port(host: str) -> tuple[str, str]:
 
 def _glob(pattern: str) -> str:
 	"""A host glob with every label that has no '*' canonical ('*.bücher.de' -> '*.xn--bcher-kva.de')."""
-	return '.'.join(label.lower() if '*' in label else canonical_host(label) for label in pattern.split('.'))
+	return '.'.join(label.lower() if '*' in label else canonical_host(label, normalize_ip=False) for label in pattern.split('.'))
 
 
 def _host_matches(host: str, pattern: str) -> bool:
