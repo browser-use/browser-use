@@ -277,6 +277,25 @@ def test_profile_copy_keeps_logins_and_skips_caches_and_locks(tmp_path):
 	assert (root / 'Profile 1' / 'Cache' / 'blob').exists()  # the source is never changed
 
 
+@pytest.mark.parametrize(('platform', 'profile', 'expected'), [('darwin', 'Work', 1), ('darwin', None, 0), ('win32', 'Work', 0)])
+def test_only_macos_profile_copies_warn_about_saved_logins(tmp_path, monkeypatch, caplog, platform, profile, expected):
+	import logging
+
+	monkeypatch.setattr(logging.getLogger('browser_use'), 'propagate', True)
+	root = chrome_root(tmp_path, {'Default': 'Work'})
+	lb = _local.LocalBrowser()
+	monkeypatch.setattr(_local, 'chrome_user_data_dir', lambda: root)
+	monkeypatch.setattr(_local, 'find_binary', lambda *args, **kwargs: 'chrome')
+	monkeypatch.setattr(lb, '_launch', lambda binary, args: 'ws://fake')
+	try:
+		with monkeypatch.context() as patch:
+			patch.setattr(sys, 'platform', platform)
+			lb.start(headless=True, profile=profile)
+	finally:
+		lb.stop()
+	assert sum('encrypted cookies' in record.getMessage() for record in caplog.records) == expected
+
+
 def test_profile_copy_launches_in_chrome_with_the_real_keychain(tmp_path):
 	args = _local.chrome_args(tmp_path, headless=False, fresh=False, profile_directory='Profile 1')
 	assert '--profile-directory=Profile 1' in args and '--use-mock-keychain' not in args
@@ -304,6 +323,7 @@ def test_locked_cookies_fail_the_profile_copy_and_other_locked_files_warn(tmp_pa
 
 		return copytree
 
+	monkeypatch.setattr(sys, 'platform', 'win32')
 	monkeypatch.setattr(shutil, 'copytree', locked('Network/Cookies', 'Login Data'))
 	with pytest.raises(RuntimeError, match="cookies of Chrome profile 'Default'.*Quit Chrome"):
 		_local.copy_profile(root, 'Default', tmp_path / 'copy1')
