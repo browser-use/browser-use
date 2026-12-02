@@ -290,7 +290,7 @@ def copy_profile(root: Path, directory: str, dest: Path) -> None:
 				'Chrome runs). Quit Chrome and run again.'
 			) from None
 		logger.warning('Copied Chrome profile %r without files Chrome holds open: %s', directory, ', '.join(skipped[:10]))
-	if sys.platform == 'darwin':
+	if sys.platform == 'darwin' and any((dest / directory / path).is_file() for path in ('Cookies', 'Network/Cookies')):
 		logger.warning(
 			'Chrome on macOS may be unable to read encrypted cookies from the original profile in this copy. '
 			'To keep a separate login, sign in using a dedicated user_data_dir and reuse that directory.'

@@ -277,12 +277,30 @@ def test_profile_copy_keeps_logins_and_skips_caches_and_locks(tmp_path):
 	assert (root / 'Profile 1' / 'Cache' / 'blob').exists()  # the source is never changed
 
 
-@pytest.mark.parametrize(('platform', 'profile', 'expected'), [('darwin', 'Work', 1), ('darwin', None, 0), ('win32', 'Work', 0)])
-def test_only_macos_profile_copies_warn_about_saved_logins(tmp_path, monkeypatch, caplog, platform, profile, expected):
+@pytest.mark.parametrize(
+	('platform', 'profile', 'cookie_path', 'expected'),
+	[
+		('darwin', 'Work', 'Cookies', 1),
+		('darwin', 'Work', 'Network/Cookies', 1),
+		('darwin', 'Work', None, 0),
+		('darwin', None, 'Cookies', 0),
+		('win32', 'Work', 'Cookies', 0),
+	],
+)
+def test_only_macos_profile_copies_warn_about_saved_logins(
+	tmp_path, monkeypatch, caplog, platform, profile, cookie_path, expected
+):
 	import logging
 
 	monkeypatch.setattr(logging.getLogger('browser_use'), 'propagate', True)
 	root = chrome_root(tmp_path, {'Default': 'Work'})
+	cookies = root / 'Default' / 'Cookies'
+	if cookie_path is None:
+		cookies.unlink()
+	elif cookie_path != 'Cookies':
+		target = root / 'Default' / cookie_path
+		target.parent.mkdir(parents=True, exist_ok=True)
+		cookies.rename(target)
 	lb = _local.LocalBrowser()
 	monkeypatch.setattr(_local, 'chrome_user_data_dir', lambda: root)
 	monkeypatch.setattr(_local, 'find_binary', lambda *args, **kwargs: 'chrome')
