@@ -2,7 +2,7 @@
 name = "browser-use"
 description = "Browser agent on Pydantic AI: one persistent Python REPL on raw CDP, cloud or local Chrome"
 authors = [{ name = "Gregor Zunic" }]
-version = "1.0.9"
+version = "1.0.10"
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.11,<4.0"
@@ -16,13 +16,13 @@ classifiers = [
     "Operating System :: OS Independent",
 ]
 dependencies = [
-    "browser-harness==0.1.13",
+    "browser-harness==0.1.13.1",
     "pydantic==2.14.3",
     "pydantic-ai-slim[openai,anthropic,google]==2.66.0",
     "google-genai==2.34.0",
     "genai-prices==0.2.1",
     "idna==3.20",
-    "pillow==12.3.0",
+    "pillow==13.0.0",
     "python-dotenv==1.2.4",
     "uuid7==0.1.0",
     "mcp==2.3.0",
@@ -122,12 +122,14 @@ allow-direct-references = true
 # Supply-chain freeze: uv.lock resolves only packages published before this time.
 # Move it forward on purpose (uv lock --upgrade), never implicitly.
 exclude-newer = "2026-11-09T09:48:30Z"
+# browser-harness 0.1.13.1 is the Pillow 13 security patch, uploaded 2026-11-30 06:54 UTC.
+exclude-newer-package = { browser-harness = "2026-11-30T07:00:00Z" }
 
 [dependency-groups]
 dev = [
     "ruff==0.14.14",
     "build==1.4.0",
-    "pytest==9.0.2",
+    "pytest==9.0.3",
     "pytest-asyncio==1.3.0",
     "pytest-timeout==2.4.0",
     "pytest-xdist==3.8.0",  # CI runs tests on every core (-n auto)
