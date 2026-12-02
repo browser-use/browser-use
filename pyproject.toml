@@ -55,7 +55,7 @@ browseruse = "browser_use.cli:main"  # Alias for browser-use
 browser-use-tui = "browser_use.cli:browser_use_tui_main"  # Deprecated alias for browser-use
 
 [build-system]
-requires = ["hatchling==1.32.0"]
+requires = ["hatchling==1.33.0"]
 build-backend = "hatchling.build"
 
 
@@ -128,13 +128,13 @@ exclude-newer-package = { browser-harness = "2026-11-24T09:00:00Z" }
 [dependency-groups]
 dev = [
     "ruff==0.14.14",
-    "build==1.4.0",
-    "pytest==9.0.3",
+    "build==1.6.1",
+    "pytest==9.2.0",
     "pytest-asyncio==1.3.0",
     "pytest-timeout==2.4.0",
     "pytest-xdist==3.8.0",  # CI runs tests on every core (-n auto)
-    "pre-commit==4.5.1",
-    "codespell==2.4.1",
-    "pyright==1.1.408",
+    "pre-commit==4.7.0",
+    "codespell==2.4.3",
+    "pyright==1.1.414",
     "pyyaml==6.0.3",  # tests/ci/test_workflows.py reads the workflow files
 ]
