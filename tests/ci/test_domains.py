@@ -89,6 +89,8 @@ def test_domain_glob_preserves_numeric_dns_labels():
 	url = 'https://reports.123.example.com/'
 	assert ok(url, allowed=[pattern])
 	assert not ok(url, prohibited=[pattern])
+	assert ok('https://reports.123/', allowed=['*.123'])
+	assert not ok('https://reports.123/', prohibited=['*.123'])
 
 
 def test_www_is_added_only_for_one_dot_domains():

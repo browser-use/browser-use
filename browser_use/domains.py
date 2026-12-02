@@ -56,7 +56,8 @@ class Url(NamedTuple):
 
 def canonical_host(host: str, *, normalize_ip: bool = True) -> str:
 	"""As the browser sends it: UTS46-mapped (lowercase, full-width dots and digits -> ASCII), punycode (IDNA2008, as
-	Chrome: faß.de -> xn--fa-hia.de), no trailing dot, IPv4 in dotted decimal (0x7f.1 -> 127.0.0.1)."""
+	Chrome: faß.de -> xn--fa-hia.de), no trailing dot, and when normalize_ip is True, IPv4 in dotted decimal
+	(0x7f.1 -> 127.0.0.1)."""
 	h = unquote(host).strip().strip('[]').lower()
 	if not h.isascii():
 		with contextlib.suppress(idna.IDNAError, UnicodeError):
@@ -166,7 +167,7 @@ def pattern_matches(pattern: str, u: Url, subdomains: bool = False) -> bool:
 	if p_port and (u.port or DEFAULT_PORT[u.scheme]) != p_port:
 		return False
 	if p_host.startswith('*.'):
-		base = canonical_host(p_host[2:])
+		base = canonical_host(p_host[2:], normalize_ip=False)
 		return u.host == base or u.host.endswith(f'.{base}')
 	if '*' in p_host:
 		return fnmatchcase(u.host, _glob(p_host))
