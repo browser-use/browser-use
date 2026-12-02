@@ -368,10 +368,12 @@ def _unreachable(cdp_url: str, cause: object) -> RuntimeError:
 
 def _owner() -> str:
 	"""The browser-harness owner (the tabs a caller drives) of this process's daemon requests and of the REPL worker:
-	BH_OWNER, else 'default'. The worker gets it as BH_OWNER (Browser._start_locked), since the host agent's session id
-	browser-harness would fall back to is not passed to it: two owners, and the parent's sweep, screenshots and
-	remember_tab() saw another tab than the agent's."""
-	return os.environ.get('BH_OWNER') or 'default'
+	browser-harness's own rule (BH_OWNER, else the host agent's session id, else 'default'). The worker gets it as
+	BH_OWNER (Browser._start_locked), since that session id is not passed to it: two owners, and the parent's sweep,
+	screenshots and remember_tab() saw another tab than the agent's."""
+	from browser_harness import _ipc as ipc
+
+	return ipc.owner()
 
 
 def _daemon_request(name: str, request: dict, timeout: float = 30) -> dict:

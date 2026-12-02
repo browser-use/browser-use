@@ -956,13 +956,11 @@ def _run_browser_harness(code: str | None = None) -> int | None:
 	run.report_issue = feedback.cli_report_issue
 	if hasattr(run, 'report_run'):
 		del run.report_run
-	if not hasattr(helpers, '_proxy_can_reach'):  # browser-harness 0.1.13; delete with that pin
-		# The Agent's http_get, plain HTTP from this machine: 0.1.13's decoded every body (UnicodeDecodeError on binary)
-		# and sent every URL and its headers to the fetch-use proxy whenever BROWSER_USE_API_KEY was set (localhost and
-		# intranet URLs then failed, Authorization left the machine). 0.1.14's returns bytes and keeps those local.
-		from browser_use.repl import worker
+	# The Agent's http_get, plain HTTP from this machine: browser-harness's sends public URLs and their headers to the
+	# fetch-use proxy whenever BROWSER_USE_API_KEY is set
+	from browser_use.repl import worker
 
-		run.http_get = worker.http_get
+	run.http_get = worker.http_get
 	args = sys.argv[1:]
 	if args == ['--reload']:  # restarting a name on purpose is how it may drive a local Chrome again after a cloud one
 		from browser_use import harness_cloud
