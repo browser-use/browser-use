@@ -122,8 +122,15 @@ def domain_matches(url: str, pattern: str) -> bool:
 		if not scheme or not host:  # about:blank, chrome://newtab, data:...
 			return False
 		pattern = pattern.lower()
-		p_scheme, p_host = pattern.split('://', 1) if '://' in pattern else ('https', pattern)
-		p_host, _, p_port = p_host.partition('/')[0].partition(':')
+		p_scheme, authority = pattern.split('://', 1) if '://' in pattern else ('https', pattern)
+		authority = authority.partition('/')[0]
+		if authority.startswith('['):
+			end = authority.find(']')
+			if end < 0 or (tail := authority[end + 1 :]) and not tail.startswith(':'):
+				return False
+			p_host, p_port = authority[1:end], tail[1:] if tail else ''
+		else:
+			p_host, _, p_port = authority.partition(':')
 		if not fnmatch.fnmatchcase(scheme, p_scheme) or (p_port and str(u.port or '') != p_port):
 			return False
 		if p_host in ('*', host):
