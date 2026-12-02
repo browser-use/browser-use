@@ -57,8 +57,11 @@ from pydantic_ai.models import Model, ModelRequestContext
 from pydantic_ai.models.openai import OpenAIChatModel, OpenAICompaction, OpenAIResponsesModel, OpenAIResponsesModelSettings
 from pydantic_ai.models.openrouter import OpenRouterModel
 from pydantic_ai.models.wrapper import WrapperModel
+from pydantic_ai.profiles import InlineDefsJsonSchemaTransformer
 from pydantic_ai.profiles.anthropic import anthropic_model_profile
+from pydantic_ai.profiles.openai import OpenAIJsonSchemaTransformer
 from pydantic_ai.settings import ToolOrOutput
+from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.usage import UsageLimits
 from pydantic_core import PydanticSerializationError, to_json, to_jsonable_python
 
@@ -424,9 +427,43 @@ def _outputs(output_type: Any) -> list[Any]:
 	]
 
 
+def strict_tools(model: Any, tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+	"""Pydantic AI (2.66) sends "strict": true on every tool of an OpenAI-API model whose profile schema transformer only
+	inlines $defs (OpenRouter amazon/, qwen/, meta-llama/, z-ai/glm-5.3): that transformer never finds a schema strict-
+	incompatible. Bedrock enforces strict mode, so 'openrouter:amazon/ergo-1.0' 400ed on finish's optional success. There a
+	tool OpenAI's rules reject goes out without strict and with its schema unchanged, as on openai/ models. Every other
+	model's tools are untouched. Delete once Pydantic AI stops inferring strict there."""
+	while isinstance(model, WrapperModel):
+		model = model.wrapped
+	transformer = model.profile.get('json_schema_transformer')
+	if not (
+		isinstance(model, (OpenAIChatModel, OpenAIResponsesModel))
+		and model.profile.get('openai_supports_strict_tool_definition', True)
+		and isinstance(transformer, type)
+		and issubclass(transformer, InlineDefsJsonSchemaTransformer)
+	):
+		return tool_defs
+	out = []
+	for t in tool_defs:
+		if t.strict is None:
+			judge = OpenAIJsonSchemaTransformer(t.parameters_json_schema, strict=None)
+			judge.walk()
+			if not judge.is_strict_compatible:
+				t = replace(t, strict=False)
+		out.append(t)
+	return out
+
+
 class BrowserLoop(AbstractCapability[Session]):
 	"""Drop old screenshots in batches; one delivery-only turn near the time/step budget or after a structured text reply;
-	one retry of a transient provider error per run; a deadline per model request."""
+	one retry of a transient provider error per run; a deadline per model request; no strict flag on tools Pydantic AI
+	would send as strict without checking them (strict_tools)."""
+
+	async def prepare_tools(self, ctx: RunContext[Session], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+		return strict_tools(ctx.model, tool_defs)
+
+	async def prepare_output_tools(self, ctx: RunContext[Session], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+		return strict_tools(ctx.model, tool_defs)
 
 	async def before_model_request(self, ctx: RunContext[Session], request_context: ModelRequestContext):
 		s = ctx.deps
