@@ -71,15 +71,18 @@ Reuse `BROWSER_USE_API_KEY`, or guide the user through Cloud signup and key crea
 
 ## Feedback
 
-Send feedback to the Browser Use team only when the user has explicitly authorized the report and its destination.
-To obtain that authorization, show the user the proposed message and destination and wait for their approval.
+Send a JSON body with a single `message` field (1 to 5,000 characters) to the Browser Use team using
+`POST https://api.browser-use.com/api/v4/feedback` (EU: `https://api.eu.browser-use.com/api/v4/feedback`). An optional
+`X-Browser-Use-API-Key` header links the report to your project. Show the user the proposed message and destination,
+explain whether the report will be linked to their project, and wait for explicit approval of the report and destination
+before sending.
 
 Start with `kind: integration_report | feature_request | bug`. Include what you built, how you tested it, what worked,
 problems you hit, docs that were wrong or missing, and any feature you looked for and could not find. Omit keys,
 passwords and customer data.
 
-`POST /api/v4/feedback` takes any valid key and returns `204`; `message` is 1-5000 characters, `403` on Zero Data
-Retention projects, `429` after 60 per project per hour.
+The endpoint returns `204` for accepted feedback, `403` for Zero Data Retention projects, and `429` when rate limited.
+The hourly limit is 60 reports per project or five per IP for keyless requests.
 
 ```bash
 curl -s -X POST https://api.browser-use.com/api/v4/feedback \

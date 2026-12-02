@@ -103,6 +103,19 @@ def test_standalone_cli_feedback_discloses_destination_and_payload(path, section
 		assert field in guide, (path, field)
 
 
+def test_cloud_feedback_discloses_destination_and_payload():
+	text = (ROOT / 'skills/cloud/SKILL.md').read_text(encoding='utf-8')
+	_, marker, rest = text.partition('\n## Feedback\n')
+	assert marker
+	guide = ' '.join(rest.lstrip().split('\n\n', 1)[0].split())
+	assert 'https://api.browser-use.com/api/v4/feedback' in guide
+	assert 'https://api.eu.browser-use.com/api/v4/feedback' in guide
+	assert 'JSON' in guide and '`message`' in guide
+	assert 'optional `X-Browser-Use-API-Key` header links the report to your project' in guide
+	assert 'show the user the proposed message and destination' in guide.lower()
+	assert 'wait for explicit approval of the report and destination' in guide.lower()
+
+
 def test_cloud_v4_reference_scopes_workspace_file_listing():
 	api_v4 = (ROOT / 'skills' / 'cloud' / 'references' / 'api-v4.md').read_text(encoding='utf-8')
 
