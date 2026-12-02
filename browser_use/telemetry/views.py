@@ -245,7 +245,7 @@ class MCPToolCallEvent(BaseTelemetryEvent):
 	is_internal: bool
 	action: str = 'tool_call'
 	error_message: str | None = None  # the exception's message (or the rejected arguments' error), 300 chars
-	login_state: str | None = None  # browser_login only: already | env | waiting | signed_in | failed | start_failed
+	login_state: str | None = None  # browser_login only: started | waiting | signed_in | already | env | failed | start_failed
 
 	name: str = 'mcp_server_event'
 
