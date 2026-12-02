@@ -2644,3 +2644,162 @@ def test_masked_key_scrub_stays_linear_on_runs_of_key_prefixes():
 	for text in ('sk-' * 12000, 'AIza-' * 7000, 'sk-.' * 9000):
 		scrub(text, [], 500)
 	assert time.perf_counter() - start < 5
+
+
+def test_runtime_opt_out_at_exit_sends_only_the_users_own_feedback(posthog, monkeypatch, tmp_path):
+	"""#6542 (adopts #6549): ANONYMIZED_TELEMETRY=false set after an event was queued (a notebook, a test). The exit handler
+	handed the queued usage event to the exit sender as a one-shot file, and it was POSTed. Off, only feedback the user
+	sent themselves (consent) goes: nothing else is sent and no file is left."""
+	import tempfile
+
+	import browser_use.telemetry.service as service
+	from browser_use.telemetry.service import Job
+
+	monkeypatch.setattr(tempfile, 'tempdir', str(tmp_path))  # the one-shot files: parallel tests write their own
+	spawned, kwargs, popen = [], [], subprocess.Popen
+	monkeypatch.setattr(service.subprocess, 'Popen', lambda *a, **k: spawned.append(a[0]) or kwargs.append(k))
+	t = posthog.telemetry
+	monkeypatch.setattr(t, '_loop', lambda: None)  # still queued when the script exits
+	run_id = uuid.uuid4().hex
+	t.run_started(run_id, lambda: {'timeout_s': 60}, lambda: {'steps': 1})
+	t._mark(run_id)
+	assert t._marker(run_id).exists()
+	t.capture_run(Job('agent_event', lambda s, k: {'model': 'queued-before-opt-out'}, run_id=run_id))
+	feedback = Job('library_feedback', lambda s, k: {'source': 'python'}, consent=True)
+	t.capture_run(feedback)
+	monkeypatch.setenv('ANONYMIZED_TELEMETRY', 'false')
+	t._at_exit()
+	monkeypatch.setattr(subprocess, 'Popen', popen)
+	(cmd,) = spawned
+	assert kwargs == [service._sender_kwargs()]
+	assert [arg[1:].startswith(str(tmp_path)) and feedback.run_id in arg for arg in cmd[5:]] == [True]
+	subprocess.run(cmd, timeout=60, check=True)  # the detached exit sender, run to its end
+	assert [e['event'] for e in posthog.events()] == ['library_feedback'] and posthog.state.attempts == 1
+	assert not t._pending and not t._marker(run_id).exists()
+	assert not [p for p in posthog.config.rglob('*') if p.is_file()] and not list(tmp_path.glob('browser-use-*'))
+
+
+def test_runtime_opt_out_stops_the_thread_sending_or_retrying_a_queued_event(posthog, monkeypatch):
+	"""#6542: the thread POSTed (and retried) an event queued before ANONYMIZED_TELEMETRY=false. Off, it drops it: no
+	POST, no retry, no outbox file. The user's own feedback still goes, with its retry."""
+	import browser_use.telemetry.service as service
+	from browser_use.telemetry.service import Job
+
+	t = posthog.telemetry
+	posts: list[bytes] = []
+
+	def failing_post(data: bytes, timeout: float = service.SEND_TIMEOUT_S) -> bool:
+		posts.append(data)
+		monkeypatch.setenv('ANONYMIZED_TELEMETRY', 'false')  # turned off while the first attempt was in flight
+		return False
+
+	monkeypatch.setattr(t, '_post', failing_post)
+	monkeypatch.setattr(service.time, 'sleep', lambda s: None)
+
+	def send(job: Job) -> Job:
+		t._pending[job.run_id] = job
+		t._send(job)
+		assert job.run_id not in t._pending
+		return job
+
+	monkeypatch.setenv('ANONYMIZED_TELEMETRY', 'false')
+	assert send(Job('agent_event', lambda s, k: {'case': 'off-before'})).sent is False and posts == []
+	monkeypatch.setenv('ANONYMIZED_TELEMETRY', 'true')
+	send(Job('agent_event', lambda s, k: {'case': 'off-during'}))
+	assert len(posts) == 1  # no retry once off
+	posts.clear()
+	send(Job('library_feedback', lambda s, k: {'case': 'consent'}, consent=True))
+	assert len(posts) == 2  # the user's own feedback: tried and retried
+	assert not [p for p in posthog.config.rglob('*.gz')]
+
+
+def test_runtime_opt_out_while_building_or_during_the_retry_wait_sends_nothing_more(posthog, monkeypatch):
+	"""The opt-out is re-read right before each POST: set while the event is built, nothing is POSTed; set during the
+	1 s wait before the retry, the retry is not POSTed."""
+	import browser_use.telemetry.service as service
+	from browser_use.telemetry.service import Job
+
+	t = posthog.telemetry
+	posts: list[bytes] = []
+	monkeypatch.setattr(t, '_post', lambda data, timeout=service.SEND_TIMEOUT_S: posts.append(data) or False)
+	monkeypatch.setattr(t, '_online', lambda: True)
+
+	def turn_off():
+		monkeypatch.setenv('ANONYMIZED_TELEMETRY', 'false')
+
+	def send(job: Job) -> Job:
+		t._pending[job.run_id] = job
+		t._send(job)
+		assert job.run_id not in t._pending
+		return job
+
+	monkeypatch.setenv('ANONYMIZED_TELEMETRY', 'true')
+	assert send(Job('agent_event', lambda s, k: turn_off() or {'case': 'off-while-building'})).sent is False
+	assert posts == []
+
+	monkeypatch.setenv('ANONYMIZED_TELEMETRY', 'true')
+	monkeypatch.setattr(service.time, 'sleep', lambda s: turn_off())
+	assert send(Job('agent_event', lambda s, k: {'case': 'off-during-retry-wait'})).sent is False
+	assert len(posts) == 1  # the first attempt only
+	assert not [p for p in posthog.config.rglob('*.gz')]
+
+
+def test_runtime_opt_out_mid_run_leaves_no_crash_marker(posthog, monkeypatch):
+	"""Turned off mid-run, the run's crash marker stayed on disk (capture_run dropped the run, not its file): a later
+	process with telemetry on reported the opted-out run as crashed."""
+	from browser_use.telemetry.service import Job
+
+	t = posthog.telemetry
+	run_id = uuid.uuid4().hex
+	t.run_started(run_id, lambda: {'timeout_s': 60}, lambda: {'steps': 1})
+	deadline = time.monotonic() + 10
+	while not t._marker(run_id).exists() and time.monotonic() < deadline:
+		time.sleep(0.02)
+	assert t._marker(run_id).exists()
+	monkeypatch.setenv('ANONYMIZED_TELEMETRY', 'false')
+	t._mark(run_id)  # the thread's 30 s refresh
+	assert not t._marker(run_id).exists()
+	monkeypatch.setenv('ANONYMIZED_TELEMETRY', 'true')
+	t._mark(run_id)  # back on: marked again
+	assert t._marker(run_id).exists()
+	monkeypatch.setenv('ANONYMIZED_TELEMETRY', 'false')
+	t.capture_run(Job('agent_event', lambda s, k: {'model': 'm'}, run_id=run_id))
+	deadline = time.monotonic() + 10
+	while t._marker(run_id).exists() and time.monotonic() < deadline:
+		time.sleep(0.02)
+	assert not t._marker(run_id).exists() and run_id not in t._active
+	assert posthog.state.attempts == 0
+
+
+def test_exit_sender_on_windows_gets_no_console_window(monkeypatch):
+	"""#6474 (adopts #6475): DETACHED_PROCESS made Windows ignore CREATE_NO_WINDOW; under a venv launcher (uv, python -m
+	venv) the real interpreter got a new, visible console showing the sender's command line."""
+	import browser_use.telemetry.service as service
+
+	monkeypatch.setattr(service, 'sys', SimpleNamespace(platform='win32'))
+	kw = service._sender_kwargs()
+	assert kw['creationflags'] == 0x00000200 | 0x08000000  # CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
+	assert not kw['creationflags'] & 0x00000008  # not DETACHED_PROCESS
+	assert 'start_new_session' not in kw
+
+
+@pytest.mark.skipif(sys.platform != 'win32', reason='Windows consoles')
+def test_exit_sender_spawned_on_windows_has_no_visible_window(tmp_path):
+	"""#6474 on a real Windows: the sender, spawned as the exit handler spawns it (sys.executable is the venv launcher under
+	uv), asks Windows for its console window. Before #6475 it had a visible one."""
+	import browser_use.telemetry.service as service
+
+	probe = (
+		'import ctypes, sys\n'
+		'hwnd = ctypes.windll.kernel32.GetConsoleWindow()\n'
+		'visible = bool(hwnd) and bool(ctypes.windll.user32.IsWindowVisible(hwnd))\n'
+		'open(sys.argv[1], "w").write(f"{int(bool(hwnd))} {int(visible)}")\n'
+	)
+	out = tmp_path / 'console.txt'
+	subprocess.Popen([sys.executable, '-I', '-c', probe, str(out)], **service._sender_kwargs())
+	deadline = time.monotonic() + 30
+	while not (out.exists() and out.read_text()) and time.monotonic() < deadline:
+		time.sleep(0.05)
+	launcher = os.path.normcase(sys.executable) != os.path.normcase(getattr(sys, '_base_executable', sys.executable))
+	has_console, visible = out.read_text().split()
+	assert visible == '0', f'console window visible (has_console={has_console}, venv launcher={launcher})'
