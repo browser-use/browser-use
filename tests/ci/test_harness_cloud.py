@@ -173,8 +173,8 @@ def test_old_mcp_config_domain_limits_carry_over_and_a_proxy_refuses_to_start(tm
 	monkeypatch.setenv('BROWSER_USE_ALLOWED_DOMAINS', 'example.org, ')
 	assert cli._run_mcp_server() == 0
 	assert runs == [
-		{'own_browser': True, 'allowed_domains': ['example.com']},
-		{'own_browser': True, 'allowed_domains': ['example.org']},
+		{'own_browser': True, 'allowed_domains': ['example.com'], 'headless': True},
+		{'own_browser': True, 'allowed_domains': ['example.org'], 'headless': True},
 	]
 	for kwargs in runs:
 		domains = cli_mcp.CLIMCPServer(**kwargs)._browser.domains  # pyright: ignore[reportOptionalMemberAccess]
