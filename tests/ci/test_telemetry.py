@@ -1935,23 +1935,27 @@ def test_a_cell_does_not_pay_for_the_installed_package_and_cdp_method_lists():
 def test_the_telemetry_thread_does_not_list_every_package_or_cdp_method():
 	"""The thread listed every installed distribution and CDP method when it started (~120 ms of CPU, importing all of
 	cdp-use). Holding the GIL, that slowed the first run of a process by ~40 ms (a local Chromium run: 2153 -> 2192 ms).
-	Names are now checked one at a time: the same answers, without importing cdp-use or listing the distributions."""
+	Names are now checked one at a time: the same answers, without importing cdp-use or listing the distributions.
+	Only the name checks are timed: _warm() also pays one-time cold-process costs (lazy imports, platform.uname(),
+	metadata lookups; 133-143 ms on a Windows 11 venv) that the regression did not add. _warm() is held to leaving
+	the name caches empty instead."""
 	code = (
 		'import importlib.metadata as md, sys, time\n'
 		'listed = []\n'
 		'md.distributions = lambda f=md.distributions, **kw: listed.append(kw) or f(**kw)\n'  # packages_distributions() calls it
 		'import browser_use.telemetry.service as s\n'
 		'from browser_use.telemetry.stats import known_cdp_method, known_module\n'
-		't = time.perf_counter()\n'
 		's.telemetry()._warm()\n'
+		'warm_listed = known_module.cache_info().currsize + known_cdp_method.cache_info().currsize\n'
+		't = time.perf_counter()\n'
 		"names = [known_module(n) for n in ('json', 'PIL', 'pydantic_ai', 'zqnotinstalled', 'os.path')]\n"
 		"names += [known_cdp_method(m) for m in ('Page.navigate', 'page.navigate', 'DOM.getBoxModel', 'Page.zq', 'Zq.navigate',"
 		" 'BrowserUse.setCaptchaSolverEnabled', '../x.navigate', 'Page.navigate(')]\n"
-		"print(round((time.perf_counter() - t) * 1000, 2), 'cdp_use' in sys.modules, len(listed), names)"
+		"print(round((time.perf_counter() - t) * 1000, 2), warm_listed, 'cdp_use' in sys.modules, len(listed), names)"
 	)
 	out = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, check=True).stdout
-	ms, imported, listed, names = out.split(' ', 3)
-	assert imported == 'False' and listed == '0' and float(ms) < 60 * CI_SLOWDOWN, out
+	ms, warm_listed, imported, listed, names = out.split(' ', 4)
+	assert warm_listed == '0' and imported == 'False' and listed == '0' and float(ms) < 60 * CI_SLOWDOWN, out
 	assert names.strip() == str([True, True, True, False, False, True, False, True, False, False, True, False, False])
 
 
