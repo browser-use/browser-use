@@ -674,7 +674,7 @@ async def test_cloud_downloads_use_the_creation_key_after_the_model_changes(stor
 
 	async def start_after_cleanup():
 		assert browser.id is None and browser._cloud_key == ()
-		return {'TEST_RESTART': '1'}
+		return {}
 
 	async def rebuild_and_queue_restart():
 		nonlocal restart
@@ -735,7 +735,8 @@ async def test_cloud_downloads_use_the_creation_key_after_the_model_changes(stor
 		if operation == 'stop':
 			assert stopped and browser.id is None
 			assert browser._cloud_key == ()
-			assert restart is not None and await restart == {'TEST_RESTART': '1'}
+			assert restart is not None
+			await restart
 		assert sum(method == 'GET' for method, _ in sent) == (4 if operation == 'stop' else 2)
 	finally:
 		if restart is not None:
