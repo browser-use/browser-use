@@ -657,6 +657,7 @@ def test_a_cloud_browser_is_stopped_with_the_key_it_was_created_with(store, monk
 @pytest.mark.parametrize('operation', ['list', 'copy', 'stop'])
 async def test_cloud_downloads_use_the_creation_key_after_the_model_changes(store, monkeypatch, tmp_path, operation):
 	"""A model-supplied key owns the cloud session's downloads, including files listed only after stop()."""
+	import asyncio
 	import io
 	import urllib.parse
 
@@ -668,6 +669,22 @@ async def test_cloud_downloads_use_the_creation_key_after_the_model_changes(stor
 	sent = []
 	stopped = False
 	content = {'before.csv': b'before', 'second.csv': b'second', 'after.csv': b'after'}
+	loop = asyncio.get_running_loop()
+	restart: asyncio.Task[dict[str, str]] | None = None
+
+	async def start_after_cleanup():
+		assert browser.id is None and browser._cloud_key == ()
+		return {'TEST_RESTART': '1'}
+
+	async def rebuild_and_queue_restart():
+		nonlocal restart
+		replacement_key = 'bu_' + 'a' * 40
+		Agent('t', ChatBrowserUse(api_key=replacement_key), browser=browser, workspace=tmp_path)._build()
+		assert browser._llm_key == replacement_key
+		monkeypatch.setenv('BROWSER_USE_API_KEY', replacement_key)
+		restart = asyncio.create_task(browser.start())
+		await asyncio.sleep(0)  # let start() try to acquire the lock held by stop()
+		assert not restart.done()
 
 	def answer(req, timeout=None):
 		nonlocal stopped
@@ -681,7 +698,9 @@ async def test_cloud_downloads_use_the_creation_key_after_the_model_changes(stor
 		else:
 			query = urllib.parse.parse_qs(urllib.parse.urlsplit(req.full_url).query)
 			second = query.get('cursor') == ['second']
-			names = ['second.csv'] if second else ['before.csv', *(['after.csv'] if stopped else [])]
+			if stopped and not second:
+				asyncio.run_coroutine_threadsafe(rebuild_and_queue_restart(), loop).result(timeout=5)
+			names = ['second.csv', *(['after.csv'] if stopped else [])] if second else ['before.csv']
 			result = {
 				'files': [
 					{'path': '/dl/' + name, 'size': len(content[name]), 'url': 'https://files.test/' + name} for name in names
@@ -698,6 +717,10 @@ async def test_cloud_downloads_use_the_creation_key_after_the_model_changes(stor
 	browser._create({})
 	Agent('t', script()[0], browser=browser, workspace=tmp_path)._build()
 	assert browser._llm_key is None
+	if operation == 'stop':
+		# Let the original implementation reach the first post-stop page before changing its key source.
+		monkeypatch.setenv('BROWSER_USE_API_KEY', FAKE_KEY)
+		monkeypatch.setattr(browser, '_start', start_after_cleanup)
 	try:
 		if operation == 'list':
 			assert await browser.list_downloads() == [
@@ -712,8 +735,11 @@ async def test_cloud_downloads_use_the_creation_key_after_the_model_changes(stor
 		if operation == 'stop':
 			assert stopped and browser.id is None
 			assert browser._cloud_key == ()
+			assert restart is not None and await restart == {'TEST_RESTART': '1'}
 		assert sum(method == 'GET' for method, _ in sent) == (4 if operation == 'stop' else 2)
 	finally:
+		if restart is not None:
+			await asyncio.gather(restart, return_exceptions=True)
 		browser._stop_now()
 
 
