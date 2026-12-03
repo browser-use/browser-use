@@ -82,7 +82,9 @@ const baselineGroups = {
   all: { label: '全部用例', action: '运行全部', help: '切换分组可查看各组用例。' },
   success: { label: '已成功', action: '复测已成功组', help: '最近一次确认达成目标的用例。' },
   partial: { label: '部分成功', action: '复测部分成功组', help: '已交付报告，部分任务要求仍未达成。' },
-  other: { label: '其他用例', action: '复测其他用例', help: '包含失败、未运行或按本轮范围跳过的用例。' },
+  failed: { label: '失败用例', action: '复测失败用例组', help: '包含指定重点排查及最近一次未通过的用例。' },
+  simple: { label: '简单用例', action: '复测简单用例组', help: '包含 case 01–10 及本地静态网页基线用例。' },
+  'site-issue': { label: '网页问题', action: '复测网页问题组', help: '目标网站自身存在异常或功能缺陷的用例。' },
 };
 let baselineGroup = 'success', baselineSearch = '';
 try {
@@ -702,8 +704,16 @@ function baselineGroupTasks(group = baselineGroup) {
   if (group === 'all') return baseline.tasks;
   const confirmed = new Set(baseline.confirmed_success?.task_ids || []);
   const partial = new Set(baseline.confirmed_success?.partial_task_ids || []);
+  const failed = new Set(baseline.confirmed_success?.failed_task_ids || []);
+  const simple = new Set(baseline.confirmed_success?.simple_task_ids || []);
+  const siteIssue = new Set(baseline.confirmed_success?.site_issue_task_ids || []);
   return baseline.tasks.filter(task => {
-    const taskGroup = confirmed.has(task.id) ? 'success' : partial.has(task.id) ? 'partial' : 'other';
+    const taskGroup = confirmed.has(task.id) ? 'success'
+      : partial.has(task.id) ? 'partial'
+      : simple.has(task.id) ? 'simple'
+      : siteIssue.has(task.id) ? 'site-issue'
+      : failed.has(task.id) ? 'failed'
+      : 'failed';
     return taskGroup === group;
   });
 }

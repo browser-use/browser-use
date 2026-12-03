@@ -880,8 +880,8 @@ button.trace-row:focus-visible { outline: 2px solid #2f8a60; outline-offset: 1px
 .baseline-batch-bar label { min-width: 0; max-width: 100%; }
 .baseline-batch-bar select { border: 1px solid var(--line); background: white; min-height: 36px; padding: 5px 8px; max-width: 100%; min-width: 0; }
 .baseline-path { margin: 4px 0 16px; font: 11px/1.7 ui-monospace, monospace; color: #536575; overflow-wrap: anywhere; }
-.baseline-group-tabs { display: flex; gap: 6px; border-bottom: 1px solid var(--line); margin: 20px 0 18px; }
-.baseline-group-tabs button { border: 0; border-bottom: 2px solid transparent; border-radius: 0; background: none; padding: 11px 16px; color: #62665c; font-size: 13px; }
+.baseline-group-tabs { display: flex; flex-wrap: wrap; gap: 6px; border-bottom: 1px solid var(--line); margin: 20px 0 18px; }
+.baseline-group-tabs button { border: 0; border-bottom: 2px solid transparent; border-radius: 0; background: none; padding: 11px 16px; color: #62665c; font-size: 13px; white-space: nowrap; }
 .baseline-group-tabs button[aria-pressed="true"] { color: var(--green); border-bottom-color: var(--green); font-weight: 600; }
 .baseline-group-tabs .group-count { display: inline-block; margin-left: 6px; padding: 1px 6px; border-radius: 4px; background: #eceee6; color: #545a4e; font-size: 11px; }
 .baseline-group-tabs button[aria-pressed="true"] .group-count { background: #e3eee3; color: var(--green); }
