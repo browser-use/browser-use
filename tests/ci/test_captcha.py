@@ -16,7 +16,8 @@ from browser_use.repl.captcha import FINISHED, STARTED, Captcha
 class FakeCloudBrowser:
 	"""A CDP websocket with one page that answers BrowserUse.* like our cloud browser and broadcasts its events.
 	on_enable: events sent (with their delays) when the agent turns the solver on. solve_now: BrowserUse.solveCaptcha's
-	answer, after its events; None: a cloud driver from before that method, which passes it on to Chrome (-32601)."""
+	answer, its events sent 0.2 s after it (the browser broadcasts them on every connection: they may trail the answer);
+	None: a cloud driver from before that method, which passes it on to Chrome (-32601)."""
 
 	def __init__(self, solver: bool = True):
 		self.solver, self.enabled, self.calls = solver, True, []
@@ -53,8 +54,6 @@ class FakeCloudBrowser:
 					if not self.solver or (method == 'BrowserUse.solveCaptcha' and self.solve_now is None):
 						reply = {'id': msg['id'], 'error': {'code': -32601, 'message': f"'{method}' wasn't found"}}
 					elif method == 'BrowserUse.solveCaptcha' and self.solve_now:
-						for event, data in self.solve_now[0]:
-							self._broadcast(event, data)
 						reply['result'] = self.solve_now[1]
 				if msg.get('sessionId'):
 					reply['sessionId'] = msg['sessionId']
@@ -62,6 +61,9 @@ class FakeCloudBrowser:
 				if method == 'BrowserUse.setCaptchaSolverEnabled' and params.get('enabled') and self.solver:
 					for delay, event, data in self.on_enable:
 						self.loop.call_later(delay, self._broadcast, event, data)
+				if method == 'BrowserUse.solveCaptcha' and self.solve_now:
+					for event, data in self.solve_now[0]:
+						self.loop.call_later(0.2, self._broadcast, event, data)
 		finally:
 			self.clients.discard(ws)
 
@@ -227,8 +229,8 @@ def test_solve_asks_the_browser_to_solve_now_and_after_a_failed_automatic_solve(
 	assert (r['solved'], r['solver'], r['ms'], r['detail']) == (True, 'assist', 41_000, 'solved')
 	assert calls == [('BrowserUse.solveCaptcha', {'timeoutMs': 90_000})]  # no toggle
 
-	calls.clear()  # an automatic solve fails: the same call goes on to solveCaptcha with the time left
-	batches += [[started()], [finished(success=False)]]
+	c, calls, batches = fake_captcha(enabled=True, solve_now=answer)
+	batches += [[started()], [finished(success=False)]]  # an automatic solve fails: on to solveCaptcha, with the time left
 	r = c.solve(timeout=60)
 	assert (r['solved'], r['solver']) == (True, 'assist')
 	assert calls[0] == ('BrowserUse.getCaptchaSolverEnabled', {}) and calls[1][0] == 'BrowserUse.solveCaptcha'
@@ -318,7 +320,7 @@ async def test_solve_captcha_through_the_daemon(cloud, tmp_path):
 
 async def test_solve_captcha_asks_the_browser_through_the_daemon(cloud, tmp_path):
 	"""BrowserUse.solveCaptcha reaches the agent's tab and outlives the daemon's 5 s default reply wait; the vendor
-	solve the browser tried first is not shown as a failure next to the solved answer."""
+	solve the browser tried first is not shown as a failure next to the solved answer, even when its events trail it."""
 	fake, env = cloud
 	fake.solve_now = ([started('temu'), finished(success=False)], {'solved': True, 'solver': 'assist', 'ms': 6000})
 	repl = Repl(tmp_path, env)
@@ -326,7 +328,9 @@ async def test_solve_captcha_asks_the_browser_through_the_daemon(cloud, tmp_path
 		r = await repl.call('exec', 'solve_captcha()', 30)
 		assert r['error'] is None, r
 		assert "'solved': True" in r['output'] and "'solver': 'assist'" in r['output'], r['output']
-		assert 'captcha solver:' not in r['output'], r['output']
+		await asyncio.sleep(0.5)  # the trailing events reach the worker
+		r2 = await repl.call('exec', '1', 30)
+		assert 'captcha solver:' not in r['output'] + r2['output'], (r['output'], r2['output'])
 		assert [m for m, _ in fake.calls] == ['BrowserUse.solveCaptcha'], fake.calls
 		assert fake.calls[0][1] == {'timeoutMs': 90_000}
 	finally:

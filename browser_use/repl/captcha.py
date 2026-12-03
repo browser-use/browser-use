@@ -31,6 +31,7 @@ SOLVE_S = 95.0  # bu-pi: then 'still solving'; fits the 120 s cell timeout
 LOST_AFTER_S = 150.0  # bu-pi lostAfterMs: the solver gives up within 120 s; a solve open past this has no finish coming
 SOLVE_NOW_S = 90.0  # BrowserUse.solveCaptcha's default timeoutMs; with ANSWER_SLACK_S it fits the 120 s cell timeout
 ANSWER_SLACK_S = 15.0  # the browser answers at its timeout; wait this much longer for the reply
+ANSWER_QUIET_S = 2.0  # solver events this soon after solveCaptcha's answer belong to it: they may trail the answer
 MIN_SOLVE_NOW_S = 20.0  # after a failed automatic solve, less time than this left is not worth a solveCaptcha
 EVENT_BUFFER = 500  # browser-harness daemon's own event buffer size
 PUMP_INTERVAL_S = 0.025  # as ax.AxHelpers: a page-load burst must not fill the daemon's buffer between reads
@@ -47,6 +48,7 @@ class Captcha:
 		self.cdp, self.off = cdp, off
 		self.turned_on = False  # solve() turned the solver on and left it on for a solve still running (saved)
 		self._solving = False  # a solve() call is waiting: it turns the solver off itself
+		self._quiet_until = 0.0  # monotonic: until then solver events belong to solveCaptcha's answer, not news
 		self.pump: Callable[[], None] = lambda: None  # reads new daemon events into observe(); set by the worker
 		self.active: dict[str, dict] = {}  # targetId -> started params + '_t' (monotonic start)
 		self.finished: list[dict] = []  # every finished event's params, in order
@@ -89,6 +91,9 @@ class Captcha:
 		if method not in (STARTED, FINISHED):
 			return
 		with self._lock:
+			if time.monotonic() < self._quiet_until:  # a solve inside solveCaptcha whose events trail its answer
+				self.active.pop(str(params.get('targetId', '')), None)
+				return
 			if method == STARTED:
 				self.active[str(params.get('targetId', ''))] = {**params, '_t': time.monotonic()}
 			else:
@@ -178,6 +183,7 @@ class Captcha:
 		except Exception:  # the daemon restarting: nothing more to read
 			pass
 		with self._lock:
+			self._quiet_until = time.monotonic() + ANSWER_QUIET_S
 			del self.finished[self.reported :]
 			self.answered, self.shown = min(self.answered, len(self.finished)), min(self.shown, len(self.finished))
 			self._save()
