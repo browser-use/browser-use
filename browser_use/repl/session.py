@@ -309,8 +309,8 @@ class Repl:
 	worker, answered here (Browser.list_downloads). rotate_proxy: defines rotate_proxy() in the worker, answered here
 	(Browser.rotate_proxy; the API key stays in this process). rotate_proxy_cdp: the worker first tries the browser's own
 	BrowserUse.setProxy over CDP (no key), then falls back to rotate_proxy. feedback: answers report_issue() with the confirmation the cell
-	gets (telemetry/feedback.RunReports); without it nothing is sent. highlight_actions: orange corner brackets around
-	what the agent clicks or types into (repl/highlight.py)."""
+	gets (telemetry/feedback.RunReports); without it nothing is sent. highlight_actions: an orange box around what the agent
+	clicks or types into, a DevTools overlay outside the page (repl/highlight.py)."""
 
 	def __init__(
 		self,
