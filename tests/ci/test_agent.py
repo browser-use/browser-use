@@ -89,6 +89,11 @@ async def test_keep_alive_keeps_browser_and_repl_between_runs(chrome, tmp_path):
 	await agent.close()
 	assert admin.daemon_alive(name)  # keep_alive: the caller stops it
 	await browser.stop()
+	# stop() acknowledges the shutdown without waiting for the daemon process to exit
+	for _ in range(100):  # up to 5 s
+		if not admin.daemon_alive(name):
+			break
+		await asyncio.sleep(0.05)
 	assert browser.name is None and not admin.daemon_alive(name)
 
 
