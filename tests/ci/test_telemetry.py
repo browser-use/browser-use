@@ -1945,7 +1945,7 @@ def test_the_telemetry_thread_does_not_list_every_package_or_cdp_method():
 		# on 11-30 and 12-02 while the guarded regression (eager listing, ~120 ms) is paid on every _warm() call.
 		'import browser_use.config, browser_use.utils, platform, importlib.metadata\n'
 		'platform.uname()\n'
-		'importlib.metadata.version("pip")\n'
+		'importlib.metadata.version("browser-use")\n'
 		'from browser_use.telemetry.stats import known_cdp_method, known_module\n'
 		't = time.perf_counter()\n'
 		's.telemetry()._warm()\n'
