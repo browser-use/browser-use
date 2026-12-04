@@ -21,6 +21,7 @@ import contextvars
 import fnmatch
 import hmac
 import html
+import ipaddress
 import json
 import os
 import re
@@ -129,6 +130,10 @@ def domain_matches(url: str, pattern: str) -> bool:
 			if end < 0 or (tail := authority[end + 1 :]) and not tail.startswith(':'):
 				return False
 			p_host, p_port = authority[1:end], tail[1:] if tail else ''
+			try:
+				ipaddress.IPv6Address(p_host)
+			except ipaddress.AddressValueError:
+				return False
 		else:
 			p_host, _, p_port = authority.partition(':')
 		if not fnmatch.fnmatchcase(scheme, p_scheme) or (p_port and str(u.port or '') != p_port):
