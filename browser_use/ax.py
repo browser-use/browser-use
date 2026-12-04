@@ -116,15 +116,13 @@ PROBE_JS = r"""() => {
       w.__buLast = performance.now();
       w.__buN++;
     }
-    // The action highlight's own overlay is not the page reacting. A style change counts only as the first
-    // on its element in 200 ms: a menu shown via style.display is a change, an animation loop goes quiet.
-    const own = (n) => n.hasAttribute?.('data-browser-use-interaction-highlight');
+    // A style change counts only as the first on its element in 200 ms: a menu shown via style.display is a
+    // change, an animation loop goes quiet.
     const styled = new WeakMap();
     new MutationObserver((records) => {
       const now = performance.now();
       let real = false;
       for (const r of records) {
-        if (own(r.target) || Array.from(r.addedNodes).concat(Array.from(r.removedNodes)).some(own)) continue;
         // Writing an attribute's current value changes nothing (Google Flights rewrites a class every frame).
         if (r.attributeName && r.oldValue === r.target.getAttributeNS(r.attributeNamespace, r.attributeName)) continue;
         if (r.attributeName !== 'style') real = true;
