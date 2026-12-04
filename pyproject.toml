@@ -119,6 +119,7 @@ filterwarnings = ["ignore::DeprecationWarning"]
 allow-direct-references = true
 
 [tool.uv]
+no-build = true
 # Supply-chain freeze: uv.lock resolves only packages published before this time.
 # Move it forward on purpose (uv lock --upgrade), never implicitly.
 exclude-newer = "2026-11-09T09:48:30Z"
