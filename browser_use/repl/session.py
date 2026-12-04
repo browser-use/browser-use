@@ -500,6 +500,25 @@ class Repl:
 					events['domain_blocked'] = events.get('domain_blocked', 0) + blocks
 		return {**r, **{k: redact(r.get(k), self.secrets) for k in ('output', 'error', 'value', 'error_message')}}
 
+	async def screenshot(self, timeout: float) -> bytes | None:
+		"""The agent's tab as JPEG for the judge, taken by the worker under the action highlight's hide (no cell runs).
+		None when the capture fails, times out or the tab is hidden. Raises ConnectionError without a live worker on
+		this loop: none is started for a screenshot (Browser._screenshot takes it then)."""
+		loop = asyncio.get_running_loop()
+		if self.proc is None or self.proc.poll() is not None or self.loop is not loop:
+			raise ConnectionError('no REPL worker')
+		if self._lock_loop is not loop:
+			self.lock, self._lock_loop = asyncio.Lock(), loop
+		async with self.lock:  # n 0, no cell number: a late answer is skipped, as each call waits for its own n
+			self.writer.write(json.dumps({'op': 'screenshot', 'n': 0, 'timeout': timeout}).encode() + b'\n')
+			await self.writer.drain()
+			with contextlib.suppress(TimeoutError):
+				async with asyncio.timeout(timeout):
+					while line := await self.reader.readline():
+						if (msg := json.loads(line)).get('n') == 0:
+							return base64.b64decode(msg['value']) if msg.get('value') else None
+			return None
+
 	async def _search(self, args: Any) -> dict[str, Any]:
 		"""{'value': the search result} or {'error': the message search() raises in the cell}."""
 		if self.search is None or not isinstance(args, dict):
