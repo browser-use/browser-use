@@ -485,6 +485,8 @@ async def test_cell_traceback_keeps_cell_and_workspace_frames_but_no_installed_p
 		('https://[::1]:8443/', 'https://[::1]:8443', True),
 		('https://[::1]:443/', 'https://[::1]:8443', False),
 		('https://[2001:db8::1]/', 'http*://[2001:db8::1]', True),
+		('https://[2001:db8::1]/', '[2001:0db8::1]', True),
+		('https://[2001:0db8::1]/', '[2001:db8::1]', True),
 		('https://[::1]/', '[::1', False),
 		('https://[::1]/', '[::1]x', False),
 		('https://example.com/', '[example.com]', False),
