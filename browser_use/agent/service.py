@@ -573,9 +573,7 @@ class Agent:
 			self._final_page = None
 			if judged:
 				with contextlib.suppress(TimeoutError):  # a slow page: the thread ends at its socket timeouts
-					shot = await asyncio.wait_for(
-						asyncio.to_thread(self.browser._screenshot, FINAL_SCREENSHOT_TIMEOUT_S), FINAL_SCREENSHOT_TIMEOUT_S
-					)
+					shot = await asyncio.wait_for(self._final_screenshot(), FINAL_SCREENSHOT_TIMEOUT_S)
 					self._final_page = BinaryContent(shot, media_type='image/jpeg') if shot else None
 			self._compacted = {'checkpoint': session.checkpoint, 'covered': session.covered, 'usage_after': session.usage_after}
 			result.output_schema = self.output_model_schema
@@ -628,6 +626,14 @@ class Agent:
 					self._capture(
 						result, session, error_type, max_steps, timeout, prior, browser_s, time.monotonic() - started, meta
 					)
+
+	async def _final_screenshot(self) -> bytes | None:
+		"""The page as the run left it, for the judge: through the REPL worker, which hides the action highlight first
+		(Highlighter.hidden(), as for the agent's own screenshots); without a live worker, from this process."""
+		if self._repl is not None:
+			with contextlib.suppress(ConnectionError):
+				return await self._repl.screenshot(FINAL_SCREENSHOT_TIMEOUT_S)
+		return await asyncio.to_thread(self.browser._screenshot, FINAL_SCREENSHOT_TIMEOUT_S)
 
 	async def _judge(self, result: AgentHistoryList | None) -> None:
 		"""One request to the agent's own model judges a run that took steps (judge=False: none). Its tokens and cost, also

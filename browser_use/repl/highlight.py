@@ -1,12 +1,14 @@
 """Browser Use's orange box around the element a click, focus or text input reached. Agent(highlight_actions=False) turns
 it off.
 
-Nothing is written into the page: the box is Chrome's DevTools overlay (CDP Overlay.highlightNode), which Chrome paints
-over the page outside its DOM, so no page script, MutationObserver or accessibility tree sees it. The focused element
-of a text input is read in an isolated world, not the page's own. The overlay shows in the live view and screencasts;
-it is drawn on a background thread, so no action waits for it, and hidden after HIGHLIGHT_S. One box at a time: a draw
-hides the previous one, also in another frame or tab. A screenshot hides it first and holds back later draws until it is
-captured: the model never sees a box. Every failure (detached node, navigation, an unsupported target) is swallowed.
+Nothing is written into the page: the box is Chrome's DevTools overlay (CDP Overlay.highlightRect around the element's
+DOM.getContentQuads), which Chrome paints over the page outside its DOM, so no page script, MutationObserver or
+accessibility tree sees it. A rectangle, not Overlay.highlightNode: that one outlines only an element's own CSS border,
+so a borderless link got a faint tint and no outline. The focused element of a text input is read in an isolated world,
+not the page's own. The overlay shows in the live view and screencasts; it is drawn on a background thread, so no action
+waits for it, and hidden after HIGHLIGHT_S. One box at a time: a draw hides the previous one, also in another frame or
+tab. A screenshot hides it first and holds back later draws until it is captured: the model, and the judge
+(Repl.screenshot), never see a box. Every failure (detached node, navigation, an unsupported target) is swallowed.
 """
 
 import contextlib
@@ -18,13 +20,7 @@ TIMEOUT_S = 5.0
 HIGHLIGHT_S = 1.3  # as long as 0.x highlight_interaction_element's brackets were on screen
 
 ORANGE = {'r': 255, 'g': 127, 'b': 39}
-CONFIG = {
-	'showInfo': False,
-	'contentColor': {**ORANGE, 'a': 0.25},
-	'paddingColor': {**ORANGE, 'a': 0.25},
-	'borderColor': {**ORANGE, 'a': 1},
-	'marginColor': {**ORANGE, 'a': 0},
-}
+BOX = {'color': {**ORANGE, 'a': 0.15}, 'outlineColor': {**ORANGE, 'a': 1}}  # Overlay.highlightRect's fill and outline
 
 
 class Highlighter:
@@ -74,6 +70,7 @@ class Highlighter:
 					objectGroup=group,
 				)
 				node = {'objectId': r['result']['objectId']}
+			rect = self._rect(session_id, node)
 			if generation != self.generation:
 				return
 			with self.lock:
@@ -81,7 +78,7 @@ class Highlighter:
 					return
 				# DOM is enabled on every tab the daemon attaches; Overlay is per session and idempotent
 				self._call('Overlay.enable', session_id)
-				self._call('Overlay.highlightNode', session_id, highlightConfig=CONFIG, **node)
+				self._call('Overlay.highlightRect', session_id, **rect, **BOX)
 				if self.shown and self.shown[0] != session_id:  # a box in another tab or frame session
 					self._hide(self.shown[0])
 				self.shown = (session_id, generation)
@@ -94,6 +91,13 @@ class Highlighter:
 			if method == 'Input.insertText':
 				with contextlib.suppress(Exception):
 					self._call('Runtime.releaseObjectGroup', session_id, objectGroup=group)
+
+	def _rect(self, session_id: str | None, node: dict) -> dict:
+		"""The element's box in its frame's viewport: the union of its content quads (an inline link spans lines)."""
+		quads = self._call('DOM.getContentQuads', session_id, **node)['quads']
+		xs, ys = [v for q in quads for v in q[0::2]], [v for q in quads for v in q[1::2]]
+		x, y = round(min(xs)), round(min(ys))
+		return {'x': x, 'y': y, 'width': round(max(xs)) - x, 'height': round(max(ys)) - y}
 
 	def _expire(self, session_id: str | None, generation: int) -> None:
 		with self.lock:
