@@ -465,6 +465,7 @@ class SessionManager:
 		# Enable lifecycle events and network monitoring for page targets
 		if target_type in ('page', 'tab'):
 			await self._enable_page_monitoring(cdp_session)
+			await self.browser_session._guard_watch_page(cdp_session, target_info.get('url', ''))
 
 		# Resume execution if waiting for debugger
 		if waiting_for_debugger:
@@ -486,13 +487,20 @@ class SessionManager:
 		if not target_id:
 			return
 
+		previous_url = None
 		async with self._lock:
 			# Update target if it exists (source of truth for url/title)
 			if target_id in self._targets:
 				target = self._targets[target_id]
+				previous_url = target.url
 
 				target.title = target_info.get('title', target.title)
 				target.url = target_info.get('url', target.url)
+
+		# Domain rules: a tab that now shows a disallowed URL goes to about:blank (no-op without rules)
+		url = target_info.get('url', '')
+		if target_info.get('type') in ('page', 'tab') and url != previous_url:
+			await self.browser_session._guard_check_page(target_id, url)
 
 	async def _handle_target_detached(self, event: DetachedFromTargetEvent) -> None:
 		"""Handle Target.detachedFromTarget event.

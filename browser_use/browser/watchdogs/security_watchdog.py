@@ -1,7 +1,14 @@
 """Security watchdog for enforcing URL access policies."""
 
-from typing import TYPE_CHECKING, ClassVar
+import ipaddress
+import re
+import socket
+import unicodedata
+from fnmatch import fnmatchcase
+from typing import TYPE_CHECKING, ClassVar, NamedTuple
+from urllib.parse import unquote, urlsplit
 
+import idna
 from bubus import BaseEvent
 
 from browser_use.browser.events import (
@@ -17,6 +24,93 @@ if TYPE_CHECKING:
 
 # Track if we've shown the glob warning
 _GLOB_WARNING_SHOWN = False
+
+ALWAYS_ALLOWED = ('about:blank', 'chrome://new-tab-page/', 'chrome://new-tab-page', 'chrome://newtab/')
+WEB = ('http', 'https')
+SPECIAL_SCHEMES = ('http', 'https', 'ws', 'wss', 'ftp', 'file')  # WHATWG: '\\' is a path separator in these
+DEFAULT_PORT = {'http': '80', 'https': '443', 'ws': '80', 'wss': '443'}
+C0_AND_SPACE = ''.join(map(chr, range(0x21)))
+
+
+class ParsedUrl(NamedTuple):
+	scheme: str
+	host: str  # canonical, as the browser connects to it
+	port: str  # explicit port, '' when the URL has none
+	path: str
+
+
+def canonical_host(host: str) -> str:
+	"""The host as the browser connects to it: UTS46-mapped (lowercase, full-width dots and digits -> ASCII), punycode
+	(IDNA2008 non-transitional, as Chrome: bücher.de -> xn--bcher-kva.de, faß.de -> xn--fa-hia.de), no trailing dot,
+	IPv4 in dotted decimal (0x7f.1 -> 127.0.0.1), IPv4-mapped IPv6 as IPv4 ([::ffff:127.0.0.1] -> 127.0.0.1)."""
+	h = unquote(host).strip().strip('[]').lower()
+	if not h.isascii():
+		try:
+			h = idna.uts46_remap(h, std3_rules=False, transitional=False)
+		except (idna.IDNAError, UnicodeError, ValueError):
+			h = unicodedata.normalize('NFKC', h).replace('\u3002', '.').replace('\uff61', '.')
+	h = h.removesuffix('.')
+	try:
+		ip = ipaddress.ip_address(h)
+		return str(getattr(ip, 'ipv4_mapped', None) or ip)
+	except ValueError:
+		pass
+	if re.fullmatch(r'\d+|0x[0-9a-f]*', h.split('.')[-1]):  # WHATWG: a host ending in a number is an IPv4 address
+		try:
+			return socket.inet_ntoa(socket.inet_aton(h))
+		except OSError:
+			pass
+	if not h.isascii():
+		try:
+			return idna.encode(h, uts46=True, transitional=False).decode('ascii')
+		except (idna.IDNAError, UnicodeError, ValueError):
+			pass
+	return h
+
+
+def unicode_host(host: str) -> str | None:
+	"""bücher.de for xn--bcher-kva.de (to match unicode entries of a domain set), None when there is no punycode label."""
+	if 'xn--' not in host:
+		return None
+	try:
+		return idna.decode(host)
+	except (idna.IDNAError, UnicodeError, ValueError):
+		return None
+
+
+def parse_url(url: str) -> ParsedUrl | None:
+	"""Read the URL as the browser does (WHATWG), not as urlparse does: C0 controls and spaces stripped, tabs and
+	newlines removed, backslashes as slashes ('http://127.0.0.1\\@example.com/' goes to 127.0.0.1), the host after
+	any userinfo. None when there is no host."""
+	url = re.sub(r'[\t\n\r]', '', url.strip(C0_AND_SPACE))
+	if url.split(':', 1)[0].lower() in SPECIAL_SCHEMES:
+		url = url.replace('\\', '/')
+	try:
+		u = urlsplit(url)
+		port = '' if u.port is None else str(u.port)
+	except ValueError:
+		return None
+	if not u.hostname:
+		return None
+	return ParsedUrl(u.scheme.lower(), canonical_host(u.hostname), port, u.path or '/')
+
+
+def _split_port(host: str) -> tuple[str, str]:
+	if host.count(':') > 1 and not host.startswith('['):  # a bare IPv6 address: no port
+		return host, ''
+	if ':' in host and not host.endswith(']'):
+		host, _, port = host.rpartition(':')
+		return host, port
+	return host, ''
+
+
+def _glob(pattern: str) -> str:
+	"""A host glob with every label that has no '*' canonical ('*.bücher.de' -> '*.xn--bcher-kva.de')."""
+	return '.'.join(label.lower() if '*' in label else canonical_host(label) for label in pattern.split('.'))
+
+
+def _host_matches(host: str, pattern: str) -> bool:
+	return fnmatchcase(host, _glob(pattern)) if '*' in pattern else host == canonical_host(pattern)
 
 
 class SecurityWatchdog(BaseWatchdog):
@@ -135,6 +229,11 @@ class SecurityWatchdog(BaseWatchdog):
 		else:
 			return (host, f'www.{host}')  # ('example.com', 'www.example.com')
 
+	def _in_domain_set(self, host: str, domains: set[str]) -> bool:
+		"""host or its www variant is in the set, as punycode or (for an IDN entry like 'bücher.de') as unicode."""
+		hosts = [host] + ([u] if (u := unicode_host(host)) else [])
+		return any(v in domains for h in hosts for v in self._get_domain_variants(h))
+
 	def _is_ip_address(self, host: str) -> bool:
 		"""True iff `host` matches an IPv4 or IPv6 the browser would resolve.
 
@@ -184,113 +283,94 @@ class SecurityWatchdog(BaseWatchdog):
 		"""
 
 		# Always allow internal browser targets (before any other checks)
-		if url in ['about:blank', 'chrome://new-tab-page/', 'chrome://new-tab-page', 'chrome://newtab/']:
+		if url in ALWAYS_ALLOWED:
 			return True
 
-		# Parse the URL to extract components
-		from urllib.parse import urlparse
+		profile = self.browser_session.browser_profile
 
-		try:
-			parsed = urlparse(url)
-		except Exception:
-			# Invalid URL
+		# data: and blob: URLs have no host of their own. Under an allowlist a data: page is a page from no allowed
+		# domain (it can script a redirect anywhere), and a blob: URL is judged by the origin it carries.
+		scheme = url.strip(C0_AND_SPACE).split(':', 1)[0].lower()
+		if scheme in ('data', 'blob'):
+			if not profile.allowed_domains:
+				return True
+			return scheme == 'blob' and self._is_url_allowed(url.strip(C0_AND_SPACE)[5:])
+
+		# Parse the URL the way the browser does (see parse_url)
+		parsed = parse_url(url)
+		if parsed is None:
 			return False
-
-		# Allow data: and blob: URLs (they don't have hostnames)
-		if parsed.scheme in ['data', 'blob']:
-			return True
-
-		# Get the actual host (domain)
-		host = parsed.hostname
-		if not host:
-			return False
+		host = parsed.host
 
 		# Check if IP addresses should be blocked (before domain checks)
-		if self.browser_session.browser_profile.block_ip_addresses:
+		if profile.block_ip_addresses:
 			if self._is_ip_address(host):
 				return False
 
 		# If no allowed_domains specified, allow all URLs
-		if (
-			not self.browser_session.browser_profile.allowed_domains
-			and not self.browser_session.browser_profile.prohibited_domains
-		):
+		if not profile.allowed_domains and not profile.prohibited_domains:
 			return True
 
 		# Check allowed domains (fast path for sets, slow path for lists with patterns)
-		if self.browser_session.browser_profile.allowed_domains:
-			allowed_domains = self.browser_session.browser_profile.allowed_domains
+		if profile.allowed_domains:
+			allowed_domains = profile.allowed_domains
 
 			if isinstance(allowed_domains, set):
 				# Fast path: O(1) exact hostname match - check both www and non-www variants
-				host_variant, host_alt = self._get_domain_variants(host)
-				return host_variant in allowed_domains or host_alt in allowed_domains
+				return self._in_domain_set(host, allowed_domains)
 			else:
 				# Slow path: O(n) pattern matching for lists
-				for pattern in allowed_domains:
-					if self._is_url_match(url, host, parsed.scheme, pattern):
-						return True
-				return False
+				return any(self._is_url_match(parsed, pattern) for pattern in allowed_domains)
 
 		# Check prohibited domains (fast path for sets, slow path for lists with patterns)
-		if self.browser_session.browser_profile.prohibited_domains:
-			prohibited_domains = self.browser_session.browser_profile.prohibited_domains
+		if profile.prohibited_domains:
+			prohibited_domains = profile.prohibited_domains
 
 			if isinstance(prohibited_domains, set):
 				# Fast path: O(1) exact hostname match - check both www and non-www variants
-				host_variant, host_alt = self._get_domain_variants(host)
-				return host_variant not in prohibited_domains and host_alt not in prohibited_domains
+				return not self._in_domain_set(host, prohibited_domains)
 			else:
 				# Slow path: O(n) pattern matching for lists
-				for pattern in prohibited_domains:
-					if self._is_url_match(url, host, parsed.scheme, pattern):
-						return False
-				return True
+				return not any(self._is_url_match(parsed, pattern, prohibited=True) for pattern in prohibited_domains)
 
 		return True
 
-	def _is_url_match(self, url: str, host: str, scheme: str, pattern: str) -> bool:
-		"""Check if a URL matches a pattern."""
+	def _is_url_match(self, u: ParsedUrl, pattern: str, prohibited: bool = False) -> bool:
+		"""Check if a parsed URL matches a pattern.
 
-		# Full URL for matching (scheme + host)
-		full_url_pattern = f'{scheme}://{host}'
+		A pattern with a scheme is compared on the parsed scheme, host, port and path (browser-use 1.0
+		domains.pattern_matches), never as a string prefix: 'http://example.com' does not match
+		http://example.com.evil.com or http://example.com@evil.com. Without a port it means the default port,
+		except in prohibited_domains, where it covers every port.
+		"""
+		p = pattern.strip()
+		if '://' in p:
+			if '*' in p:
+				self._log_glob_warning()
+			p_scheme, rest = p.split('://', 1)
+			p_host, slash, p_path = rest.partition('/')
+			p_host, p_port = _split_port(p_host)
+			if not fnmatchcase(u.scheme, p_scheme.lower()) or not (p_host == '*' or _host_matches(u.host, p_host)):
+				return False
+			if p_port:
+				if not fnmatchcase(u.port or DEFAULT_PORT.get(u.scheme, ''), p_port):
+					return False
+			elif not prohibited and u.port and u.port != DEFAULT_PORT.get(u.scheme):
+				return False
+			if not slash:
+				return True
+			return fnmatchcase(u.path, f'/{p_path}') if '*' in p_path else u.path.startswith(f'/{p_path}')
 
-		# Handle glob patterns
-		if '*' in pattern:
+		# Domain-only patterns match http/https only
+		if u.scheme not in WEB:
+			return False
+		if '*' in p:
 			self._log_glob_warning()
-			import fnmatch
-
-			# Check if pattern matches the host
-			if pattern.startswith('*.'):
+			if p.startswith('*.'):
 				# Pattern like *.example.com should match subdomains and main domain
-				domain_part = pattern[2:]  # Remove *.
-				if host == domain_part or host.endswith('.' + domain_part):
-					# Only match http/https URLs for domain-only patterns
-					if scheme in ['http', 'https']:
-						return True
-			elif pattern.endswith('/*'):
-				# Pattern like brave://* or http*://example.com/*
-				if fnmatch.fnmatch(url, pattern):
-					return True
-			else:
-				# Use fnmatch for other glob patterns
-				if fnmatch.fnmatch(
-					full_url_pattern if '://' in pattern else host,
-					pattern,
-				):
-					return True
-		else:
-			# Exact match
-			if '://' in pattern:
-				# Full URL pattern
-				if url.startswith(pattern):
-					return True
-			else:
-				# Domain-only pattern (case-insensitive comparison)
-				if host.lower() == pattern.lower():
-					return True
-				# If pattern is a root domain, also check www subdomain
-				if self._is_root_domain(pattern) and host.lower() == f'www.{pattern.lower()}':
-					return True
-
-		return False
+				base = canonical_host(p[2:])
+				return u.host == base or u.host.endswith('.' + base)
+			return fnmatchcase(u.host, _glob(p))
+		# Domain-only pattern; if pattern is a root domain, also allow its www subdomain
+		h = canonical_host(p)
+		return u.host == h or (self._is_root_domain(p) and u.host == f'www.{h}')
