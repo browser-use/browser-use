@@ -871,6 +871,11 @@ class BrowserSession(BaseModel):
 			self.logger.warning('Cannot navigate - browser not connected')
 			return
 
+		# Domain rules are enforced BEFORE anything is sent to the browser. This handler runs before
+		# SecurityWatchdog.on_NavigateToUrlEvent, so a veto there came after the request had already left.
+		if self._security_watchdog is not None and not self._security_watchdog._is_url_allowed(event.url):
+			raise ValueError(f'Navigation to {event.url} blocked by security policy')
+
 		target_id = None
 		current_target_id = self.agent_focus_target_id
 
@@ -1866,6 +1871,9 @@ class BrowserSession(BaseModel):
 			# Enable proxy authentication handling if configured
 			await self._setup_proxy_auth()
 
+			# Fail document requests to disallowed URLs before they leave the browser
+			await self._setup_domain_guard()
+
 			# Attach WS drop detection callback for auto-reconnection
 			self._intentional_stop = False
 			self._attach_ws_drop_callback()
@@ -2048,6 +2056,81 @@ class BrowserSession(BaseModel):
 		except Exception as e:
 			self.logger.debug(f'Skipping proxy auth setup: {type(e).__name__}: {e}')
 
+	async def _setup_domain_guard(self) -> None:
+		"""Fail main-frame document requests to disallowed URLs before they leave the browser.
+
+		Browser-level Fetch.enable (Document, Request stage) on the root connection covers every tab, so link
+		clicks, redirects, window.open, meta refresh and JS location changes are blocked as well as the agent's
+		own navigate (net::ERR_BLOCKED_BY_CLIENT). Iframes and subresources (fetch, images) pass: those need
+		network egress control. Same design as browser-use 1.0 domains.Guard.
+		"""
+		profile = self.browser_profile
+		if not (profile.allowed_domains or profile.prohibited_domains or profile.block_ip_addresses):
+			return
+		assert self._cdp_client_root
+		proxy = profile.proxy
+		# _setup_proxy_auth already paused every request on the root client (no patterns); keep that config
+		# and only take over the handler, which continues whatever the guard does not block
+		proxy_auth = bool(proxy and proxy.username and proxy.password)
+		self._cdp_client_root.register.Fetch.requestPaused(self._on_guard_request_paused)
+		if proxy_auth:
+			return
+		try:
+			await self._cdp_client_root.send.Fetch.enable(
+				params={'patterns': [{'urlPattern': '*', 'resourceType': 'Document', 'requestStage': 'Request'}]}
+			)
+		except Exception as e:
+			# Navigation checks still run in SecurityWatchdog; only clicks and redirects lose pre-request blocking
+			self.logger.error(f'⛔️ Domain guard could not enable Fetch interception: {type(e).__name__}: {e}')
+
+	def _on_guard_request_paused(self, event: RequestPausedEvent, session_id: SessionID | None = None) -> None:
+		if event.get('requestId'):
+			create_task_with_error_handling(
+				self._guard_paused_request(event, session_id),
+				name='domain_guard',
+				logger_instance=self.logger,
+				suppress_exceptions=True,
+			)
+
+	async def _guard_paused_request(self, event: RequestPausedEvent, session_id: SessionID | None) -> None:
+		assert self._cdp_client_root
+		request_id = event['requestId']
+		url = event.get('request', {}).get('url', '')
+		try:
+			blocked = (
+				event.get('resourceType') == 'Document'
+				and self._security_watchdog is not None
+				and not self._security_watchdog._is_url_allowed(url)
+				and await self._is_page_frame(event.get('frameId', ''))
+			)
+		except Exception as e:
+			self.logger.warning(f'⛔️ Domain guard check failed, blocking {url[:200]}: {type(e).__name__}: {e}')
+			blocked = True
+		try:
+			if blocked:
+				self.logger.warning(f'⛔️ Blocked request to disallowed URL before it left the browser: {url[:200]}')
+				await self._cdp_client_root.send.Fetch.failRequest(
+					params={'requestId': request_id, 'errorReason': 'BlockedByClient'}, session_id=session_id
+				)
+			else:
+				await self._cdp_client_root.send.Fetch.continueRequest(params={'requestId': request_id}, session_id=session_id)
+		except Exception as e:
+			self.logger.debug(f'Domain guard could not answer paused request: {type(e).__name__}: {e}')
+
+	async def _is_page_frame(self, frame_id: str) -> bool:
+		"""True for a tab's main frame (its frame id is the page target id), False for an iframe."""
+		if not frame_id:
+			return True
+		target = self.session_manager.get_target(frame_id) if self.session_manager else None
+		if target is not None:
+			return target.target_type in ('page', 'tab')
+		assert self._cdp_client_root
+		try:  # a tab that opened a moment ago may not be registered yet; an in-process iframe is no target
+			info = await self._cdp_client_root.send.Target.getTargetInfo(params={'targetId': frame_id})
+		except Exception:
+			return False
+		return info.get('targetInfo', {}).get('type') in ('page', 'tab')
+
 	async def reconnect(self) -> None:
 		"""Re-establish the CDP WebSocket connection to an already-running browser.
 
@@ -2130,8 +2213,9 @@ class BrowserSession(BaseModel):
 				await self.get_or_create_cdp_session(target_id, focus=True)
 				self.logger.debug(f'🔄 Created new blank page during reconnect: {target_id[:8]}...')
 
-		# 7. Re-enable proxy auth if configured
+		# 7. Re-enable proxy auth if configured, then the domain guard (it takes over Fetch.requestPaused)
 		await self._setup_proxy_auth()
+		await self._setup_domain_guard()
 
 		# 8. Attach the WS drop detection callback to the new client
 		self._attach_ws_drop_callback()
