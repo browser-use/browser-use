@@ -2056,6 +2056,12 @@ class BrowserSession(BaseModel):
 		except Exception as e:
 			self.logger.debug(f'Skipping proxy auth setup: {type(e).__name__}: {e}')
 
+	def _domain_rules_active(self) -> bool:
+		profile = self.browser_profile
+		return self._security_watchdog is not None and bool(
+			profile.allowed_domains or profile.prohibited_domains or profile.block_ip_addresses
+		)
+
 	async def _setup_domain_guard(self) -> None:
 		"""Fail main-frame document requests to disallowed URLs before they leave the browser.
 
@@ -2063,25 +2069,115 @@ class BrowserSession(BaseModel):
 		clicks, redirects, window.open, meta refresh and JS location changes are blocked as well as the agent's
 		own navigate (net::ERR_BLOCKED_BY_CLIENT). Iframes and subresources (fetch, images) pass: those need
 		network egress control. Same design as browser-use 1.0 domains.Guard.
+
+		Pages that commit without a request Fetch sees (a speculation-rules prefetch, which Chrome loads outside
+		Fetch interception) are handled twice: a prefetch of a disallowed URL is evicted when Chrome reports it
+		(_on_guard_prefetch), and a tab whose URL changes to a disallowed one is navigated to about:blank
+		(_guard_check_page, from SessionManager on Target.targetInfoChanged).
 		"""
-		profile = self.browser_profile
-		if not (profile.allowed_domains or profile.prohibited_domains or profile.block_ip_addresses):
+		if not self._domain_rules_active():
 			return
 		assert self._cdp_client_root
-		proxy = profile.proxy
-		# _setup_proxy_auth already paused every request on the root client (no patterns); keep that config
-		# and only take over the handler, which continues whatever the guard does not block
+		proxy = self.browser_profile.proxy
+		# _setup_proxy_auth pauses every request on the root client (no patterns) and answers auth challenges; keep
+		# that config (re-sent here so a failure is seen) and only take over requestPaused, which continues whatever
+		# the guard does not block
 		proxy_auth = bool(proxy and proxy.username and proxy.password)
 		self._cdp_client_root.register.Fetch.requestPaused(self._on_guard_request_paused)
-		if proxy_auth:
+		self._cdp_client_root.register.Preload.prefetchStatusUpdated(self._on_guard_prefetch)
+		params: Any = (
+			{'handleAuthRequests': True}
+			if proxy_auth
+			else {'patterns': [{'urlPattern': '*', 'resourceType': 'Document', 'requestStage': 'Request'}]}
+		)
+		try:
+			await self._cdp_client_root.send.Fetch.enable(params=params)
+		except Exception as e:
+			# Not raised: every v2 session has domain rules, so a raise would fail every session on one Chrome hiccup.
+			# The agent's own navigate is still checked before it is sent and the commit-time reset still runs; clicks,
+			# redirects and popups reach the server until the next reconnect re-arms Fetch.
+			self.logger.error(f'⛔️ domain guard unavailable: Fetch.enable failed: {type(e).__name__}: {e}')
+			self.event_bus.dispatch(
+				BrowserErrorEvent(
+					error_type='DomainGuardUnavailable',
+					message=f'domain guard unavailable: Fetch.enable failed: {type(e).__name__}: {e}',
+					details={'proxy_auth': proxy_auth},
+				)
+			)
+
+	async def _guard_watch_page(self, cdp_session: CDPSession, url: str) -> None:
+		"""A page attached: Preload events, so a speculation-rules prefetch of a disallowed URL can be evicted, and the
+		URL check (a popup can commit before it is attached, and later info changes may not change its URL)."""
+		if not self._domain_rules_active():
 			return
 		try:
-			await self._cdp_client_root.send.Fetch.enable(
-				params={'patterns': [{'urlPattern': '*', 'resourceType': 'Document', 'requestStage': 'Request'}]}
-			)
+			await cdp_session.cdp_client.send.Preload.enable(session_id=cdp_session.session_id)
 		except Exception as e:
-			# Navigation checks still run in SecurityWatchdog; only clicks and redirects lose pre-request blocking
-			self.logger.error(f'⛔️ Domain guard could not enable Fetch interception: {type(e).__name__}: {e}')
+			self.logger.debug(f'Domain guard: Preload.enable failed: {type(e).__name__}: {e}')
+		await self._guard_check_page(cdp_session.target_id, url)
+
+	def _on_guard_prefetch(self, event: Any, session_id: SessionID | None = None) -> None:
+		url = event.get('prefetchUrl', '')
+		if event.get('status') not in ('Pending', 'Running', 'Ready') or not self._guard_disallowed(url):
+			return
+		create_task_with_error_handling(
+			self._guard_evict_prefetch(url, session_id),
+			name='domain_guard_prefetch',
+			logger_instance=self.logger,
+			suppress_exceptions=True,
+		)
+
+	async def _guard_evict_prefetch(self, url: str, session_id: SessionID | None) -> None:
+		"""Chrome serves a speculation-rules prefetch to the navigation that uses it without a request Fetch sees, so a
+		click would commit the disallowed page. CDP has no switch for it (Page.setPrerenderingAllowed covers prerender
+		only; Network.setCacheDisabled and Fetch do not stop it), but clearing the browser cache evicts every prefetch
+		(PrefetchEvictedAfterBrowsingDataRemoved): the click then makes a normal request, which the guard fails."""
+		assert self._cdp_client_root
+		self.logger.warning(f'⛔️ Evicting speculative prefetch of disallowed URL (clears the HTTP cache): {url[:200]}')
+		await self._cdp_client_root.send.Network.clearBrowserCache(session_id=session_id)
+
+	def _guard_disallowed(self, url: str) -> bool:
+		"""A page URL the domain rules forbid. about: URLs (about:blank#x, about:srcdoc) and DevTools windows load nothing
+		from the network."""
+		if not url or url.startswith(('about:', 'devtools:')) or not self._domain_rules_active():
+			return False
+		assert self._security_watchdog is not None
+		return not self._security_watchdog._is_url_allowed(url)
+
+	async def _guard_check_page(self, target_id: TargetID, url: str) -> None:
+		"""A page's URL changed (Target.targetInfoChanged): if it now shows a disallowed URL, navigate it to
+		about:blank at once (browser-use 1.0 Guard._reset). Catches pages that committed without a request the guard
+		failed (a prefetch it could not evict, the back/forward cache) and the error page of one it did fail."""
+		if self._guard_disallowed(url):
+			await self._guard_reset_page(target_id, url, 'committed')
+
+	async def _guard_sweep(self) -> None:
+		"""Every page tab that shows a disallowed URL goes to about:blank (browser-use 1.0 sweep). Run after the guard is
+		re-armed on reconnect: while the WebSocket was down Chrome did not intercept, so a popup or click could load one."""
+		if not self._domain_rules_active():
+			return
+		assert self._cdp_client_root
+		targets = (await self._cdp_client_root.send.Target.getTargets()).get('targetInfos', [])
+		for t in targets:
+			url = t.get('url', '')
+			if t.get('type') in ('page', 'tab') and self._guard_disallowed(url):
+				await self._guard_reset_page(t['targetId'], url, 'loaded while the CDP connection was down')
+
+	async def _guard_reset_page(self, target_id: TargetID, url: str, why: str) -> None:
+		message = f'Tab {target_id[-4:]} showed disallowed URL {url[:200]} ({why}); navigated it to about:blank'
+		self.logger.warning(f'⛔️ {message}')
+		self.event_bus.dispatch(
+			BrowserErrorEvent(
+				error_type='NavigationBlocked',
+				message=message,
+				details={'url': url, 'target_id': target_id, 'reason': why},
+			)
+		)
+		try:
+			cdp_session = await self.get_or_create_cdp_session(target_id, focus=False)
+			await cdp_session.cdp_client.send.Page.navigate(params={'url': 'about:blank'}, session_id=cdp_session.session_id)
+		except Exception as e:
+			self.logger.error(f'⛔️ Domain guard could not reset tab {target_id[-4:]} on {url[:200]}: {type(e).__name__}: {e}')
 
 	def _on_guard_request_paused(self, event: RequestPausedEvent, session_id: SessionID | None = None) -> None:
 		if event.get('requestId'):
@@ -2140,7 +2236,7 @@ class BrowserSession(BaseModel):
 		3. Creates a new CDPClient with the same cdp_url
 		4. Re-initializes SessionManager and re-enables autoAttach
 		5. Re-discovers page targets and restores agent focus
-		6. Re-enables proxy auth if configured
+		6. Re-enables proxy auth if configured, re-arms the domain guard and resets tabs that loaded a disallowed page
 		"""
 		assert self.cdp_url, 'Cannot reconnect without a CDP URL'
 
@@ -2176,6 +2272,11 @@ class BrowserSession(BaseModel):
 			max_ws_frame_size=200 * 1024 * 1024,
 		)
 		await self._cdp_client_root.start()
+
+		# 3b. Re-arm the domain guard first: while no client has Fetch enabled Chrome intercepts nothing (fail open).
+		# Proxy auth goes before it (the guard takes over its requestPaused handler); both run again in step 7.
+		await self._setup_proxy_auth()
+		await self._setup_domain_guard()
 
 		# 4. Re-initialize SessionManager
 		from browser_use.browser.session_manager import SessionManager
@@ -2213,9 +2314,11 @@ class BrowserSession(BaseModel):
 				await self.get_or_create_cdp_session(target_id, focus=True)
 				self.logger.debug(f'🔄 Created new blank page during reconnect: {target_id[:8]}...')
 
-		# 7. Re-enable proxy auth if configured, then the domain guard (it takes over Fetch.requestPaused)
+		# 7. Re-enable proxy auth if configured (now also on the focused tab), then the domain guard (it takes over
+		# Fetch.requestPaused), then send any tab that loaded a disallowed page while the connection was down to about:blank
 		await self._setup_proxy_auth()
 		await self._setup_domain_guard()
+		await self._guard_sweep()
 
 		# 8. Attach the WS drop detection callback to the new client
 		self._attach_ws_drop_callback()

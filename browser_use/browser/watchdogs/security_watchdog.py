@@ -8,6 +8,7 @@ from fnmatch import fnmatchcase
 from typing import TYPE_CHECKING, ClassVar, NamedTuple
 from urllib.parse import unquote, urlsplit
 
+import idna
 from bubus import BaseEvent
 
 from browser_use.browser.events import (
@@ -39,10 +40,16 @@ class ParsedUrl(NamedTuple):
 
 
 def canonical_host(host: str) -> str:
-	"""The host as the browser connects to it: lowercase, NFKC, no trailing dot, IPv4 in dotted decimal
-	(0x7f.1 -> 127.0.0.1), IPv4-mapped IPv6 as IPv4 ([::ffff:127.0.0.1] -> 127.0.0.1)."""
+	"""The host as the browser connects to it: UTS46-mapped (lowercase, full-width dots and digits -> ASCII), punycode
+	(IDNA2008 non-transitional, as Chrome: bücher.de -> xn--bcher-kva.de, faß.de -> xn--fa-hia.de), no trailing dot,
+	IPv4 in dotted decimal (0x7f.1 -> 127.0.0.1), IPv4-mapped IPv6 as IPv4 ([::ffff:127.0.0.1] -> 127.0.0.1)."""
 	h = unquote(host).strip().strip('[]').lower()
-	h = unicodedata.normalize('NFKC', h).replace('\u3002', '.').replace('\uff61', '.').removesuffix('.')
+	if not h.isascii():
+		try:
+			h = idna.uts46_remap(h, std3_rules=False, transitional=False)
+		except (idna.IDNAError, UnicodeError, ValueError):
+			h = unicodedata.normalize('NFKC', h).replace('\u3002', '.').replace('\uff61', '.')
+	h = h.removesuffix('.')
 	try:
 		ip = ipaddress.ip_address(h)
 		return str(getattr(ip, 'ipv4_mapped', None) or ip)
@@ -53,7 +60,22 @@ def canonical_host(host: str) -> str:
 			return socket.inet_ntoa(socket.inet_aton(h))
 		except OSError:
 			pass
+	if not h.isascii():
+		try:
+			return idna.encode(h, uts46=True, transitional=False).decode('ascii')
+		except (idna.IDNAError, UnicodeError, ValueError):
+			pass
 	return h
+
+
+def unicode_host(host: str) -> str | None:
+	"""bücher.de for xn--bcher-kva.de (to match unicode entries of a domain set), None when there is no punycode label."""
+	if 'xn--' not in host:
+		return None
+	try:
+		return idna.decode(host)
+	except (idna.IDNAError, UnicodeError, ValueError):
+		return None
 
 
 def parse_url(url: str) -> ParsedUrl | None:
@@ -82,8 +104,13 @@ def _split_port(host: str) -> tuple[str, str]:
 	return host, ''
 
 
+def _glob(pattern: str) -> str:
+	"""A host glob with every label that has no '*' canonical ('*.bücher.de' -> '*.xn--bcher-kva.de')."""
+	return '.'.join(label.lower() if '*' in label else canonical_host(label) for label in pattern.split('.'))
+
+
 def _host_matches(host: str, pattern: str) -> bool:
-	return fnmatchcase(host, pattern.lower()) if '*' in pattern else host == canonical_host(pattern)
+	return fnmatchcase(host, _glob(pattern)) if '*' in pattern else host == canonical_host(pattern)
 
 
 class SecurityWatchdog(BaseWatchdog):
@@ -202,6 +229,11 @@ class SecurityWatchdog(BaseWatchdog):
 		else:
 			return (host, f'www.{host}')  # ('example.com', 'www.example.com')
 
+	def _in_domain_set(self, host: str, domains: set[str]) -> bool:
+		"""host or its www variant is in the set, as punycode or (for an IDN entry like 'bücher.de') as unicode."""
+		hosts = [host] + ([u] if (u := unicode_host(host)) else [])
+		return any(v in domains for h in hosts for v in self._get_domain_variants(h))
+
 	def _is_ip_address(self, host: str) -> bool:
 		"""True iff `host` matches an IPv4 or IPv6 the browser would resolve.
 
@@ -285,8 +317,7 @@ class SecurityWatchdog(BaseWatchdog):
 
 			if isinstance(allowed_domains, set):
 				# Fast path: O(1) exact hostname match - check both www and non-www variants
-				host_variant, host_alt = self._get_domain_variants(host)
-				return host_variant in allowed_domains or host_alt in allowed_domains
+				return self._in_domain_set(host, allowed_domains)
 			else:
 				# Slow path: O(n) pattern matching for lists
 				return any(self._is_url_match(parsed, pattern) for pattern in allowed_domains)
@@ -297,8 +328,7 @@ class SecurityWatchdog(BaseWatchdog):
 
 			if isinstance(prohibited_domains, set):
 				# Fast path: O(1) exact hostname match - check both www and non-www variants
-				host_variant, host_alt = self._get_domain_variants(host)
-				return host_variant not in prohibited_domains and host_alt not in prohibited_domains
+				return not self._in_domain_set(host, prohibited_domains)
 			else:
 				# Slow path: O(n) pattern matching for lists
 				return not any(self._is_url_match(parsed, pattern, prohibited=True) for pattern in prohibited_domains)
@@ -340,7 +370,7 @@ class SecurityWatchdog(BaseWatchdog):
 				# Pattern like *.example.com should match subdomains and main domain
 				base = canonical_host(p[2:])
 				return u.host == base or u.host.endswith('.' + base)
-			return fnmatchcase(u.host, p.lower())
+			return fnmatchcase(u.host, _glob(p))
 		# Domain-only pattern; if pattern is a root domain, also allow its www subdomain
 		h = canonical_host(p)
 		return u.host == h or (self._is_root_domain(p) and u.host == f'www.{h}')
