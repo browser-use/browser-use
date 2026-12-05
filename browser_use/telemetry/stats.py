@@ -177,18 +177,25 @@ SECRETS = re.compile(
 )
 
 
-def _mask_secret(m: re.Match) -> str:
-	"""Return the prefix and '***' for a key or a webhook secret, and the run up to eyJ and '***' for a JWT."""
-	if m[3] is None:
-		return (m[1] or m[2]) + '***'
-	start = m[3].find('eyJ')
-	return m[3][:start] + 'eyJ***' if 0 <= start <= len(m[3]) - 11 else m[0]
+def _scrub_text(text: str) -> str:
+	"""Replace each API key, CDP token, webhook secret and JWT in the text with its prefix and '***'."""
+	out, last, pos = [], 0, 0
+	while m := SECRETS.search(text, pos):
+		run = m[3]
+		start = run.find('eyJ') if run is not None else 0
+		# A run without a JWT header can end directly before a JWT, so the search continues after the run.
+		if run is not None and not 0 <= start <= len(run) - 11:
+			pos = m.start() + len(run)
+			continue
+		out.append(text[last : m.start() + start] + (m[1] or m[2] or 'eyJ') + '***')
+		last = pos = m.end()
+	return ''.join(out) + text[last:]
 
 
 def scrub_secrets(value: Any) -> Any:
 	"""Replace each API key, CDP token, webhook secret and JWT in nested keys and values with its prefix and '***'."""
 	if isinstance(value, str):
-		return SECRETS.sub(_mask_secret, value)
+		return _scrub_text(value)
 	if isinstance(value, dict):
 		return {scrub_secrets(k) if isinstance(k, str) else k: scrub_secrets(v) for k, v in value.items()}
 	if isinstance(value, (list, tuple)):
