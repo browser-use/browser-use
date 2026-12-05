@@ -266,6 +266,20 @@ async def test_the_probe_leaves_nothing_that_page_scripts_can_see(repl, site):
 	assert err is None and out.strip() == '[[],false,false]', out
 
 
+async def test_the_probe_finds_its_world_again_after_a_tab_switch(repl, site):
+	"""Each tab has its own probe world. After a switch the probe must act in the world of the tab it is on, report
+	that tab's changes, and leave both pages without its globals."""
+	seen = """js("JSON.stringify(Object.keys(window).filter(k => k.startsWith('__bu')))")"""
+	await cell(repl, f"a = new_tab('{site}/picker'); s = bu.state()" + IDOF)
+	out, err = await cell(repl, f"b = new_tab('{site}/picker'); bu.click(idof('Next month'))")
+	assert err is None and re.match(r'\[ok\] click \[\d+\] button "Next month" -> page changed\n', out), out
+	# Tab a still shows November: its own click is a change, and a second click on Idle is none.
+	out, err = await cell(repl, "switch_tab(a); bu.click(idof('Next month'))")
+	assert err is None and re.match(r'\[ok\] click \[\d+\] button "Next month" -> page changed\n', out), out
+	out, err = await cell(repl, f"bu.click(idof('Idle')); print({seen}); switch_tab(b); bu.click(idof('Idle')); print({seen})")
+	assert err is None and out.count('-> no change\n') == 2 and out.count('\n[]\n') == 2, out
+
+
 async def test_the_probe_writes_nothing_into_a_world_that_is_not_its_own(repl, site):
 	"""Chrome numbers execution contexts per renderer process. After a navigation or a tab switch the id the probe
 	kept can name another world of the new page, even the page's own, and the probe would write its globals there."""
