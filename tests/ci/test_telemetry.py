@@ -2644,3 +2644,23 @@ def test_masked_key_scrub_stays_linear_on_runs_of_key_prefixes():
 	for text in ('sk-' * 12000, 'AIza-' * 7000, 'sk-.' * 9000):
 		scrub(text, [], 500)
 	assert time.perf_counter() - start < 5
+
+
+def test_api_keys_cdp_tokens_webhook_secrets_and_jwts_in_any_string_property_never_reach_posthog(posthog):
+	"""A key pasted into a text or sitting in a command line reached PostHog in properties scrub() never saw."""
+	from browser_use.telemetry.service import Job
+
+	body = 'kR7_-' * 8 + 'Qw2'
+	secrets = {
+		f'bu_{body}': 'bu_***',
+		f'bu_eu_{body}_kR7_-k': 'bu_***',
+		f'bucdp_{body}': 'bucdp_***',
+		f'whsec_{body}': 'whsec_***',
+		f'eyJ{body}.eyJ{body}.{body}': 'eyJ***',
+	}
+	texts = [f'key%3D{secret} rejected' for secret in secrets]
+	posthog.telemetry.capture_run(Job('agent_event', lambda steps, keys: {'cmdline': texts[0], 'nested': {'list': texts[1:]}}))
+	sent = json.dumps(posthog.events())
+	assert_absent({'sent': sent}, body)
+	assert all(f'key%3D{masked} rejected' in sent for masked in secrets.values())
+	assert scrub('x' * 280 + texts[3], [], 300) == 'x' * 280 + 'key%3Dwhsec_*** reje'  # masked before the cut

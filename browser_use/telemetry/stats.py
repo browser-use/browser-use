@@ -170,6 +170,22 @@ TASK_WORDS = 5  # and so is each run of this many of its words in a row, quoted 
 MIN_TYPED = 4  # typed text this long or longer is sent as <typed>
 MAX_TYPED = 65536  # characters of one typed text kept to scrub it (a long message the agent wrote, 4096 cut its end)
 ENV_SECRET = re.compile(r'(?i)(?:key|token|secret|password|passwd|credentials?)$')
+# Browser Use API keys, CDP tokens, webhook secrets and JWTs; no left boundary: URL encoding puts a hex digit before one
+SECRETS = re.compile(
+	r'(bu_|bucdp_)[A-Za-z0-9_-]{43,}|(whsec_)[A-Za-z0-9+/=_-]{32,}'
+	r'|(eyJ)[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}'
+)
+
+
+def scrub_secrets(value: Any) -> Any:
+	"""value with each SECRETS match in its strings, at any depth, as its prefix and '***'."""
+	if isinstance(value, str):
+		return SECRETS.sub(lambda m: (m[1] or m[2] or m[3]) + '***', value)
+	if isinstance(value, dict):
+		return {k: scrub_secrets(v) for k, v in value.items()}
+	if isinstance(value, (list, tuple)):
+		return [scrub_secrets(v) for v in value]
+	return value
 
 
 def scrub(
@@ -226,7 +242,7 @@ def _scrub(text: str, forms: list[tuple[str, str]], tasks: tuple[str, ...], type
 	out = COOKIE.sub(lambda m: m[1] + '<credential>', out)
 	out = ASSIGNED.sub(lambda m: m[1] + m[2] + '<credential>', out)
 	out = KEY_PROVIDED.sub(lambda m: m[1] + '<credential>', MASKED_KEY.sub('<credential>', out))
-	return NUMBER.sub('<number>', EMAIL.sub('<email>', KEYS.sub('<credential>', out)))
+	return NUMBER.sub('<number>', EMAIL.sub('<email>', scrub_secrets(KEYS.sub('<credential>', out))))
 
 
 def _url(m: re.Match) -> str:
