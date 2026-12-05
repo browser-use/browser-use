@@ -1,5 +1,7 @@
 import logging
 import os
+import re
+from typing import Any
 
 from dotenv import load_dotenv
 from uuid_extensions import uuid7str
@@ -22,7 +24,24 @@ POSTHOG_PROJECT_API_KEY = 'phc_F8JMNjW1i2KbGUTaW1unnDdLSPCoyc52SGRU0JecaUh'
 POSTHOG_HOST = 'https://eu.i.posthog.com'
 DEVICE_ID_PATH = str(CONFIG.BROWSER_USE_CONFIG_DIR / 'device_id')
 
+# Browser Use API keys, CDP tokens, webhook secrets and JWTs; no left boundary: URL encoding puts a hex digit before one
+SECRETS = re.compile(
+	r'(bu_|bucdp_)[A-Za-z0-9_-]{43,}|(whsec_)[A-Za-z0-9+/=_-]{32,}'
+	r'|(eyJ)[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}'
+)
+
 _device_id: str | None = None
+
+
+def scrub_secrets(value: Any) -> Any:
+	"""value with each SECRETS match in its strings, at any depth, as its prefix and '***'."""
+	if isinstance(value, str):
+		return SECRETS.sub(lambda m: (m[1] or m[2] or m[3]) + '***', value)
+	if isinstance(value, dict):
+		return {k: scrub_secrets(v) for k, v in value.items()}
+	if isinstance(value, (list, tuple)):
+		return [scrub_secrets(v) for v in value]
+	return value
 
 
 def get_or_create_device_id() -> str:
@@ -90,6 +109,7 @@ class ProductTelemetry:
 				host=self.HOST,
 				disable_geoip=False,
 				enable_exception_autocapture=True,
+				before_send=scrub_secrets,  # every event passes it, also the SDK's own $exception events
 			)
 
 			# Silence posthog's logging
