@@ -24,21 +24,21 @@ POSTHOG_PROJECT_API_KEY = 'phc_F8JMNjW1i2KbGUTaW1unnDdLSPCoyc52SGRU0JecaUh'
 POSTHOG_HOST = 'https://eu.i.posthog.com'
 DEVICE_ID_PATH = str(CONFIG.BROWSER_USE_CONFIG_DIR / 'device_id')
 
-# Browser Use API keys, CDP tokens, webhook secrets and JWTs; no left boundary: URL encoding puts a hex digit before one
+# The JWT form has a left boundary, because a long run of eyJ without it costs quadratic time.
 SECRETS = re.compile(
 	r'(bu_|bucdp_)[A-Za-z0-9_-]{33,}|(whsec_)[A-Za-z0-9+/=_%-]{32,}'
-	r'|(eyJ)[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}'
+	r'|(?:(?<![A-Za-z0-9_-])|(?<=%[0-9A-Fa-f]{2}))(eyJ)[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}'
 )
 
 _device_id: str | None = None
 
 
 def scrub_secrets(value: Any) -> Any:
-	"""value with each SECRETS match in its strings, at any depth, as its prefix and '***'."""
+	"""Replace each API key, CDP token, webhook secret and JWT in nested keys and strings with its prefix and '***'."""
 	if isinstance(value, str):
 		return SECRETS.sub(lambda m: (m[1] or m[2] or m[3]) + '***', value)
 	if isinstance(value, dict):
-		return {k: scrub_secrets(v) for k, v in value.items()}
+		return {scrub_secrets(k) if isinstance(k, str) else k: scrub_secrets(v) for k, v in value.items()}
 	if isinstance(value, (list, tuple)):
 		return [scrub_secrets(v) for v in value]
 	return value
@@ -109,7 +109,8 @@ class ProductTelemetry:
 				host=self.HOST,
 				disable_geoip=False,
 				enable_exception_autocapture=True,
-				before_send=scrub_secrets,  # every event passes it, also the SDK's own $exception events
+				# The SDK sends its own $exception events, so the scrub runs on each event here.
+				before_send=scrub_secrets,
 			)
 
 			# Silence posthog's logging

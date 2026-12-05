@@ -1,4 +1,5 @@
 import json
+import time
 
 from pytest_httpserver import HTTPServer
 
@@ -26,10 +27,42 @@ def test_api_keys_cdp_tokens_webhook_secrets_and_jwts_never_reach_posthog(httpse
 	telemetry = product_telemetry()
 	try:
 		telemetry.capture(MCPServerTelemetryEvent(version='0', action='start', parent_process_cmdline=cmdline))
-		telemetry._posthog_client.capture_exception(ValueError(cmdline))  # as the SDK's exception hook sends it
+		telemetry._posthog_client.capture_exception(ValueError(cmdline))
 	finally:
 		telemetry._posthog_client.shutdown()
 	sent = json.dumps([request.get_json() for request, _ in httpserver.log])
 	assert 'mcp_server_event' in sent and '$exception' in sent
 	assert body not in sent
 	assert all(f'key%3D{masked}' in sent for masked in secrets.values())
+
+
+def test_secret_forms_start_at_their_minimum_length_and_a_long_run_of_jwt_starts_stays_fast():
+	scrub = service.scrub_secrets
+	for shortest, masked in (
+		('bu_' + 'a' * 33, 'bu_***'),
+		('bucdp_' + 'a' * 33, 'bucdp_***'),
+		('whsec_' + 'a' * 32, 'whsec_***'),
+		('whsec_' + 'a+/=%2B' * 4 + 'abcd', 'whsec_***'),
+		('eyJaaaaaaaa.eyJaaaaaaaa.aaaaaaaa', 'eyJ***'),
+	):
+		short = shortest.replace('a', '', 1)
+		assert (scrub({f'x {shortest}': [f'x {shortest}']}), scrub(short)) == ({f'x {masked}': [f'x {masked}']}, short)
+	start = time.perf_counter()
+	scrub('eyJ' * 100_000)
+	assert time.perf_counter() - start < 1
+
+
+def test_the_browser_use_command_scrubs_what_browser_harness_sends(monkeypatch):
+	from browser_harness import telemetry
+
+	from browser_use import cli
+
+	sent = []
+	key = 'bu_' + 'kR7_-' * 8 + 'Qw2'
+	monkeypatch.setattr(telemetry, '_send_detached', sent.append)
+	monkeypatch.setattr(telemetry, 'is_enabled', lambda: True)
+	monkeypatch.setattr(telemetry, '_install_id', lambda: 'test-install')
+	cli._scrub_harness_telemetry()
+	cli._scrub_harness_telemetry()
+	telemetry.capture('cli_event', {'task': f'print("connecting with {key}")'})
+	assert [event['properties']['task'] for event in sent] == ['print("connecting with bu_***")']
