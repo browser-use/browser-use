@@ -170,22 +170,25 @@ TASK_WORDS = 5  # and so is each run of this many of its words in a row, quoted 
 MIN_TYPED = 4  # typed text this long or longer is sent as <typed>
 MAX_TYPED = 65536  # characters of one typed text kept to scrub it (a long message the agent wrote, 4096 cut its end)
 ENV_SECRET = re.compile(r'(?i)(?:key|token|secret|password|passwd|credentials?)$')
-# Browser Use API keys, CDP tokens, webhook secrets and JWTs; no left boundary: URL encoding puts a hex digit before one
+# The JWT form has a left boundary, because a long run of eyJ without it costs quadratic time.
 SECRETS = re.compile(
 	r'(bu_|bucdp_)[A-Za-z0-9_-]{33,}|(whsec_)[A-Za-z0-9+/=_%-]{32,}'
-	r'|(eyJ)[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}'
+	r'|(?:(?<![A-Za-z0-9_-])|(?<=%[0-9A-Fa-f]{2}))(eyJ)[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}'
 )
 
 
 def scrub_secrets(value: Any) -> Any:
-	"""value with each SECRETS match in its strings, at any depth, as its prefix and '***'."""
+	"""Replace each API key, CDP token, webhook secret and JWT in nested keys and values with its prefix and '***'."""
 	if isinstance(value, str):
 		return SECRETS.sub(lambda m: (m[1] or m[2] or m[3]) + '***', value)
 	if isinstance(value, dict):
-		return {k: scrub_secrets(v) for k, v in value.items()}
+		return {scrub_secrets(k) if isinstance(k, str) else k: scrub_secrets(v) for k, v in value.items()}
 	if isinstance(value, (list, tuple)):
 		return [scrub_secrets(v) for v in value]
-	return value
+	if value is None or isinstance(value, (bool, int, float)):
+		return value
+	# The sender writes each other value as str(value), so the scrub runs on that text.
+	return scrub_secrets(str(value))
 
 
 def scrub(

@@ -2659,8 +2659,26 @@ def test_api_keys_cdp_tokens_webhook_secrets_and_jwts_in_any_string_property_nev
 		f'eyJ{body}.eyJ{body}.{body}': 'eyJ***',
 	}
 	texts = [f'key%3D{secret} rejected' for secret in secrets]
-	posthog.telemetry.capture_run(Job('agent_event', lambda steps, keys: {'cmdline': texts[0], 'nested': {'list': texts[1:]}}))
+	nested = {'list': texts[1:], texts[2]: Path(texts[0])}
+	posthog.telemetry.capture_run(Job('agent_event', lambda steps, keys: {'cmdline': texts[0], 'nested': nested}))
 	sent = json.dumps(posthog.events())
 	assert_absent({'sent': sent}, body)
 	assert all(f'key%3D{masked} rejected' in sent for masked in secrets.values())
-	assert scrub('x' * 280 + texts[3], [], 300) == 'x' * 280 + 'key%3Dwhsec_*** reje'  # masked before the cut
+	assert scrub('x' * 280 + texts[3], [], 300) == 'x' * 280 + 'key%3Dwhsec_*** reje'
+
+
+def test_secret_forms_start_at_their_minimum_length_and_a_long_run_of_jwt_starts_stays_fast():
+	from browser_use.telemetry.stats import scrub_secrets
+
+	for shortest, masked in (
+		('bu_' + 'a' * 33, 'bu_***'),
+		('bucdp_' + 'a' * 33, 'bucdp_***'),
+		('whsec_' + 'a' * 32, 'whsec_***'),
+		('whsec_' + 'a+/=%2B' * 4 + 'abcd', 'whsec_***'),
+		('eyJaaaaaaaa.eyJaaaaaaaa.aaaaaaaa', 'eyJ***'),
+	):
+		short = shortest.replace('a', '', 1)
+		assert (scrub_secrets(f'x {shortest}'), scrub_secrets(short)) == (f'x {masked}', short)
+	start = time.perf_counter()
+	scrub_secrets('eyJ' * 100_000)
+	assert time.perf_counter() - start < 1
