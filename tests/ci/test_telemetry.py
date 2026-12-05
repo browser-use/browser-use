@@ -44,6 +44,7 @@ def test_secret_forms_start_at_their_minimum_length_and_a_long_run_of_jwt_starts
 		('whsec_' + 'a' * 32, 'whsec_***'),
 		('whsec_' + 'a+/=%2B' * 4 + 'abcd', 'whsec_***'),
 		('eyJaaaaaaaa.eyJaaaaaaaa.aaaaaaaa', 'eyJ***'),
+		('session_eyJaaaaaaaa.eyJaaaaaaaa.aaaaaaaa', 'session_eyJ***'),
 	):
 		short = shortest.replace('a', '', 1)
 		assert (scrub({f'x {shortest}': [f'x {shortest}']}), scrub(short)) == ({f'x {masked}': [f'x {masked}']}, short)
