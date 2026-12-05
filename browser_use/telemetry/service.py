@@ -24,19 +24,27 @@ POSTHOG_PROJECT_API_KEY = 'phc_F8JMNjW1i2KbGUTaW1unnDdLSPCoyc52SGRU0JecaUh'
 POSTHOG_HOST = 'https://eu.i.posthog.com'
 DEVICE_ID_PATH = str(CONFIG.BROWSER_USE_CONFIG_DIR / 'device_id')
 
-# The first JWT part has an upper limit, because a long run of eyJ without it costs quadratic time.
+# The JWT part starts at the start of a run of token characters, so its match time stays linear.
 SECRETS = re.compile(
 	r'(bu_|bucdp_)[A-Za-z0-9_-]{33,}|(whsec_)[A-Za-z0-9+/=_%-]{32,}'
-	r'|(eyJ)[A-Za-z0-9_-]{8,256}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}'
+	r'|(?<![A-Za-z0-9_-])([A-Za-z0-9_-]{11,})\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}'
 )
 
 _device_id: str | None = None
 
 
+def _mask_secret(m: re.Match) -> str:
+	"""Return the prefix and '***' for a key or a webhook secret, and the run up to eyJ and '***' for a JWT."""
+	if m[3] is None:
+		return (m[1] or m[2]) + '***'
+	start = m[3].find('eyJ')
+	return m[3][:start] + 'eyJ***' if 0 <= start <= len(m[3]) - 11 else m[0]
+
+
 def scrub_secrets(value: Any) -> Any:
 	"""Replace each API key, CDP token, webhook secret and JWT in nested keys and strings with its prefix and '***'."""
 	if isinstance(value, str):
-		return SECRETS.sub(lambda m: (m[1] or m[2] or m[3]) + '***', value)
+		return SECRETS.sub(_mask_secret, value)
 	if isinstance(value, dict):
 		return {scrub_secrets(k) if isinstance(k, str) else k: scrub_secrets(v) for k, v in value.items()}
 	if isinstance(value, (list, tuple)):

@@ -48,6 +48,7 @@ def test_secret_forms_start_at_their_minimum_length_and_a_long_run_of_jwt_starts
 	):
 		short = shortest.replace('a', '', 1)
 		assert (scrub({f'x {shortest}': [f'x {shortest}']}), scrub(short)) == ({f'x {masked}': [f'x {masked}']}, short)
+	assert scrub('eyJ' + 'a' * 300 + '.eyJaaaaaaaa.aaaaaaaa') == 'eyJ***'
 	start = time.perf_counter()
 	scrub('eyJ' * 100_000)
 	assert time.perf_counter() - start < 1
