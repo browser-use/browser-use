@@ -309,7 +309,7 @@ class Agent:
 				'stand alone, not inside longer words or numbers; a longer value is safer.'
 			)
 		self.task, self.llm, self.browser, self.tools = task, as_chat_model(llm), browser, tools
-		self._tasks = [task]  # every task this agent ran (follow-ups too): telemetry never sends their text
+		self._tasks = [task]  # all supplied tasks, including superseded follow-ups, for telemetry redaction
 		# bu-fast and bu-ultrafast are evaluated in ultrafast mode (Google Flights: 0/3 in default mode, 3/3)
 		fast = gateway_alias(self.llm) in ('bu-fast', 'bu-ultrafast')
 		self.mode = check_mode(mode if mode is not None else 'ultrafast' if fast else 'default')
@@ -366,13 +366,16 @@ class Agent:
 		raise AttributeError(f'{type(self).__name__!r} object has no attribute {name!r}')
 
 	def add_new_task(self, task: str) -> None:
-		"""The next run() continues this conversation with a new task."""
+		"""Continue this conversation on the next run(). If called several times before then, the latest task is used.
+
+		A run already in progress keeps its current task.
+		"""
 		_check_task_arg(task)
+		self._tasks.append(task)
 		if self._running:
 			self._pending_task = task
-			return
-		self.task, self._continue = task, True
-		self._tasks.append(task)
+		else:
+			self.task, self._continue = task, True
 
 	def _check_task(self) -> None:
 		if self.browser.use_cloud and (m := LOCAL_TARGET.search(self.task)):  # a hint, never a refusal
@@ -476,7 +479,7 @@ class Agent:
 		finally:
 			self._running, self.browser._user = False, None
 			if self._pending_task is not None:
-				self.add_new_task(self._pending_task)
+				self.task, self._continue = self._pending_task, True
 				self._pending_task = None
 
 	async def _run(self, max_steps: int, timeout: float) -> AgentHistoryList:

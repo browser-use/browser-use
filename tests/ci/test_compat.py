@@ -1153,7 +1153,8 @@ async def test_secrets_in_the_task_never_reach_the_model(fake_browser, tmp_path)
 	assert 'The password is <secret:pw>.' in str(seen[0])
 
 
-async def test_follow_up_during_browser_start_runs_after_the_current_task(fake_browser, tmp_path, monkeypatch):
+@pytest.mark.parametrize('follow_ups', [('Second task',), ('Superseded task', 'Second task')])
+async def test_follow_up_during_browser_start_runs_after_the_current_task(fake_browser, tmp_path, monkeypatch, follow_ups):
 	from pydantic_ai.messages import UserPromptPart
 
 	model, seen = script('first answer', 'second answer')
@@ -1161,13 +1162,18 @@ async def test_follow_up_during_browser_start_runs_after_the_current_task(fake_b
 	start = Browser.start
 
 	async def start_with_follow_up(browser):
-		agent.add_new_task('Second task')
+		for task in follow_ups:
+			agent.add_new_task(task)
+		with pytest.raises(ValueError):
+			agent.add_new_task('')
+		assert agent._tasks == ['First task', *follow_ups]
 		return await start(browser)
 
 	with monkeypatch.context() as patch:
 		patch.setattr(Browser, 'start', start_with_follow_up)
 		assert (await agent.run()).final_result() == 'first answer'
 	assert (await agent.run()).final_result() == 'second answer'
+	assert agent._tasks == ['First task', *follow_ups]
 	assert [[p.content for m in messages for p in m.parts if isinstance(p, UserPromptPart)] for messages in seen] == [
 		['First task'],
 		['First task', 'Second task'],
