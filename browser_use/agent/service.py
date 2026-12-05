@@ -501,7 +501,7 @@ class Agent:
 		self._downloads = []
 		before = set((self.workspace / 'downloads').glob('*'))
 		self._telemetry_started(run_id, rec, max_steps, timeout)
-		self._reports.start(run_id, rec, model_id(self._model_name), list(dict.fromkeys(self._tasks)), self.sensitive_data)
+		self._reports.start(run_id, rec, model_id(self._model_name), self._tasks, self.sensitive_data)
 		_ACTIVE[0] += 1
 		try:
 			logger.info(f'Task: {redact(self.task, self.sensitive_data)[:200]} (workspace {self.workspace})')

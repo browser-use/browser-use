@@ -1167,6 +1167,7 @@ async def test_follow_up_during_browser_start_runs_after_the_current_task(fake_b
 		with pytest.raises(ValueError):
 			agent.add_new_task('')
 		assert agent._tasks == ['First task', *follow_ups]
+		assert agent._reports.tasks == ['First task', *follow_ups]
 		return await start(browser)
 
 	with monkeypatch.context() as patch:
