@@ -2685,7 +2685,7 @@ def test_secret_forms_start_at_their_minimum_length_and_a_long_run_of_jwt_starts
 	assert scrub_secrets('eyJaaaaaaaaeyJaaaaaaaa.eyJaaaaaaaa.aaaaaaaa') == 'eyJ***'
 	key_then_jwt = 'key%3Dbu_' + 'a' * 43 + '.eyJaaaaaaaa.eyJaaaaaaaa.aaaaaaaa'
 	assert scrub_secrets(key_then_jwt) == 'key%3Dbu_***.eyJ***'
-	assert scrub_secrets('eyJaaaaaaaa.eyJaaaaaaaa.aaaabu_' + 'a' * 40) == 'eyJ***'
+	assert scrub_secrets('eyJhbGcibu_' + 'a' * 33 + '.eyJaaaaaaaa.aaaaaaaa') == 'eyJ***'
 	start = time.perf_counter()
 	scrub_secrets('eyJ' * 100_000)
 	assert time.perf_counter() - start < 1
