@@ -5,7 +5,10 @@ import socket
 import threading
 import time
 from dataclasses import replace
+from http.client import IncompleteRead
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest.mock import Mock
+from urllib.error import HTTPError
 
 import pytest
 from conftest import script
@@ -119,6 +122,23 @@ def test_error_text_never_carries_the_key(endpoint):
 	with pytest.raises(SearchError) as e:
 		WebSearch(KEY, endpoint.url)('q')
 	assert KEY not in str(e.value) and '<api key>' in str(e.value)
+
+
+@pytest.mark.parametrize('preflight', [False, True])
+def test_error_reason_is_redacted_when_body_is_unavailable(monkeypatch, preflight):
+	body = Mock()
+	body.read.side_effect = IncompleteRead(b'')
+	error = HTTPError('https://example.invalid', 401, f'invalid key {KEY}', None, body)
+	monkeypatch.setattr('browser_use.search.urlopen_keyed', Mock(side_effect=error))
+	search = WebSearch(KEY, 'https://example.invalid')
+	if preflight:
+		message = search.preflight()
+		assert message is not None
+	else:
+		with pytest.raises(SearchError) as exc:
+			search('q')
+		message = str(exc.value)
+	assert message.endswith('HTTP 401: invalid key <api key>')
 
 
 def broken_response_server(raw: bytes):

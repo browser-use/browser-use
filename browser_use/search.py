@@ -77,7 +77,7 @@ class WebSearch:
 			try:
 				detail = self._clean(e.read().decode('utf-8', 'replace')[:300])
 			except (OSError, http.client.HTTPException):  # the body broke off: the status alone is the answer
-				detail = str(e.reason)
+				detail = self._clean(str(e.reason))
 			budget = ' (run out of budget)' if e.code == 402 else ''
 			raise SearchError(f'Search failed: HTTP {e.code}{budget}: {detail}') from None
 		except (TimeoutError, urllib.error.URLError) as e:
@@ -119,7 +119,7 @@ class WebSearch:
 				try:
 					detail = self._clean(e.read().decode('utf-8', 'replace')[:300].strip())
 				except (OSError, http.client.HTTPException):  # the body broke off: the status alone is the answer
-					detail = e.reason
+					detail = self._clean(str(e.reason))
 				return f'Agent(web_search=True): Browser Use web search at {self.url} answered HTTP {e.code}: {detail}'
 		except (OSError, http.client.HTTPException):  # BadStatusLine, IncompleteRead are not OSError
 			pass
