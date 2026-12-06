@@ -657,11 +657,16 @@ async def test_downloads_lists_a_cloud_browsers_finished_files(cloud, monkeypatc
 	log = tmp_path / '.browser-use' / 'downloads.jsonl'  # what the worker logs when the tab shows a JSON page
 	log.parent.mkdir(parents=True)
 	log.write_text('{"json_page": "https://api.test/data?q=1"}\n{"name": "data.json", "url": "https://api.test/data.json"}\n')
-	model, seen = script(('python', {'code': 'print(downloads())'}), ('finish', {'success': True, 'result': 'ok'}))
+	answer = '[Download the report](downloads/report.csv)'
+	finish = ('finish', {'success': True, 'result': answer})
+	model, seen = script(('python', {'code': 'print(downloads())'}), finish, finish)
 	agent = Agent('t', model, browser=Browser(), workspace=tmp_path)
 	result = await agent.run()
-	assert result.final_result() == 'ok', result.error
+	assert result.final_result() == answer, result.error
 	assert "[{'name': 'report.csv', 'size': 4}]" in str(seen[1][-1])
+	assert result.downloads == [tmp_path / 'downloads' / 'report.csv']
+	assert result.downloads[0].read_bytes() == b'data'
+	assert len(seen) == 2, seen[-1][-1]
 	prompt = SYSTEM_PROMPT + '\n'.join(i.instruction for i in agent._agent._instructions if isinstance(i.instruction, str))
 	assert 'downloads()' in prompt and 'downloadProgress' not in prompt
 
