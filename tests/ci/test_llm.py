@@ -913,6 +913,15 @@ def test_custom_base_url_is_plain_chat_completions():
 	assert agent.model_settings == {}  # no openai_reasoning_*, no max_tokens a small backend may reject
 
 
+def test_nvidia_nim_uses_openai_chat_completions():
+	"""NVIDIA's hosted and self-hosted NIM endpoints are OpenAI-compatible, not Responses API endpoints."""
+	base_url = 'https://integrate.api.nvidia.com/v1'
+	model, settings = resolve_model(ChatOpenAI('my-nim-model', api_key='test-key', base_url=base_url))
+	assert isinstance(model, OpenAIChatModel) and not isinstance(model, OpenAIResponsesModel)
+	assert settings == {}
+	assert str(model.client.base_url).rstrip('/') == base_url
+
+
 async def test_custom_base_url_runs_end_to_end(chat_server, tmp_path):
 	url, requests, _ = chat_server
 	model, settings = resolve_model(ChatOpenAI('my-vllm-model', api_key='x', base_url=url, temperature=0.3))
