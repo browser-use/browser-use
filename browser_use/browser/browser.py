@@ -703,6 +703,7 @@ class Browser:
 		self._download_records: list[dict] = []
 		self._download_lines: dict[Path, int] = {}  # downloads.jsonl -> lines already read
 		self._fetched: set[str] = set()  # remote paths of this cloud session already copied to a workspace
+		self._pending_download_names: set[str] = set()  # from the last successful cloud listing
 		self._lock = asyncio.Lock()  # one start or stop at a time: they never interleave
 		self._creating: concurrent.futures.Future | None = None  # the cloud POST, which outlives a cancelled start
 		self._create_deadline = 0.0  # monotonic time after which start() and stop() stop waiting for that POST
@@ -1363,6 +1364,7 @@ class Browser:
 			d = self._downloads_dir
 			files = sorted(p for p in d.iterdir() if p.is_file() and p.suffix != '.crdownload') if d and d.is_dir() else []
 			return [{'name': p.name, 'size': p.stat().st_size} for p in files]
+		pending: set[str] = set()
 		out, cursor = [], None
 		while self.id:
 			q = f'/browsers/{self.id}/downloads?limit=100' + (f'&cursor={cursor}' if cursor else '')
@@ -1370,9 +1372,12 @@ class Browser:
 			for f in page.get('files', []):
 				if (name := Path(f['path']).name) not in self.json_page_copies:
 					out.append({'name': name, 'size': f.get('size')})
+					if f['path'] not in self._fetched and name not in ('', '.', '..') and next(file_names(Path(), name)).name == name:
+						pending.add(name)
 			cursor = page.get('nextCursor')
 			if not page.get('hasMore') or not cursor:
 				break
+		self._pending_download_names = pending
 		return out
 
 	async def _fetch_downloads(

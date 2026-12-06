@@ -11,6 +11,7 @@ import re
 import tempfile
 import time
 import uuid
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
@@ -542,7 +543,6 @@ class Agent:
 					reattach=self.browser.reattach,
 					after_cell=self.browser.after_cell if self.browser.domains else None,
 					search=self._search,
-					downloads=self._list_downloads if self.browser.use_cloud or self._launched() else None,
 					rotate_proxy=self.browser.rotate_proxy
 					if self.browser.can_rotate_proxy() and self.browser.has_rotate_key()
 					else None,
@@ -555,6 +555,8 @@ class Agent:
 			session = Session(
 				repl=self._repl, timeout_s=timeout, max_steps=max_steps, vision=self.use_vision, rec=rec, **compacted
 			)
+			if self.browser.use_cloud or self._launched():
+				self._repl.downloads = partial(self._list_downloads, session.pending_downloads)
 			self._reports.stats = session.stats
 			phase = 'loop'
 			result = await run(
@@ -694,11 +696,17 @@ class Agent:
 		yours)."""
 		return self.browser.local and not self.browser._attached()
 
-	async def _list_downloads(self) -> list[dict]:
+	async def _list_downloads(self, pending_downloads: set[Path]) -> list[dict]:
 		"""downloads() in the REPL. A cloud browser's copies of JSON pages the tab displayed are left out, so the worker's
 		log so far is read first."""
 		self.browser.note_downloads(self.workspace / '.browser-use' / 'downloads.jsonl')
-		return await self.browser.list_downloads()
+		pending_downloads.clear()
+		self.browser._pending_download_names.clear()
+		files = await self.browser.list_downloads()
+		pending_downloads.update(
+			self.workspace / 'downloads' / f['name'] for f in files if f['name'] in self.browser._pending_download_names
+		)
+		return files
 
 	async def _shutdown(self) -> None:
 		"""Stop the REPL and the browser; a cloud browser's downloads land in workspace/downloads. The browser stops

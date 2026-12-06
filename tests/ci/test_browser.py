@@ -178,6 +178,26 @@ async def test_keep_alive_cloud_downloads_land_in_each_runs_workspace(cloud, mon
 	assert await browser.stop() == []
 
 
+async def test_cloud_download_from_an_earlier_workspace_still_needs_a_delivery_repair(cloud, monkeypatch, tmp_path):
+	import io
+
+	with_downloads(monkeypatch, [{'path': '/d/report.csv', 'url': 'u1'}])
+	monkeypatch.setattr(browser_mod.urllib.request, 'urlopen', lambda url, timeout=None, context=None: io.BytesIO(b'data'))
+	browser = Browser(keep_alive=True)
+	first = Agent('download', script('done')[0], browser=browser, workspace=tmp_path / 'first')
+	assert (await first.run()).downloads == [first.workspace / 'downloads' / 'report.csv']
+	await first.close()
+
+	model, seen = script(('python', {'code': 'print(downloads())'}), '[Report](downloads/report.csv)', 'No new file.')
+	second = Agent('report new downloads', model, browser=browser, workspace=tmp_path / 'second')
+	result = await second.run()
+	assert 'report.csv' in str(seen[1][-1])  # the cloud still lists this file
+	assert result.final_result() == 'No new file.' and not result.downloads
+	assert 'do not exist' in str(seen[2][-1])
+	await second.close()
+	await browser.stop()
+
+
 async def test_a_socket_path_too_long_for_the_os_names_the_path_before_anything_starts(cloud, monkeypatch, tmp_path):
 	"""M40: a long BH_HOME / XDG_CONFIG_HOME failed inside the daemon with "AF_UNIX path too long", naming no path; on
 	cloud it showed as "stopped remote browser"."""
@@ -669,6 +689,18 @@ async def test_downloads_lists_a_cloud_browsers_finished_files(cloud, monkeypatc
 	assert len(seen) == 2, seen[-1][-1]
 	prompt = SYSTEM_PROMPT + '\n'.join(i.instruction for i in agent._agent._instructions if isinstance(i.instruction, str))
 	assert 'downloads()' in prompt and 'downloadProgress' not in prompt
+
+
+async def test_custom_download_listing_does_not_promise_a_workspace_file(cloud, tmp_path):
+	class CustomBrowser(Browser):
+		async def list_downloads(self):
+			return [{'name': 'virtual.csv', 'size': 4}]
+
+	model, seen = script(('python', {'code': 'print(downloads())'}), '[Report](downloads/virtual.csv)', 'No local file.')
+	result = await Agent('report', model, browser=CustomBrowser(), workspace=tmp_path).run()
+	assert "'name': 'virtual.csv'" in str(seen[1][-1])
+	assert 'do not exist' in str(seen[2][-1])
+	assert result.final_result() == 'No local file.' and not result.downloads
 
 
 def test_the_upload_advice_never_tells_the_agent_to_make_the_file(cloud):
