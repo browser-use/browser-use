@@ -2,7 +2,7 @@
 name = "browser-use"
 description = "Browser agent on Pydantic AI: one persistent Python REPL on raw CDP, cloud or local Chrome"
 authors = [{ name = "Gregor Zunic" }]
-version = "1.0.11"
+version = "1.0.12rc1"
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.11,<4.0"
@@ -16,7 +16,7 @@ classifiers = [
     "Operating System :: OS Independent",
 ]
 dependencies = [
-    "browser-harness==0.1.14",
+    "browser-harness==0.1.16",
     "pydantic==2.14.3",
     "pydantic-ai-slim[openai,anthropic,google]==2.66.0",
     "google-genai==2.34.0",
