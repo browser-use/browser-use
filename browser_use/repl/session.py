@@ -127,6 +127,7 @@ def domain_matches(url: str, pattern: str) -> bool:
 		authority = authority.partition('/')[0]
 		ipv6_match: bool | None = None
 		if authority.startswith('['):
+			# Bracketed patterns are IPv6 literals (including scoped forms), never DNS or wildcard patterns.
 			end = authority.find(']')
 			if end < 0 or (tail := authority[end + 1 :]) and not tail.startswith(':'):
 				return False
