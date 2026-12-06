@@ -8,14 +8,14 @@ repos:
       - id: yesqa
 
   - repo: https://github.com/codespell-project/codespell
-    rev: v2.4.1
+    rev: v2.4.3
     hooks:
       - id: codespell # See pyproject.toml for args
         additional_dependencies:
           - tomli
 
   - repo: https://github.com/asottile/pyupgrade
-    rev: v3.20.0
+    rev: v3.22.0
     hooks:
       - id: pyupgrade
         args: [--py311-plus]
@@ -26,7 +26,7 @@ repos:
   #     - id: add-trailing-comma
 
   - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.12.10
+    rev: v0.17.6
     hooks:
       - id: ruff-check
         args: [ --fix ]
@@ -34,7 +34,7 @@ repos:
       # see pyproject.toml for more details on ruff config
 
   - repo: https://github.com/RobertCraigie/pyright-python
-    rev: v1.1.404
+    rev: v1.1.414
     hooks:
     - id: pyright
       pass_filenames: false  # check what [tool.pyright] includes
