@@ -225,11 +225,11 @@ def is_cloud_cdp(cdp_url: str | None) -> bool:
 
 def cloud_browser_id(cdp_url: str | None) -> str | None:
 	"""The cloud browser's id for the API fallback: the first label of a Browser Use cdp_url's host
-	(https://<id>.cdp.browser-use.com or its wss:// endpoint), else None."""
+	(https://<id>.cdp.browser-use.com, https://<id>.<zone>.cdp.browser-use.com or their wss:// endpoint), else None."""
 	if not is_cloud_cdp(cdp_url):
 		return None
 	host = (urllib.parse.urlparse(cdp_url or '').hostname or '').lower()
-	return host.split('.')[0] if host.endswith('.cdp.browser-use.com') and host.count('.') == 3 else None
+	return host.split('.')[0] if host.endswith('.cdp.browser-use.com') else None
 
 
 def _cloud(path: str, method: str = 'GET', body: dict | None = None, key: str | None = None) -> dict:
