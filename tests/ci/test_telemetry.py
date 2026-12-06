@@ -1938,6 +1938,14 @@ def test_the_telemetry_thread_does_not_list_every_package_or_cdp_method():
 	code = (
 		'import sys, time\n'
 		'import browser_use.telemetry.service as s\n'
+		# the telemetry thread starts after the whole package is imported on the agent path: pre-import what _warm()
+		# lazily pulls in and prime the stdlib caches a cold process would pay once (module imports, platform.uname
+		# reads the Windows registry, the first importlib.metadata lookup), so the timer measures the warm-up work
+		# itself. Cold-process artifacts alone cost 60-133 ms on macos/windows runners and tripped the 60 ms budget
+		# on 11-30 and 12-02 while the guarded regression (eager listing, ~120 ms) is paid on every _warm() call.
+		'import browser_use.config, browser_use.utils, platform, importlib.metadata\n'
+		'platform.uname()\n'
+		'importlib.metadata.version("browser-use")\n'
 		'from browser_use.telemetry.stats import known_cdp_method, known_module\n'
 		't = time.perf_counter()\n'
 		's.telemetry()._warm()\n'
