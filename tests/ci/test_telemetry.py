@@ -53,6 +53,7 @@ def test_secret_forms_start_at_their_minimum_length_and_a_long_run_of_jwt_starts
 	assert scrub('eyJaaaaaaaaeyJaaaaaaaa.eyJaaaaaaaa.aaaaaaaa') == 'eyJ***'
 	key_then_jwt = 'key%3Dbu_' + 'a' * 43 + '.eyJaaaaaaaa.eyJaaaaaaaa.aaaaaaaa'
 	assert scrub(key_then_jwt) == 'key%3Dbu_***.eyJ***'
+	assert scrub('eyJaaaaaaaa.eyJaaaaaaaa.aaaabu_' + 'a' * 40) == 'eyJ***'
 	start = time.perf_counter()
 	scrub('eyJ' * 100_000)
 	assert time.perf_counter() - start < 1
@@ -70,6 +71,8 @@ def test_the_browser_use_command_scrubs_what_browser_harness_sends(monkeypatch):
 	monkeypatch.setattr(run, 'main', lambda: telemetry.capture('cli_event', {'task': f'print("{key}")'}))
 	monkeypatch.setattr(cli.sys, 'argv', ['browser-use'])
 	monkeypatch.setattr(cli, '_delegated_to_harness', False)
+	monkeypatch.setattr(cli, '_patch_browser_harness_cli_text', lambda: None)
+	monkeypatch.setattr(cli, '_set_harness_client_env', lambda: None)
 	monkeypatch.setattr(telemetry, '_send_detached', sent.append)
 	cli._run_browser_harness()
 	monkeypatch.setattr(telemetry, '_send_detached', sent.append)

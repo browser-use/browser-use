@@ -33,17 +33,21 @@ _device_id: str | None = None
 
 def _scrub_text(text: str) -> str:
 	"""Replace each API key, CDP token, webhook secret and JWT in the text with its prefix and '***'."""
-	# The keys go first, because a key can stand inside the run that starts a JWT match.
-	text = SECRET_KEYS.sub(lambda m: (m[1] or m[2]) + '***', text)
-	out, last, pos = [], 0, 0
-	while '.eyJ' in text and (m := JWTS.search(text, pos)):
+	found = [(m.start(), m.end(), (m[1] or m[2]) + '***') for m in SECRET_KEYS.finditer(text)]
+	pos = 0 if '.eyJ' in text else len(text)
+	while m := JWTS.search(text, pos):
 		start = m[1].find('eyJ')
 		# A run without a JWT header can end directly before a JWT, so the search continues after the run.
-		if not 0 <= start <= len(m[1]) - 11:
-			pos = m.end(1)
-			continue
-		out.append(text[last : m.start() + start] + 'eyJ***')
-		last = pos = m.end()
+		is_jwt = 0 <= start <= len(m[1]) - 11
+		if is_jwt:
+			found.append((m.start() + start, m.end(), 'eyJ***'))
+		pos = m.end() if is_jwt else m.end(1)
+	out, last = [], 0
+	for start, end, mask in sorted(found):
+		# A key form inside a JWT belongs to the JWT, so the earlier mask covers both.
+		if start >= last:
+			out.append(text[last:start] + mask)
+		last = max(last, end)
 	return ''.join(out) + text[last:]
 
 
