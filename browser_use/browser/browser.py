@@ -1372,7 +1372,11 @@ class Browser:
 			for f in page.get('files', []):
 				if (name := Path(f['path']).name) not in self.json_page_copies:
 					out.append({'name': name, 'size': f.get('size')})
-					if f['path'] not in self._fetched and name not in ('', '.', '..') and next(file_names(Path(), name)).name == name:
+					if (
+						f['path'] not in self._fetched
+						and name not in ('', '.', '..')
+						and next(file_names(Path(), name)).name == name
+					):
 						pending.add(name)
 			cursor = page.get('nextCursor')
 			if not page.get('hasMore') or not cursor:
