@@ -700,12 +700,11 @@ class Agent:
 		"""downloads() in the REPL. A cloud browser's copies of JSON pages the tab displayed are left out, so the worker's
 		log so far is read first."""
 		self.browser.note_downloads(self.workspace / '.browser-use' / 'downloads.jsonl')
-		pending_downloads.clear()
 		self.browser._pending_download_names.clear()
 		files = await self.browser.list_downloads()
-		pending_downloads.update(
-			self.workspace / 'downloads' / f['name'] for f in files if f['name'] in self.browser._pending_download_names
-		)
+		confirmed = {self.workspace / 'downloads' / f['name'] for f in files if f['name'] in self.browser._pending_download_names}
+		pending_downloads.clear()
+		pending_downloads.update(confirmed)
 		return files
 
 	async def _shutdown(self) -> None:

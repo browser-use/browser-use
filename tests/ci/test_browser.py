@@ -662,28 +662,40 @@ async def test_the_cloud_browser_id_is_never_logged_whole_or_put_in_a_command_li
 		assert secret_id not in ' '.join(args) and env['BU_CLEANUP_BROWSER_ID'] == secret_id
 
 
-async def test_downloads_lists_a_cloud_browsers_finished_files(cloud, monkeypatch, tmp_path):
+@pytest.mark.parametrize('refresh_fails', [False, True])
+async def test_downloads_lists_a_cloud_browsers_finished_files(cloud, monkeypatch, tmp_path, refresh_fails):
 	"""Docs runs, 3 of 3 on a cloud browser: the model looked for the Browser.downloadProgress events the prompt promised,
 	drained them before they arrived, found downloads/ empty (cloud files are copied at the end) and clicked again
 	('sample (1).txt'). downloads() lists what the cloud API lists, without the cloud's copy of a JSON page the tab
 	displayed, and the prompt points to it instead of the events."""
 	import io
+	from itertools import count
 
 	from browser_use.agent.prompt import SYSTEM_PROMPT
 
 	files = [{'path': 'report.csv', 'size': 4, 'url': 'u1'}, {'path': 'data.json', 'size': 2, 'url': 'u2'}]
-	with_downloads(monkeypatch, files)
+	listings = count()
+
+	def fail_refresh():
+		if refresh_fails and next(listings) == 1:
+			raise TimeoutError('listing timed out')
+
+	with_downloads(monkeypatch, files, list_hook=fail_refresh)
 	monkeypatch.setattr(browser_mod.urllib.request, 'urlopen', lambda url, timeout=None, context=None: io.BytesIO(b'data'))
 	log = tmp_path / '.browser-use' / 'downloads.jsonl'  # what the worker logs when the tab shows a JSON page
 	log.parent.mkdir(parents=True)
 	log.write_text('{"json_page": "https://api.test/data?q=1"}\n{"name": "data.json", "url": "https://api.test/data.json"}\n')
 	answer = '[Download the report](downloads/report.csv)'
 	finish = ('finish', {'success': True, 'result': answer})
-	model, seen = script(('python', {'code': 'print(downloads())'}), finish, finish)
+	code = 'print(downloads())' + ('\nprint(downloads())' if refresh_fails else '')
+	model, seen = script(('python', {'code': code}), finish, finish)
 	agent = Agent('t', model, browser=Browser(), workspace=tmp_path)
 	result = await agent.run()
 	assert result.final_result() == answer, result.error
-	assert "[{'name': 'report.csv', 'size': 4}]" in str(seen[1][-1])
+	cell_output = seen[1][-1].parts[0].content[0]
+	assert "[{'name': 'report.csv', 'size': 4}]" in cell_output
+	if refresh_fails:
+		assert 'listing timed out' in cell_output
 	assert result.downloads == [tmp_path / 'downloads' / 'report.csv']
 	assert result.downloads[0].read_bytes() == b'data'
 	assert len(seen) == 2, seen[-1][-1]
