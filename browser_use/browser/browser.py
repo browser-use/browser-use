@@ -211,6 +211,25 @@ class _Default(str):
 
 
 US = _Default('us')
+PROXY_WAIT_S = 10.0  # rotate_proxy(): how long to wait for the new exit IP to show up
+# Our cloud browsers serve BrowserUse.setProxy over CDP (authorized by the CDP session, no API key), so a cdp_url cloud
+# browser gets rotate_proxy() without a key: CDP first, then the API when a key is set.
+CDP_ROTATE_SHIPPED = True
+
+
+def is_cloud_cdp(cdp_url: str | None) -> bool:
+	"""cdp_url points at a Browser Use cloud browser: its host is browser-use.com or a subdomain of it."""
+	host = (urllib.parse.urlparse(cdp_url or '').hostname or '').lower()
+	return host == 'browser-use.com' or host.endswith('.browser-use.com')
+
+
+def cloud_browser_id(cdp_url: str | None) -> str | None:
+	"""The cloud browser's id for the API fallback: the first label of a Browser Use cdp_url's host
+	(https://<id>.cdp.browser-use.com, https://<id>.<zone>.cdp.browser-use.com or their wss:// endpoint), else None."""
+	if not is_cloud_cdp(cdp_url):
+		return None
+	host = (urllib.parse.urlparse(cdp_url or '').hostname or '').lower()
+	return host.split('.')[0] if host.endswith('.cdp.browser-use.com') else None
 
 
 def _cloud(path: str, method: str = 'GET', body: dict | None = None, key: str | None = None) -> dict:
@@ -347,13 +366,23 @@ def _unreachable(cdp_url: str, cause: object) -> RuntimeError:
 	)
 
 
+def _owner() -> str:
+	"""The browser-harness owner (the tabs a caller drives) of this process's daemon requests and of the REPL worker:
+	browser-harness's own rule (BH_OWNER, else the host agent's session id, else 'default'). The worker gets it as
+	BH_OWNER (Browser._start_locked), since that session id is not passed to it: two owners, and the parent's sweep,
+	screenshots and remember_tab() saw another tab than the agent's."""
+	from browser_harness import _ipc as ipc
+
+	return ipc.owner()
+
+
 def _daemon_request(name: str, request: dict, timeout: float = 30) -> dict:
 	from browser_harness import _ipc as ipc
 
 	c, token = ipc.connect(name, timeout=5.0)
 	try:
 		c.settimeout(timeout)
-		return ipc.request(c, token, request)
+		return ipc.request(c, token, {'owner': _owner(), **request})
 	finally:
 		c.close()
 
@@ -414,7 +443,10 @@ def _name_daemon_files() -> None:
 
 	if os.environ.get('BH_RUNTIME_DIR') or os.environ.get('BH_TMP_DIR'):
 		os.environ['BH_RUNTIME_DIR_SHARED'] = os.environ['BH_TMP_DIR_SHARED'] = '1'
-		ipc.BH_RUNTIME_DIR_SHARED = ipc.BH_TMP_DIR_SHARED = True
+		# browser-harness 0.1.14 always uses per-name files and has no such flags; 0.1.13 reads them at import
+		for flag in ('BH_RUNTIME_DIR_SHARED', 'BH_TMP_DIR_SHARED'):
+			if hasattr(ipc, flag):
+				setattr(ipc, flag, True)
 
 
 def require_harness_dirs() -> None:
@@ -719,6 +751,7 @@ class Browser:
 						fd, self._tabs_file = tempfile.mkstemp(prefix='browser-use-tabs-')
 						os.close(fd)
 					env['BU_TABS_FILE'] = self._tabs_file
+			env['BH_OWNER'] = _owner()
 			self._env = env
 		elif self._local is not None and self._local.proc is not None and self._local.proc.poll() is not None:
 			await self._stop()  # the Chrome this Browser launched died (crash, OOM, kill): launch a new one
@@ -859,8 +892,9 @@ class Browser:
 			own = _daemon_request(self.name, {'meta': 'current_tab'}, timeout=5)
 			if own.get('targetId') in (None, self._agent_tab):
 				return
-			sid = _daemon_cdp(self.name, 'Target.attachToTarget', targetId=self._agent_tab, flatten=True)['sessionId']
-			_daemon_request(self.name, {'meta': 'set_session', 'session_id': sid, 'target_id': self._agent_tab})
+			r = _daemon_request(self.name, {'meta': 'switch_tab', 'target_id': self._agent_tab}, timeout=10)
+			if 'error' in r:  # tab-closed, tab-taken: the run starts in the daemon's own tab
+				raise RuntimeError(r['error'])
 			if own.get('url') == 'about:blank':
 				_daemon_cdp(self.name, 'Target.closeTarget', targetId=own['targetId'])
 				# Chrome closes it after it answers: the run's first list_tabs() still showed it (busy machine)
@@ -1250,6 +1284,76 @@ class Browser:
 		seen, self._download_lines[log] = self._download_lines.get(log, 0), len(lines)
 		self._download_records += download_records(lines[seen:])
 		self.json_page_copies |= json_page_copies(self._download_records)
+
+	@property
+	def cloud_id(self) -> str | None:
+		"""The Browser Use cloud browser this Browser drives: the one it created, or the one its cdp_url points at."""
+		return self.id if self.use_cloud else cloud_browser_id(self.cdp_url)
+
+	def can_rotate_proxy(self) -> bool:
+		"""rotate_proxy() works here: a Browser Use cloud browser (BrowserUse.setProxy over CDP needs no key; without
+		CDP_ROTATE_SHIPPED it needs an API key). Browser() (cloud) qualifies before it starts: the Agent builds its prompt
+		before the browser has an id."""
+		if self.use_cloud:
+			return True
+		if not is_cloud_cdp(self.cdp_url):
+			return False
+		return CDP_ROTATE_SHIPPED or (self.has_rotate_key() and bool(self.cloud_id))
+
+	def has_rotate_key(self) -> bool:
+		"""An API key for the REST path of rotate_proxy() (Browser() always has one)."""
+		if self.use_cloud:
+			return True
+		return self._own_key() or bool(self._llm_key)
+
+	def _own_key(self) -> bool:
+		"""BROWSER_USE_API_KEY or a stored login key, looked up without recording a missing-key auth event (a cdp_url
+		cloud browser rotates over CDP without any key)."""
+		from browser_use.auth import _stored_api_key
+
+		if (os.environ.get('BROWSER_USE_API_KEY') or '').strip():
+			return True
+		try:
+			return bool(_stored_api_key('Browser Use Cloud', 'cloud_browser'))
+		except Exception:  # - no stored key
+			return False
+
+	async def rotate_proxy(self, country: str | None = None) -> dict:
+		"""Give the same live cloud browser a new proxy exit IP (in country, an ISO code like 'de', if given). Tabs,
+		cookies and logins stay. Waits until the cloud reports the new IP, then returns {'mode', 'country', 'exitIp'}.
+		Calls PATCH /browsers/{id}/proxy (docs.browser-use.com/cloud/api-v4/browsers/update-browser-proxy)."""
+		browser_id = self.cloud_id
+		if not browser_id:
+			raise RuntimeError(
+				'rotate_proxy() over the API needs the cloud browser id: a Browser(), or a cdp_url like '
+				'https://<id>.cdp.browser-use.com (the CDP path needs neither)'
+			)
+		if country is not None and not (isinstance(country, str) and re.fullmatch(r'[A-Za-z]{2}', country.strip())):
+			raise ValueError(f'country must be a 2-letter code like "us" or "de", not {country!r}')
+		# the key this Browser's own calls use; a cdp_url browser falls back to the model's gateway key when it has no other
+		key = self._cloud_key if self.use_cloud else ((self._llm_key,) if self._llm_key and not self._own_key() else ())
+		path = f'/browsers/{browser_id}/proxy'
+		before = await asyncio.to_thread(_cloud, path, 'GET', None, *key)
+		body: dict = {'rotate': True, **({'country': country.strip().lower()} if country else {})}
+		try:
+			after = await asyncio.to_thread(_cloud, path, 'PATCH', body, *key)
+		except RuntimeError as e:
+			if ' 409' in str(e):
+				raise RuntimeError(
+					"rotate_proxy(): this browser's proxy cannot be changed here (409). A browser that a Browser Use Cloud "
+					'agent session runs rotates its own proxy, and a stopped browser has none. '
+					f'Cloud said: {e}'
+				) from None
+			raise
+		deadline = time.monotonic() + PROXY_WAIT_S
+		while not after.get('exitIp') or after.get('exitIp') == before.get('exitIp'):
+			if time.monotonic() > deadline:
+				raise RuntimeError(
+					f'rotate_proxy(): the cloud reported no new exit IP within {PROXY_WAIT_S:g}s; the old one may still be in use'
+				)
+			await asyncio.sleep(0.5)
+			after = await asyncio.to_thread(_cloud, path, 'GET', None, *key)
+		return {k: after.get(k) for k in ('mode', 'country', 'exitIp')}
 
 	async def list_downloads(self) -> list[dict]:
 		"""The files the browser finished downloading so far, [{'name', 'size'}]: the REPL's downloads(). A cloud browser:
