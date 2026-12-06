@@ -1,6 +1,7 @@
 """Agent(web_search=...): search() in the REPL, answered by the parent against a fake /api/v4/search. No browser."""
 
 import json
+import socket
 import threading
 import time
 from dataclasses import replace
@@ -120,19 +121,8 @@ def test_error_text_never_carries_the_key(endpoint):
 	assert KEY not in str(e.value) and '<api key>' in str(e.value)
 
 
-@pytest.mark.parametrize(
-	('raw', 'expected'),
-	[
-		(b'garbage, not HTTP\r\n\r\n', None),  # http.client.BadStatusLine: not an OSError, escaped Agent.run()
-		(  # a 401 whose body breaks off: IncompleteRead from e.read() escaped the except block
-			b'HTTP/1.1 401 Unauthorized\r\nContent-Length: 100\r\n\r\nshort',
-			'answered HTTP 401: Unauthorized',
-		),
-	],
-)
-def test_preflight_never_raises_on_a_broken_response(raw, expected):
-	import socket
-
+def broken_response_server(raw: bytes):
+	"""A one-shot HTTP server on 127.0.0.1 that answers the next request with raw and closes the write side."""
 	server = socket.create_server(('127.0.0.1', 0))
 
 	def answer():
@@ -151,11 +141,50 @@ def test_preflight_never_raises_on_a_broken_response(raw, expected):
 				pass
 
 	threading.Thread(target=answer, daemon=True).start()
+	return server
+
+
+@pytest.mark.parametrize(
+	('raw', 'expected'),
+	[
+		(b'garbage, not HTTP\r\n\r\n', None),  # http.client.BadStatusLine: not an OSError, escaped Agent.run()
+		(  # a 401 whose body breaks off: IncompleteRead from e.read() escaped the except block
+			b'HTTP/1.1 401 Unauthorized\r\nContent-Length: 100\r\n\r\nshort',
+			'answered HTTP 401: Unauthorized',
+		),
+	],
+)
+def test_preflight_never_raises_on_a_broken_response(raw, expected):
+	server = broken_response_server(raw)
 	try:
 		line = WebSearch(KEY, f'http://127.0.0.1:{server.getsockname()[1]}/api/v4/search').preflight()
 	finally:
 		server.close()
 	assert line is None if expected is None else (line and line.endswith(expected)), line
+
+
+@pytest.mark.parametrize(
+	('raw', 'message'),
+	[
+		(  # a 401 whose body breaks off: IncompleteRead from e.read() escaped search()
+			b'HTTP/1.1 401 Unauthorized\r\nContent-Length: 100\r\n\r\nshort',
+			r'^Search failed: HTTP 401: Unauthorized$',
+		),
+		(  # a 200 that stops mid-body: the search may already be billed, and the read error said nothing useful
+			b'HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nshort',
+			r'^Search failed: IncompleteRead',
+		),
+	],
+)
+def test_search_reports_a_body_that_breaks_off(raw, message):
+	server = broken_response_server(raw)
+	search = WebSearch(KEY, f'http://127.0.0.1:{server.getsockname()[1]}/api/v4/search')
+	try:
+		with pytest.raises(SearchError, match=message):
+			search('q')
+	finally:
+		server.close()
+	assert search.charges == []  # a response no one could read is not counted as charged
 
 
 async def test_repl_search_is_answered_by_the_parent(endpoint, tmp_path, monkeypatch):
