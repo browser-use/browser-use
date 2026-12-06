@@ -170,24 +170,23 @@ TASK_WORDS = 5  # and so is each run of this many of its words in a row, quoted 
 MIN_TYPED = 4  # typed text this long or longer is sent as <typed>
 MAX_TYPED = 65536  # characters of one typed text kept to scrub it (a long message the agent wrote, 4096 cut its end)
 ENV_SECRET = re.compile(r'(?i)(?:key|token|secret|password|passwd|credentials?)$')
-# The JWT part starts at the start of a run of token characters, so its match time stays linear.
-SECRETS = re.compile(
-	r'(bu_|bucdp_)[A-Za-z0-9_-]{33,}|(whsec_)[A-Za-z0-9+/=_%-]{32,}'
-	r'|(?<![A-Za-z0-9_-])([A-Za-z0-9_-]{11,})\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}'
-)
+SECRET_KEYS = re.compile(r'(bu_|bucdp_)[A-Za-z0-9_-]{33,}|(whsec_)[A-Za-z0-9+/=_%-]{32,}')
+# The JWT form starts at the start of a run of token characters, so its match time stays linear.
+JWTS = re.compile(r'(?<![A-Za-z0-9_-])([A-Za-z0-9_-]{11,})\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}')
 
 
 def _scrub_text(text: str) -> str:
 	"""Replace each API key, CDP token, webhook secret and JWT in the text with its prefix and '***'."""
+	# The keys go first, because a key can stand inside the run that starts a JWT match.
+	text = SECRET_KEYS.sub(lambda m: (m[1] or m[2]) + '***', text)
 	out, last, pos = [], 0, 0
-	while m := SECRETS.search(text, pos):
-		run = m[3]
-		start = run.find('eyJ') if run is not None else 0
+	while '.eyJ' in text and (m := JWTS.search(text, pos)):
+		start = m[1].find('eyJ')
 		# A run without a JWT header can end directly before a JWT, so the search continues after the run.
-		if run is not None and not 0 <= start <= len(run) - 11:
-			pos = m.start() + len(run)
+		if not 0 <= start <= len(m[1]) - 11:
+			pos = m.end(1)
 			continue
-		out.append(text[last : m.start() + start] + (m[1] or m[2] or 'eyJ') + '***')
+		out.append(text[last : m.start() + start] + 'eyJ***')
 		last = pos = m.end()
 	return ''.join(out) + text[last:]
 
