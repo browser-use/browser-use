@@ -2644,3 +2644,113 @@ def test_masked_key_scrub_stays_linear_on_runs_of_key_prefixes():
 	for text in ('sk-' * 12000, 'AIza-' * 7000, 'sk-.' * 9000):
 		scrub(text, [], 500)
 	assert time.perf_counter() - start < 5
+
+
+def test_runtime_disable_drops_queued_non_consent_events_at_exit(posthog, monkeypatch):
+	"""Issue #6542: disabling ANONYMIZED_TELEMETRY mid-process must drop queued non-consent jobs in _at_exit(),
+	while still allowing explicit consent jobs (e.g. feedback)."""
+	import tempfile
+
+	import browser_use.telemetry.service as service
+	from browser_use.telemetry.service import Job
+
+	monkeypatch.setenv('ANONYMIZED_TELEMETRY', 'true')
+	spawned: list[list[str]] = []
+	monkeypatch.setattr(service.subprocess, 'Popen', lambda *a, **k: spawned.append(a[0]))
+	t = posthog.telemetry
+	monkeypatch.setattr(t, '_loop', lambda: None)  # keep jobs queued in _pending
+
+	# Queue a normal (consent=False) job with an inflight marker and a consent=True job, then disable telemetry mid-process.
+	run_id = uuid.uuid4().hex
+	t.run_started(run_id, lambda: {'source': 'test'}, lambda: {'steps': 1})
+	t._mark(run_id)
+	assert t._marker(run_id).exists()
+	t.capture_run(Job('agent_event', lambda steps, keys: {'enabled_at_build': t.enabled}, run_id=run_id))
+	consent_job = Job('feedback', lambda steps, keys: {'message': 'keep me'}, consent=True)
+	t.capture_run(consent_job)
+	assert run_id in t._pending
+	assert consent_job.run_id in t._pending
+
+	before_tmp = set(Path(tempfile.gettempdir()).glob('browser-use-*'))
+	monkeypatch.setenv('ANONYMIZED_TELEMETRY', 'false')
+	assert t.enabled is False
+
+	try:
+		t._at_exit()
+
+		assert len(spawned) == 1
+		handed_files = [arg for arg in spawned[0] if arg.startswith('!')]
+		assert len(handed_files) == 1
+		assert consent_job.run_id in handed_files[0]
+		assert not t._pending
+		assert not t._marker(run_id).exists()
+	finally:
+		for path in Path(tempfile.gettempdir()).glob('browser-use-*'):
+			if path not in before_tmp:
+				path.unlink(missing_ok=True)
+	assert set(Path(tempfile.gettempdir()).glob('browser-use-*')) == before_tmp
+
+
+def test_runtime_disable_drops_queued_non_consent_events_in_send(posthog, monkeypatch):
+	"""Issue #6542: _send() must re-check self.enabled or job.consent before posting and before retrying."""
+	import browser_use.telemetry.service as service
+	from browser_use.telemetry.service import Job
+
+	monkeypatch.setenv('ANONYMIZED_TELEMETRY', 'true')
+	t = posthog.telemetry
+	posts: list[bytes] = []
+
+	def fake_post(data: bytes, timeout: float = service.SEND_TIMEOUT_S) -> bool:
+		posts.append(data)
+		# Disable telemetry during the first failed POST so the retry must be skipped.
+		monkeypatch.setenv('ANONYMIZED_TELEMETRY', 'false')
+		return False
+
+	monkeypatch.setattr(t, '_post', fake_post)
+	monkeypatch.setattr(service.time, 'sleep', lambda _s: None)
+
+	# Case 1: disabled before _send() starts -> 0 posts, no outbox file, _pending cleared.
+	monkeypatch.setenv('ANONYMIZED_TELEMETRY', 'false')
+	job1 = Job('agent_event', lambda steps, keys: {'case': 1})
+	t._pending[job1.run_id] = job1
+	t._send(job1)
+	assert posts == []
+	assert job1.run_id not in t._pending
+	assert t.send_failures == 0
+	assert not [p for p in posthog.config.rglob('*.gz')]
+
+	# Case 2: disabled during _event(job) construction -> 0 posts, send_failures unchanged, no outbox file.
+	monkeypatch.setenv('ANONYMIZED_TELEMETRY', 'true')
+
+	def disable_during_build(_steps, _keys):
+		monkeypatch.setenv('ANONYMIZED_TELEMETRY', 'false')
+		return {'case': 2}
+
+	job2 = Job('agent_event', disable_during_build)
+	t._pending[job2.run_id] = job2
+	t._send(job2)
+	assert posts == []
+	assert job2.run_id not in t._pending
+	assert t.send_failures == 0
+	assert not [p for p in posthog.config.rglob('*.gz')]
+
+	# Case 3: enabled on first attempt, fails, then disabled during first POST -> only 1 post, no retry, send_failures unchanged, no outbox file.
+	monkeypatch.setenv('ANONYMIZED_TELEMETRY', 'true')
+	job3 = Job('agent_event', lambda steps, keys: {'case': 3})
+	t._pending[job3.run_id] = job3
+	t._send(job3)
+	assert len(posts) == 1
+	assert job3.run_id not in t._pending
+	assert t.send_failures == 0
+	assert not [p for p in posthog.config.rglob('*.gz')]
+
+	# Case 4: consent=True remains sendable/retried while telemetry is disabled (and still stays out of persistent outbox).
+	monkeypatch.setenv('ANONYMIZED_TELEMETRY', 'false')
+	posts.clear()
+	consent_job = Job('feedback', lambda steps, keys: {'case': 4}, consent=True)
+	t._pending[consent_job.run_id] = consent_job
+	t._send(consent_job)
+	assert len(posts) == 2
+	assert consent_job.run_id not in t._pending
+	assert t.send_failures == 1
+	assert not [p for p in posthog.config.rglob('*.gz')]
