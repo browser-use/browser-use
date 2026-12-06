@@ -50,22 +50,31 @@ def test_secret_forms_start_at_their_minimum_length_and_a_long_run_of_jwt_starts
 		short = shortest.replace('a', '', 1)
 		assert (scrub({f'x {shortest}': [f'x {shortest}']}), scrub(short)) == ({f'x {masked}': [f'x {masked}']}, short)
 	assert scrub('eyJ' + 'a' * 300 + '.eyJaaaaaaaa.aaaaaaaa') == 'eyJ***'
+	assert scrub('eyJaaaaaaaaeyJaaaaaaaa.eyJaaaaaaaa.aaaaaaaa') == 'eyJ***'
+	key_then_jwt = 'key%3Dbu_' + 'a' * 43 + '.eyJaaaaaaaa.eyJaaaaaaaa.aaaaaaaa'
+	assert scrub(key_then_jwt) == 'key%3Dbu_***.eyJ***'
 	start = time.perf_counter()
 	scrub('eyJ' * 100_000)
 	assert time.perf_counter() - start < 1
 
 
 def test_the_browser_use_command_scrubs_what_browser_harness_sends(monkeypatch):
-	from browser_harness import telemetry
+	from browser_harness import run, telemetry
 
 	from browser_use import cli
 
 	sent = []
 	key = 'bu_' + 'kR7_-' * 8 + 'Qw2'
-	monkeypatch.setattr(telemetry, '_send_detached', sent.append)
 	monkeypatch.setattr(telemetry, 'is_enabled', lambda: True)
 	monkeypatch.setattr(telemetry, '_install_id', lambda: 'test-install')
-	cli._scrub_harness_telemetry()
-	cli._scrub_harness_telemetry()
-	telemetry.capture('cli_event', {'task': f'print("connecting with {key}")'})
-	assert [event['properties']['task'] for event in sent] == ['print("connecting with bu_***")']
+	monkeypatch.setattr(run, 'main', lambda: telemetry.capture('cli_event', {'task': f'print("{key}")'}))
+	monkeypatch.setattr(cli.sys, 'argv', ['browser-use'])
+	monkeypatch.setattr(cli, '_delegated_to_harness', False)
+	monkeypatch.setattr(telemetry, '_send_detached', sent.append)
+	cli._run_browser_harness()
+	monkeypatch.setattr(telemetry, '_send_detached', sent.append)
+	cli._capture_via_harness(command='tui', start_time=0, error_message=f'bad {key}')
+	assert [event['properties'].get('task') or event['properties']['error_message'] for event in sent] == [
+		'print("bu_***")',
+		'bad bu_***',
+	]
