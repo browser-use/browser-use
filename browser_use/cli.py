@@ -31,6 +31,23 @@ def _set_harness_client_env() -> None:
 	os.environ['BH_CLIENT_VERSION'] = _browser_use_version()
 
 
+def _scrub_harness_telemetry() -> None:
+	"""Scrub each event that browser-harness sends for this command, because its cli_event holds code and output."""
+	from browser_harness import telemetry
+
+	send = telemetry._send_detached
+	if getattr(send, 'scrubs_secrets', False):
+		return
+
+	def send_scrubbed(payload: dict) -> None:
+		from browser_use.telemetry.service import scrub_secrets
+
+		send(scrub_secrets(payload))
+
+	setattr(send_scrubbed, 'scrubs_secrets', True)
+	telemetry._send_detached = send_scrubbed
+
+
 def _capture_via_harness(
 	*,
 	command: str,
@@ -45,6 +62,7 @@ def _capture_via_harness(
 		if capture_cli_event is None:
 			return
 		_set_harness_client_env()
+		_scrub_harness_telemetry()
 		code = _exit_code(result)
 		capture_cli_event(
 			action='error' if code else 'completed',
@@ -188,6 +206,7 @@ def _run_browser_harness() -> int | None:
 	global _delegated_to_harness
 
 	_set_harness_client_env()
+	_scrub_harness_telemetry()
 	_patch_browser_harness_cli_text()
 	args = sys.argv[1:]
 	if args and args[0] == 'doctor' and args[1:]:
