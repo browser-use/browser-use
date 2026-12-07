@@ -249,9 +249,7 @@ async def test_a_change_inside_a_same_origin_iframe_is_reported(repl, site):
 
 
 async def test_the_probe_leaves_nothing_that_page_scripts_can_see(repl, site):
-	"""Audit of the cloud browser, 2026-12-05: the probe ran in the page's own world, so after the first look every
-	page carried window.__buObs, __buLast, __buN, __buDoc and document.__buWatched. A site needed one line,
-	`'__buObs' in window`, to recognise the agent. The probe still reports a change in the page and in its iframe."""
+	"""The probe ran in the page's own world, so `'__buObs' in window` told a site that the agent was there."""
 	seen = """js("JSON.stringify([Object.keys(window).filter(k => k.startsWith('__bu')), document.__buWatched === true,"""
 	seen += """ window.frames[0].document.__buWatched === true])")"""
 	await cell(repl, f"a = new_tab('{site}/picker'); s = bu.state()" + IDOF)
