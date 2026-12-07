@@ -59,6 +59,8 @@ PAGES = {
 	'/nbsp': '<title>Nbsp</title><p>US&nbsp;$12.99 for 5&#x202F;nights</p><button>Pay&nbsp;now</button>'
 	'<table><tr><td>A</td><td>&nbsp;</td><td>B</td></tr></table><a href="#">&nbsp;</a>',
 	# jqueryui.com/datepicker: the calendar lives in a same-origin iframe; each click there changes only the iframe.
+	# Six frames give the new renderer enough execution contexts to reuse the context id of the page before it.
+	'/frames': '<title>Frames</title>' + '<iframe src="/inner"></iframe>' * 6,
 	'/picker': '<title>Picker</title><h1>Demo</h1><iframe src="/month" style="border:0;height:200px"></iframe>',
 	'/month': """<title>Month</title><p id=m>November</p>
 <button onclick="document.getElementById('m').textContent = 'December'">Next month</button><button>Idle</button>""",
@@ -267,6 +269,23 @@ async def test_the_probe_leaves_nothing_that_page_scripts_can_see(repl, site):
 	assert err is None and re.match(r'\[ok\] click \[\d+\] button "Next month" -> page changed\n', out), out
 	out, err = await cell(repl, f"switch_tab(a); bu.click(idof('Next month')); bu.click(idof('Idle')); print({seen})")
 	assert err is None and '-> page changed\n' in out and '-> no change\n' in out and '[[],false,false]' in out, out
+	# A navigation to another site during the probe setup must not put the probe into a world of the new page.
+	race = f"""real, armed = bu.cdp, [True]
+def racing(method, session_id=None, **params):
+    if armed and method == 'Runtime.evaluate' and 'contextId' in params:
+        armed.clear()
+        goto_url('{site.replace('127.0.0.1', 'localhost')}/frames')
+        wait_for_load()
+    return real(method, session_id, **params)
+bu.cdp, bu._probe_fn = racing, None
+try:
+    bu._probe()
+except RuntimeError:
+    pass
+bu.cdp = real
+print(js("JSON.stringify([window, ...Array.from(frames)].flatMap(w => Object.keys(w)).filter(k => k.startsWith('__bu')))"))"""
+	out, err = await cell(repl, race)
+	assert err is None and out.strip() == '[]', out
 
 
 async def test_a_failed_navigation_names_the_net_error(repl, site):

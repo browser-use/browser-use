@@ -422,7 +422,7 @@ class AxHelpers:
 		frame = self.cdp('Page.getFrameTree')['frameTree']['frame']['id']
 		world = self.cdp('Page.createIsolatedWorld', frameId=frame, worldName=PROBE_WORLD)['executionContextId']
 		fn = self.cdp('Runtime.evaluate', expression=f'({PROBE_JS})', contextId=world)['result']['objectId']
-		# A navigation since the first call can give the context id to another world, and Chrome then returns a new id here.
+		# After a navigation the context id can name another world, and Chrome then returns a new id here.
 		if self.cdp('Page.createIsolatedWorld', frameId=frame, worldName=PROBE_WORLD)['executionContextId'] != world:
 			raise RuntimeError('Execution context was destroyed: the page navigated during the probe setup')
 		self._probe_fn = fn
@@ -430,6 +430,7 @@ class AxHelpers:
 
 	def _call_probe(self) -> dict:
 		"""A stale object id fails, because Chrome resolves it only in the world that made it."""
+		# Runtime.callFunctionOn has no timeout parameter, and the probe is one short synchronous function.
 		return self._value(
 			self.cdp(
 				'Runtime.callFunctionOn',
