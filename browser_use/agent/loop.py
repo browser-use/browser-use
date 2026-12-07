@@ -138,6 +138,42 @@ def _unescape_destination(dest: str) -> str:
 	return _ESCAPED_PUNCTUATION.sub(r'\1', dest)
 
 
+def _link_close_paren(text: str, i: int) -> int:
+	"""Index of the link's closing `)` at/after `i`, or -1 when the link is unterminated. One optional title between
+	the destination and the paren is parsed, not scanned through: `"…"` / `'…'` / `(…)` with \\-escapes, plus the
+	JSON-escaped `\\"…\\"` form structured output renders — a `)` inside a title never closes the link, so title text
+	is never re-scanned as another link."""
+	n = len(text)
+	while i < n and text[i] in ' \t\n':
+		i += 1
+	if i < n and text[i] in '"\'':
+		quote, j = text[i], i + 1
+		while j < n and text[j] != quote:
+			j += 2 if text[j] == '\\' and j + 1 < n else 1
+		if j >= n:
+			return -1
+		i = j + 1
+	elif i < n and text[i] == '(':
+		j = i + 1
+		while j < n and text[j] != ')':
+			j += 2 if text[j] == '\\' and j + 1 < n else 1
+		if j >= n:
+			return -1
+		i = j + 1
+	elif i + 1 < n and text[i] == '\\' and text[i + 1] == '"':
+		j = i + 2
+		while j < n and not (text[j] == '\\' and j + 1 < n and text[j + 1] == '"'):
+			j += 2 if text[j] == '\\' and j + 1 < n else 1
+		if j >= n:
+			return -1
+		i = j + 2
+	while i < n and text[i] in ' \t\n':
+		i += 1
+	if i < n and text[i] == ')':
+		return i
+	return text.find(')', i)  # junk between the destination/title and the paren: the pre-title behaviour
+
+
 def _markdown_targets(text: str) -> list[str]:
 	"""Destinations of CommonMark inline links in `text`: `<angle targets>` (spaces allowed, `\\>` does not close),
 	plain targets with balanced (…) groups to any depth (`missing(group(1)).csv`), an optional "title" / 'title' —
@@ -164,7 +200,7 @@ def _markdown_targets(text: str) -> list[str]:
 					break
 				chars.append(text[j])
 				j += 1
-			close = text.find(')', j + 1) if closed_angle else -1  # an optional title may follow
+			close = _link_close_paren(text, j + 1) if closed_angle else -1  # an optional title may follow
 			if close >= 0:
 				i = close + 1
 				raw = ''.join(chars)
@@ -182,7 +218,7 @@ def _markdown_targets(text: str) -> list[str]:
 					depth -= 1
 					dest.append(ch)
 				elif ch.isspace() and depth == 0:  # destination ended; skip an optional title
-					close = text.find(')', i)
+					close = _link_close_paren(text, i)
 					if close >= 0:
 						closed = True
 						i = close

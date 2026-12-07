@@ -1334,3 +1334,16 @@ def test_commonmark_destination_edge_cases():
 	assert loop._file_refs('Wrote [data](<a.csv> no closing paren') == []
 	assert loop._file_refs('Empty [x]() stays silent') == []
 	assert loop._file_refs('Windows [p](C:\\Users\\x.csv) keeps the backslashes') == ['C:\\Users\\x.csv']
+
+
+def test_a_paren_inside_a_link_title_does_not_close_the_link():
+	"""A `)` inside a quoted title is not the link's closing paren: the title is parsed, so Markdown-looking text
+	inside it is never re-scanned as another link and never triggers a false missing-file repair."""
+	assert loop._file_refs('Wrote [data](missing.csv "a ) b")') == ['missing.csv']
+	assert loop._file_refs('Wrote [data](<missing.csv> "a ) b")') == ['missing.csv']
+	assert loop._file_refs("Wrote [data](missing.csv 'a ) b')") == ['missing.csv']
+	assert loop._file_refs('Wrote [data](missing.csv "see ](evil.csv) here")') == ['missing.csv']
+	assert loop._file_refs('Wrote [data](<missing.csv> "see ](evil.csv) here")') == ['missing.csv']
+	assert loop._file_refs('Wrote [data](missing.csv \\"see ](evil.csv) here\\")') == ['missing.csv']
+	# a paren title ends at its first `)`; junk between the title and the paren keeps the lenient pre-title behaviour
+	assert loop._file_refs('Wrote [data](missing.csv (a ) b)') == ['missing.csv']
