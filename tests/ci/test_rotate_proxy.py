@@ -259,3 +259,33 @@ async def test_rotate_proxy_fails_when_the_exit_ip_never_changes_and_keeps_503_a
 	with pytest.raises(RuntimeError) as e:
 		await b.rotate_proxy()
 	assert '409' not in str(e.value) and '503' in str(e.value)
+
+
+@pytest.mark.parametrize(
+	('own_key', 'model_key', 'sent'),
+	[
+		('fake-own-key', 'fake-gateway-key', ()),  # the own key wins (_cloud looks it up itself)
+		('fake-own-key', None, ()),
+		(None, 'fake-gateway-key', ('fake-gateway-key',)),  # no own key: the gateway model's key
+		(None, None, ()),
+	],
+)
+async def test_a_cdp_url_browser_rotates_with_its_own_key_before_the_gateway_models_key(monkeypatch, own_key, model_key, sent):
+	import browser_use.auth as auth
+
+	keys = []
+	ips = iter(['1.1.1.1', '2.2.2.2', '2.2.2.2'])
+
+	def fake_cloud(path, method='GET', body=None, *key):
+		keys.append(key)
+		return {'mode': 'managed', 'country': 'us', 'exitIp': next(ips)}
+
+	monkeypatch.setattr(browser_mod, '_cloud', fake_cloud)
+	monkeypatch.setattr(auth, '_stored_api_key', lambda *a, **k: None)
+	monkeypatch.delenv('BROWSER_USE_API_KEY', raising=False)
+	if own_key:
+		monkeypatch.setenv('BROWSER_USE_API_KEY', own_key)
+	b = Browser(cdp_url=f'https://{ID}.cdp.browser-use.com')
+	b._llm_key = model_key
+	await b.rotate_proxy()
+	assert keys and set(keys) == {sent}
