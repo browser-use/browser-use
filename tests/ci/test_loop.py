@@ -912,7 +912,25 @@ async def test_a_browser_that_cannot_be_reattached_ends_the_cells(tmp_path):
 	assert (result.status, result.output) == ('completed', '[1]'), result.error
 	assert 'Finish with what you have' in str(seen[1][-1]) and DELIVER_NOW in str(seen[1][-1])
 	assert NOT_RUN in str(seen[2][-1]) and not (tmp_path / 'hijack.txt').exists()
-	assert session.budget_hit == 'browser_gone'
+	assert session.budget_hit == result.budget_hit == 'browser_gone'
+	assert session.finalizing and result.finish_via == 'finish_from_repl'
+
+
+async def test_browser_gone_and_finish_in_same_response_is_not_forced_delivery(tmp_path):
+	class BrowserGoneRepl(FakeRepl):
+		async def call(self, op, code, timeout):
+			assert op == 'exec'
+			return {'output': '', 'error': 'Browser is gone', 'images': [], 'browser_gone': True}
+
+	model, seen = script(
+		[('python', {'code': 'page_info()'}), ('finish', {'result': 'partial answer', 'success': False})],
+	)
+	session = Session(repl=BrowserGoneRepl(tmp_path))
+	result = await run(build_agent(model), 'task', session, 'function:x')
+	assert (len(seen), result.status, result.output, result.success) == (1, 'completed', 'partial answer', False)
+	assert session.budget_hit == 'browser_gone' and not session.finalizing
+	assert result.budget_hit is None
+	assert result.finish_via == 'finish'
 
 
 async def test_unknown_tool_names_are_retried_without_ending_the_run(tmp_path):
