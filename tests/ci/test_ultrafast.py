@@ -60,7 +60,7 @@ PAGES = {
 	'<table><tr><td>A</td><td>&nbsp;</td><td>B</td></tr></table><a href="#">&nbsp;</a>',
 	# jqueryui.com/datepicker: the calendar lives in a same-origin iframe; each click there changes only the iframe.
 	# Six frames give the new renderer enough execution contexts to reuse the context id of the page before it.
-	'/frames': '<title>Frames</title>' + '<iframe src="/inner"></iframe>' * 6,
+	'/six-frames': '<title>Six frames</title>' + '<iframe src="/inner"></iframe>' * 6,
 	'/picker': '<title>Picker</title><h1>Demo</h1><iframe src="/month" style="border:0;height:200px"></iframe>',
 	'/month': """<title>Month</title><p id=m>November</p>
 <button onclick="document.getElementById('m').textContent = 'December'">Next month</button><button>Idle</button>""",
@@ -274,7 +274,7 @@ async def test_the_probe_leaves_nothing_that_page_scripts_can_see(repl, site):
 def racing(method, session_id=None, **params):
     if armed and method == 'Runtime.evaluate' and 'contextId' in params:
         armed.clear()
-        goto_url('{site.replace('127.0.0.1', 'localhost')}/frames')
+        goto_url('{site.replace('127.0.0.1', 'localhost')}/six-frames')
         wait_for_load()
     return real(method, session_id, **params)
 bu.cdp, bu._probe_fn = racing, None
