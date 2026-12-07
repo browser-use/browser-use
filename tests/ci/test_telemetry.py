@@ -2642,3 +2642,48 @@ def test_masked_key_scrub_stays_linear_on_runs_of_key_prefixes():
 	for text in ('sk-' * 12000, 'AIza-' * 7000, 'sk-.' * 9000):
 		scrub(text, [], 500)
 	assert time.perf_counter() - start < 5
+
+
+def test_api_keys_cdp_tokens_webhook_secrets_and_jwts_in_any_string_property_never_reach_posthog(posthog):
+	"""A key pasted into a text or sitting in a command line reached PostHog in properties scrub() never saw."""
+	from browser_use.telemetry.service import Job
+
+	body = 'kR7_-' * 8 + 'Qw2'
+	secrets = {
+		f'bu_{body}': 'bu_***',
+		f'bu_eu_{body}_kR7_-k': 'bu_***',
+		f'bucdp_{body}': 'bucdp_***',
+		f'whsec_{body}': 'whsec_***',
+		f'eyJ{body}.eyJ{body}.{body}': 'eyJ***',
+	}
+	texts = [f'key%3D{secret} rejected' for secret in secrets]
+	nested = {'list': texts[1:], texts[2]: Path(texts[0])}
+	posthog.telemetry.capture_run(Job('agent_event', lambda steps, keys: {'cmdline': texts[0], 'nested': nested}))
+	sent = json.dumps(posthog.events())
+	assert_absent({'sent': sent}, body)
+	assert all(f'key%3D{masked} rejected' in sent for masked in secrets.values())
+	assert scrub('x' * 280 + texts[3], [], 300) == 'x' * 280 + 'key%3Dwhsec_*** reje'
+
+
+def test_secret_forms_start_at_their_minimum_length_and_a_long_run_of_jwt_starts_stays_fast():
+	from browser_use.telemetry.stats import scrub_secrets
+
+	for shortest, masked in (
+		('bu_' + 'a' * 33, 'bu_***'),
+		('bucdp_' + 'a' * 33, 'bucdp_***'),
+		('whsec_' + 'a' * 32, 'whsec_***'),
+		('whsec_' + 'a+/=%2B' * 4 + 'abcd', 'whsec_***'),
+		('eyJaaaaaaaa.eyJaaaaaaaa.aaaaaaaa', 'eyJ***'),
+		('session_eyJaaaaaaaa.eyJaaaaaaaa.aaaaaaaa', 'session_eyJ***'),
+		('request_id_123.eyJaaaaaaaa.eyJaaaaaaaa.aaaaaaaa', 'request_id_123.eyJ***'),
+	):
+		short = shortest.replace('a', '', 1)
+		assert (scrub_secrets(f'x {shortest}'), scrub_secrets(short)) == (f'x {masked}', short)
+	assert scrub_secrets('eyJ' + 'a' * 300 + '.eyJaaaaaaaa.aaaaaaaa') == 'eyJ***'
+	assert scrub_secrets('eyJaaaaaaaaeyJaaaaaaaa.eyJaaaaaaaa.aaaaaaaa') == 'eyJ***'
+	key_then_jwt = 'key%3Dbu_' + 'a' * 43 + '.eyJaaaaaaaa.eyJaaaaaaaa.aaaaaaaa'
+	assert scrub_secrets(key_then_jwt) == 'key%3Dbu_***.eyJ***'
+	assert scrub_secrets('eyJhbGcibu_' + 'a' * 33 + '.eyJaaaaaaaa.aaaaaaaa') == 'eyJ***'
+	start = time.perf_counter()
+	scrub_secrets('eyJ' * 100_000)
+	assert time.perf_counter() - start < 1

@@ -170,6 +170,43 @@ TASK_WORDS = 5  # and so is each run of this many of its words in a row, quoted 
 MIN_TYPED = 4  # typed text this long or longer is sent as <typed>
 MAX_TYPED = 65536  # characters of one typed text kept to scrub it (a long message the agent wrote, 4096 cut its end)
 ENV_SECRET = re.compile(r'(?i)(?:key|token|secret|password|passwd|credentials?)$')
+SECRET_KEYS = re.compile(r'(bu_|bucdp_)[A-Za-z0-9_-]{33,}|(whsec_)[A-Za-z0-9+/=_%-]{32,}')
+# The JWT form starts at the start of a run of token characters, so its match time stays linear.
+JWTS = re.compile(r'(?<![A-Za-z0-9_-])([A-Za-z0-9_-]{11,})\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}')
+
+
+def _scrub_text(text: str) -> str:
+	"""Replace each API key, CDP token, webhook secret and JWT in the text with its prefix and '***'."""
+	found = [(m.start(), m.end(), (m[1] or m[2]) + '***') for m in SECRET_KEYS.finditer(text)]
+	pos = 0 if '.eyJ' in text else len(text)
+	while m := JWTS.search(text, pos):
+		start = m[1].find('eyJ')
+		# A run without a JWT header can end directly before a JWT, so the search continues after the run.
+		is_jwt = 0 <= start <= len(m[1]) - 11
+		if is_jwt:
+			found.append((m.start() + start, m.end(), 'eyJ***'))
+		pos = m.end() if is_jwt else m.end(1)
+	out, last = [], 0
+	for start, end, mask in sorted(found):
+		# A key form inside a JWT belongs to the JWT, so the earlier mask covers both.
+		if start >= last:
+			out.append(text[last:start] + mask)
+		last = max(last, end)
+	return ''.join(out) + text[last:]
+
+
+def scrub_secrets(value: Any) -> Any:
+	"""Replace each API key, CDP token, webhook secret and JWT in nested keys and values with its prefix and '***'."""
+	if isinstance(value, str):
+		return _scrub_text(value)
+	if isinstance(value, dict):
+		return {scrub_secrets(k) if isinstance(k, str) else k: scrub_secrets(v) for k, v in value.items()}
+	if isinstance(value, (list, tuple)):
+		return [scrub_secrets(v) for v in value]
+	if value is None or isinstance(value, (bool, int, float)):
+		return value
+	# The sender writes each other value as str(value), so the scrub runs on that text.
+	return scrub_secrets(str(value))
 
 
 def scrub(
@@ -226,7 +263,7 @@ def _scrub(text: str, forms: list[tuple[str, str]], tasks: tuple[str, ...], type
 	out = COOKIE.sub(lambda m: m[1] + '<credential>', out)
 	out = ASSIGNED.sub(lambda m: m[1] + m[2] + '<credential>', out)
 	out = KEY_PROVIDED.sub(lambda m: m[1] + '<credential>', MASKED_KEY.sub('<credential>', out))
-	return NUMBER.sub('<number>', EMAIL.sub('<email>', KEYS.sub('<credential>', out)))
+	return NUMBER.sub('<number>', EMAIL.sub('<email>', scrub_secrets(KEYS.sub('<credential>', out))))
 
 
 def _url(m: re.Match) -> str:

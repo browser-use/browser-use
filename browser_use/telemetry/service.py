@@ -352,6 +352,7 @@ class ProductTelemetry:
 		"""job.event, built once: properties at the first level that fits MAX_BYTES."""
 		if job.event is not None:
 			return job.event
+		from browser_use.telemetry.stats import scrub_secrets
 		from browser_use.utils import get_browser_use_version
 
 		started = time.perf_counter_ns()
@@ -372,7 +373,7 @@ class ProductTelemetry:
 			'distinct_id': get_or_create_device_id() if self.enabled else os.environ.get('BROWSER_USE_DEVICE_ID') or _PROCESS_ID,
 			'uuid': str(uuid.UUID(job.run_id)) if len(job.run_id) == 32 else job.run_id,
 			'timestamp': job.timestamp,
-			'properties': props,
+			'properties': scrub_secrets(props),
 		}
 		return job.event
 
