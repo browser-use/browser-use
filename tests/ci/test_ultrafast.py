@@ -279,13 +279,13 @@ def racing(method, session_id=None, **params):
     return real(method, session_id, **params)
 bu.cdp, bu._probe_fn = racing, None
 try:
-    bu._probe()
-except RuntimeError:
-    pass
+    print('the setup ran the probe', bu._probe()['url'])
+except RuntimeError as e:
+    print('lost context:', ax.is_context_loss(e))
 bu.cdp = real
-print(js("JSON.stringify([window, ...Array.from(frames)].flatMap(w => Object.keys(w)).filter(k => k.startsWith('__bu')))"))"""
-	out, err = await cell(repl, race)
-	assert err is None and out.strip() == '[]', out
+print(js("location.pathname + JSON.stringify([window, ...Array.from(frames)].flatMap(w => Object.keys(w)).filter(k => k.startsWith('__bu')))"))"""
+	out, err = await cell(repl, 'from browser_use import ax\n' + race)
+	assert err is None and out.strip() == 'lost context: True\n/six-frames[]', out
 
 
 async def test_a_failed_navigation_names_the_net_error(repl, site):
