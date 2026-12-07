@@ -63,7 +63,8 @@ jobs:
       - name: Create venv and install browser-use
         run: |
           uv venv .venv --python 3.11
-          uv pip install --python .venv .
+          # --no-config exempts building the local package itself from [tool.uv] no-build = true
+          uv pip install --python .venv --no-config .
 
       - name: Add venv to PATH
         run: |

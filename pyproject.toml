@@ -124,6 +124,8 @@ allow-direct-references = true
 exclude-newer = "2026-11-09T09:48:30Z"
 # browser-harness 0.1.14 was published 2026-11-24 08:17 UTC; only it moves past the freeze.
 exclude-newer-package = { browser-harness = "2026-11-24T09:00:00Z" }
+# Require wheels for dependencies so uv sync cannot run sdist build hooks (exempt local `uv pip install .` via --no-config).
+no-build = true
 
 [dependency-groups]
 dev = [

@@ -121,6 +121,17 @@ def test_ci_test_tools_are_a_standard_dependency_group():
 	assert any(req.startswith('pytest==') for req in dev) and any(req.startswith('pytest-asyncio==') for req in dev)
 
 
+def test_uv_no_build_keeps_pip_install_workflow_working():
+	"""[tool.uv] no-build = true blocks third-party sdist builds during uv sync while exempting install-script's pip install."""
+	import tomllib
+
+	pyproject = tomllib.loads((WORKFLOWS.parents[1] / 'pyproject.toml').read_text())
+	assert pyproject['tool']['uv']['no-build'] is True
+	steps = yaml.safe_load((WORKFLOWS / 'install-script.yml').read_text())['jobs']['test-pip-install']['steps']
+	install_cmd = next(step['run'] for step in steps if 'uv pip install' in step.get('run', ''))
+	assert '--no-config' in install_cmd
+
+
 def publish_steps() -> list[dict]:
 	return yaml.safe_load((WORKFLOWS / 'publish.yml').read_text())['jobs']['publish_to_pypi']['steps']
 
