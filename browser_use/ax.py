@@ -196,10 +196,40 @@ VISIBLE_JS = r"""() => {
   return out.join(' ').replace(/\s+/g, ' ').toLowerCase();
 }"""
 
-# Outermost DOM subtrees no scroll can bring into the viewport: off-screen fixed elements (e.g. closed off-canvas
-# drawers or skip/shortcut menus parked at x = -10000) and non-fixed elements wholly before the document start.
+# CSS properties whose ancestor box establishes a containing block for position: fixed descendants,
+# plus composed-ancestor traversal across shadow roots so fixed hosts and transformed containers match layout.
+_FIXED_VIEWPORT_FN_JS = r"""const isFixedCb = (cs) => (
+  cs.transform !== 'none' ||
+  (cs.scale && cs.scale !== 'none') ||
+  (cs.rotate && cs.rotate !== 'none') ||
+  (cs.translate && cs.translate !== 'none') ||
+  cs.perspective !== 'none' ||
+  cs.filter !== 'none' ||
+  (cs.backdropFilter && cs.backdropFilter !== 'none') ||
+  /\b(layout|paint|strict|content)\b/.test(cs.contain || '') ||
+  cs.contentVisibility === 'auto' ||
+  cs.contentVisibility === 'hidden' ||
+  /\b(transform|scale|rotate|translate|filter|perspective|backdrop-filter|contain)\b/.test(cs.willChange || '')
+);
+const parentOf = (n) => n.assignedSlot || n.parentElement || n.getRootNode()?.host || null;
+const hasViewportFixed = (node, styleOf) => {
+  let fixed = false;
+  for (let p = node; p; p = parentOf(p)) {
+    const pcs = styleOf(p);
+    if (fixed && isFixedCb(pcs)) fixed = false;
+    if (!fixed && pcs.position === 'fixed') fixed = true;
+  }
+  return fixed;
+};"""
+
+# Outermost DOM subtrees no scroll can bring into the viewport: off-screen viewport-fixed elements (e.g. closed
+# off-canvas drawers or skip/shortcut menus parked at x = -10000) and non-fixed elements wholly before document start.
 # Zero DOM mutations so PROBE_JS's MutationObserver never records a phantom page change.
-UNREACHABLE_JS = r"""() => {
+UNREACHABLE_JS = (
+	r"""() => {
+  """
+	+ _FIXED_VIEWPORT_FN_JS
+	+ r"""
   const out = [];
   const visitDoc = (doc) => {
     const win = doc.defaultView;
@@ -213,8 +243,9 @@ UNREACHABLE_JS = r"""() => {
       const r = el.getBoundingClientRect();
       const cs = win.getComputedStyle(el);
       if (r.width > 0 && r.height > 0) {
-        const fixedOff = cs.position === 'fixed' && (r.right <= 0 || r.bottom <= 0 || r.left >= vw || r.top >= vh);
-        const beforeStart = cs.position !== 'fixed' && (
+        const trulyFixed = cs.position === 'fixed' && hasViewportFixed(el, (p) => (p.ownerDocument.defaultView || win).getComputedStyle(p));
+        const fixedOff = trulyFixed && (r.right <= 0 || r.bottom <= 0 || r.left >= vw || r.top >= vh);
+        const beforeStart = !trulyFixed && (
           r.bottom + win.scrollY + ancTop <= 0 ||
           (!rtl ? r.right + win.scrollX + ancLeft <= 0 : r.left + win.scrollX + ancLeft >= rootW)
         );
@@ -239,8 +270,13 @@ UNREACHABLE_JS = r"""() => {
   visitDoc(document);
   return out;
 }"""
+)
 
-POINT_JS = r"""function(editableCover) {
+POINT_JS = (
+	r"""function(editableCover) {
+  """
+	+ _FIXED_VIEWPORT_FN_JS
+	+ r"""
   const e = this.nodeType === Node.ELEMENT_NODE ? this : this.parentElement;
   if (!e || !e.isConnected) throw Error('Target detached');
   if (e.matches(':disabled') || e.closest('[inert]')) throw Error('Target disabled');
@@ -249,10 +285,7 @@ POINT_JS = r"""function(editableCover) {
   const r = e.getBoundingClientRect(), x = r.x + r.width/2, y = r.y + r.height/2;
   if (!r.width || !r.height || x < 0 || y < 0 || x >= innerWidth || y >= innerHeight) {
     if (r.width && r.height) {
-      let fixed = false;
-      for (let p = e; p; p = p.parentElement) {
-        if (getComputedStyle(p).position === 'fixed') { fixed = true; break; }
-      }
+      const fixed = hasViewportFixed(e, getComputedStyle);
       const doc = e.ownerDocument, docEl = doc.documentElement;
       const rtl = getComputedStyle(docEl).direction === 'rtl' || (doc.body && getComputedStyle(doc.body).direction === 'rtl');
       const beforeStart = r.bottom + scrollY <= 0 || (!rtl ? r.right + scrollX <= 0 : r.left + scrollX >= (docEl ? docEl.clientWidth : innerWidth));
@@ -272,6 +305,7 @@ POINT_JS = r"""function(editableCover) {
   }
   return {x: px, y: py, covered};
 }"""
+)
 
 CENTER_JS = "function(){const e=this.nodeType===1?this:this.parentElement;e.scrollIntoView({block:'center',inline:'center',behavior:'instant'});}"
 

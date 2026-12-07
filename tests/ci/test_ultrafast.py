@@ -84,7 +84,13 @@ PAGES = {
   <button style="display:inline-block;width:150px">Carousel Third</button>
 </div>
 <main id="main"><h1>Product</h1><div style="height:1500px"></div>
-<button id=real onclick="document.title='added'">Add to cart</button></main>""",
+<button id=real onclick="document.title='added'">Add to cart</button>
+<div style="transform:translateZ(0);position:relative;height:60px">
+  <button style="position:fixed;top:10px;left:10px" onclick="document.title='fixed-in-transform'">Fixed under transform</button>
+</div>
+<div id=fixed-shadow-host style="position:fixed;top:1500px;left:10px"></div>
+<script>document.getElementById('fixed-shadow-host').attachShadow({mode:'open'}).innerHTML='<button>Shadow fixed</button>'</script>
+</main>""",
 	'/rtl': """<html dir="rtl"><body><title>RTL</title>
 <a href="#main" style="position:absolute;right:-9999px;top:0">Skip RTL</a>
 <button onclick="document.title='rtl-ok'">Visible RTL</button>
@@ -523,10 +529,18 @@ async def test_state_drops_unreachable_offscreen_controls_and_keeps_reachable_on
 	await cell(repl, 'js("document.getElementById(\'carousel\').scrollLeft = 250")')
 	out, err = await cell(repl, 'bu.state(max=60000)' + IDOF)
 	assert err is None, err
-	for hidden in ('Skip to main content', 'Add to cart, shift, alt, K', 'Skip to content', 'My account', 'Sign out'):
+	for hidden in (
+		'Skip to main content',
+		'Add to cart, shift, alt, K',
+		'Skip to content',
+		'My account',
+		'Sign out',
+		'Shadow fixed',
+	):
 		assert hidden not in out, out
 	assert 'button "Add to cart"' in out, out
 	assert 'button "Carousel First"' in out, out
+	assert 'button "Fixed under transform"' in out, out
 
 	# Hardcoded DOM lookup against an unreachable control reports why scroll cannot reach it.
 	_, err = await cell(
@@ -537,9 +551,22 @@ async def test_state_drops_unreachable_offscreen_controls_and_keeps_reachable_on
 	)
 	assert err and 'Target outside viewport (unreachable via scroll)' in err, err
 
-	# Scrolled-past carousel button and below-the-fold button are still reachable.
+	# A control inside a fixed-position shadow host below the fold also reports unreachable via scroll.
+	_, err = await cell(
+		repl,
+		"root = cdp('DOM.getDocument', depth=0)['root']['nodeId']\n"
+		"host = cdp('DOM.querySelector', nodeId=root, selector='#fixed-shadow-host')['nodeId']\n"
+		"sr = cdp('DOM.describeNode', nodeId=host)['node']['shadowRoots'][0]['nodeId']\n"
+		"btn = cdp('DOM.querySelector', nodeId=sr, selector='button')['nodeId']\n"
+		"bu.click(cdp('DOM.describeNode', nodeId=btn)['node']['backendNodeId'])",
+	)
+	assert err and 'Target outside viewport (unreachable via scroll)' in err, err
+
+	# Scrolled-past carousel button, fixed-under-transform button, and below-the-fold button are reachable.
 	out, err = await cell(repl, "bu.click(idof('Carousel First'))")
 	assert err is None and '[state] carousel-first |' in out, (out, err)
+	out, err = await cell(repl, "bu.click(idof('Fixed under transform'))")
+	assert err is None and '[state] fixed-in-transform |' in out, (out, err)
 	out, err = await cell(repl, "bu.click(idof('Add to cart'))")
 	assert err is None and '[state] added |' in out, (out, err)
 
