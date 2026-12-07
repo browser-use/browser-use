@@ -12,7 +12,7 @@ import tempfile
 import time
 import uuid
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import urlparse
 
 from genai_prices import calc_price
@@ -31,7 +31,7 @@ from pydantic_ai.usage import RequestUsage
 from browser_use.agent.judge import FINAL_SCREENSHOT_TIMEOUT_S, judge_cached, judge_run
 from browser_use.agent.loop import Session, _projected, build_agent, model_kind, reasoning_supported, run, usage_and_cost
 from browser_use.agent.prompt import CAPTCHA_PROMPT, CLOUD_PROMPT, LOCAL_PROMPT, NO_CAPTCHA_PROMPT, SEARCH_PROMPT
-from browser_use.agent.views import AgentHistoryList
+from browser_use.agent.views import AgentHistoryList, JudgeDiagnostics
 from browser_use.auth import browser_use_api_key, record_auth_event
 from browser_use.browser import Browser
 from browser_use.browser import browser as browser_module
@@ -632,28 +632,49 @@ class Agent:
 	async def _judge(self, result: AgentHistoryList | None) -> None:
 		"""One request to the agent's own model judges a run that took steps (judge=False: none). Its tokens and cost, also
 		a failed one's, are added to result.usage and result.cost_usd. A failure is logged and leaves result.judgement
-		None: the judge never fails a run."""
+		None: the judge never fails a run. result.judge_diagnostics records the outcome, the execution path and the
+		judge's own usage and cost per run, so comparing runs need not read private mutable agent state."""
 		self._judge_cost = None
-		if not (self.judge and result is not None and result.steps and self._agent is not None):
+		if result is None:
+			return
+		if not self.judge:  # disabled: no judge request, no usage, no cost
+			result.judge_diagnostics = JudgeDiagnostics(
+				'disabled', None, {'input': 0, 'output': 0, 'cache_read': 0, 'cache_write': 0, 'requests': 0}, None
+			)
+			return
+		if not (result.steps and self._agent is not None):  # skipped: no steps to judge
+			result.judge_diagnostics = JudgeDiagnostics(
+				'skipped', None, {'input': 0, 'output': 0, 'cache_read': 0, 'cache_write': 0, 'requests': 0}, None
+			)
 			return
 		task, context = (redact(t, self.sensitive_data) for t in (self.task, self.judge_context))
 		final, self._final_page = self._final_page, None
 		judgement, messages = None, []
 		history, params = self._judge_prefix
-		if history and params is not None:
+		cached_tried = bool(history and params is not None)
+		cached_ok = False
+		if cached_tried:
 			judgement, messages = await judge_cached(
 				self._agent, history, params, task, result, context, self.sensitive_data, final
 			)
+			cached_ok = judgement is not None
 		if judgement is None:  # a tool call, no schema-shaped answer or an error: the separate judge, as before
 			judgement, separate = await judge_run(self._agent, task, result, context, self.sensitive_data, final)
 			messages = [*messages, *separate]
-		if not messages:
+		path: Literal['cached', 'separate', 'cached_then_separate'] = (
+			'cached' if cached_ok else 'cached_then_separate' if cached_tried else 'separate'
+		)
+		if not messages:  # both attempts failed before sending anything: no usage record to price, nothing to add
+			result.judge_diagnostics = JudgeDiagnostics(
+				'failed', path, {'input': 0, 'output': 0, 'cache_read': 0, 'cache_write': 0, 'requests': 0}, None
+			)
 			return
 		usage, cost = usage_and_cost(messages, self._model_ref)
 		for key, n in usage.items():
 			result.usage[key] = result.usage.get(key, 0) + n
 		result.cost_usd = None if result.cost_usd is None or cost is None else result.cost_usd + cost
 		result.judgement, self._judge_cost = judgement, cost
+		result.judge_diagnostics = JudgeDiagnostics('succeeded' if judgement is not None else 'failed', path, usage, cost)
 		if judgement is None:
 			return
 		verdict = 'success' if judgement.success else f'failure: {judgement.failure_reason or judgement.description}'
