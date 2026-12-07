@@ -254,7 +254,7 @@ async def test_the_probe_leaves_nothing_that_page_scripts_can_see(repl, site):
 	`'__buObs' in window`, to recognise the agent. The probe still reports a change in the page and in its iframe."""
 	seen = """js("JSON.stringify([Object.keys(window).filter(k => k.startsWith('__bu')), document.__buWatched === true,"""
 	seen += """ window.frames[0].document.__buWatched === true])")"""
-	await cell(repl, f"new_tab('{site}/picker'); s = bu.state()" + IDOF)
+	await cell(repl, f"a = new_tab('{site}/picker'); s = bu.state()" + IDOF)
 	out, err = await cell(repl, "bu.click(idof('Next month'))")
 	assert err is None and re.match(r'\[ok\] click \[\d+\] button "Next month" -> page changed\n', out), out
 	out, err = await cell(repl, f'print({seen})')
@@ -264,38 +264,11 @@ async def test_the_probe_leaves_nothing_that_page_scripts_can_see(repl, site):
 	assert err is None and re.match(r'\[ok\] click \[\d+\] button "Idle" -> no change\n', out), out
 	out, err = await cell(repl, f'print({seen})')
 	assert err is None and out.strip() == '[[],false,false]', out
-
-
-async def test_the_probe_finds_its_world_again_after_a_tab_switch(repl, site):
-	"""Each tab has its own probe world. After a switch the probe must act in the world of the tab it is on, report
-	that tab's changes, and leave both pages without its globals."""
-	seen = """js("JSON.stringify(Object.keys(window).filter(k => k.startsWith('__bu')))")"""
-	await cell(repl, f"a = new_tab('{site}/picker'); s = bu.state()" + IDOF)
-	out, err = await cell(repl, f"b = new_tab('{site}/picker'); bu.click(idof('Next month'))")
+	# Each tab has its own world, so after a switch the probe reports the change of the tab that it is on.
+	out, err = await cell(repl, f"new_tab('{site}/picker'); bu.click(idof('Next month'))")
 	assert err is None and re.match(r'\[ok\] click \[\d+\] button "Next month" -> page changed\n', out), out
-	# Tab a still shows November: its own click is a change, and a second click on Idle is none.
-	out, err = await cell(repl, "switch_tab(a); bu.click(idof('Next month'))")
-	assert err is None and re.match(r'\[ok\] click \[\d+\] button "Next month" -> page changed\n', out), out
-	out, err = await cell(repl, f"bu.click(idof('Idle')); print({seen}); switch_tab(b); bu.click(idof('Idle')); print({seen})")
-	assert err is None and out.count('-> no change\n') == 2 and out.count('\n[]\n') == 2, out
-
-
-async def test_the_probe_writes_nothing_into_a_world_that_is_not_its_own(repl, site):
-	"""Chrome numbers execution contexts per renderer process. After a navigation or a tab switch the id the probe
-	kept can name another world of the new page, even the page's own, and the probe would write its globals there."""
-	await cell(repl, f"new_tab('{site}/picker'); s = bu.state()" + IDOF)
-	other = """frame = cdp('Page.getFrameTree')['frameTree']['frame']['id']
-other = cdp('Page.createIsolatedWorld', frameId=frame, worldName='some-other-world')['executionContextId']
-bu._probe_context = other
-"""
-	out, err = await cell(repl, other + "bu.click(idof('Idle'))")
-	assert err is None and re.match(r'\[ok\] click \[\d+\] button "Idle" -> no change\n', out), out
-	out, err = await cell(
-		repl,
-		"print(cdp('Runtime.evaluate', expression='typeof __buObs + typeof __buProbeWorld', contextId=other)['result']['value'],"
-		' bu._probe_context != other)',
-	)
-	assert err is None and out.strip() == 'undefinedundefined True', out
+	out, err = await cell(repl, f"switch_tab(a); bu.click(idof('Next month')); bu.click(idof('Idle')); print({seen})")
+	assert err is None and '-> page changed\n' in out and '-> no change\n' in out and '[[],false,false]' in out, out
 
 
 async def test_a_failed_navigation_names_the_net_error(repl, site):

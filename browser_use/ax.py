@@ -15,7 +15,6 @@ from __future__ import annotations
 import ast
 import json
 import math
-import os
 import re
 import sys
 import threading
@@ -34,11 +33,11 @@ BLOCKS = {'paragraph', 'listitem', 'row', 'LabelText'}
 NATIVE_INPUTS = {'Date', 'DateTime', 'InputTime'}
 CONTEXT_LOSS = re.compile(
 	r'Execution context was destroyed|Cannot find context|Cannot find default execution context|'
+	r'Could not find object with given id|'
 	r'Inspected target navigated|Target closed|No frame'
 )
 CDP_TIMEOUT_MS = 15_000  # Pi page.evaluate bounds execution in Chrome by operationTimeoutMs (default 15 s)
-# The probe keeps its counters and observers in this isolated world. Page scripts see neither the globals of another
-# world nor the properties it sets on DOM objects, so a site cannot recognise the agent by them.
+# Page scripts cannot see the globals or the DOM object properties of this isolated world, where the probe keeps its state.
 PROBE_WORLD = 'browser-use-probe'
 EVENT_BUFFER = 500  # browser-harness daemon's own event buffer size
 SURROGATE = re.compile('[\ud800-\udfff]')  # lone halves of a cut emoji: Python's utf-8 stdout refuses them
@@ -109,8 +108,7 @@ Ultrafast: the global `bu` in the python REPL. Each model call costs ~1 s, so ch
 # URL, title, document identity, a counter of DOM mutations (style aside) and form input/change events. Same-origin
 # iframes (any depth) count as the page: Pi watched only the top document, so a click in jqueryui.com's datepicker iframe
 # printed "no change" while the calendar moved. A frame document the probe has not seen yet (a frame navigated) is a
-# change too. Cross-origin frames cannot be watched from here. Runs in PROBE_WORLD: `window` and each `doc` below are that
-# world's own objects, so __buObs and __buWatched do not exist for the page.
+# change too. Cross-origin frames cannot be watched from here.
 PROBE_JS = r"""() => {
   const w = window;
   const watch = (win, counted) => {
@@ -301,9 +299,8 @@ class AxHelpers:
 		# When the last action's settle began, 0 after a failed action.
 		self.acted_at = 0.0
 		self.events: deque = deque(maxlen=EVENT_BUFFER)  # what drain_events() returns to the agent
-		# The probe world's execution context in the current document, None before the first probe and after it is lost.
-		self._probe_context: int | None = None
-		self._probe_mark = os.urandom(8).hex()  # written into the probe world, so a call can tell it from any other
+		# The remote object id of PROBE_JS in the probe world of the current document, None until the first probe.
+		self._probe_fn: str | None = None
 		self._lock = threading.Lock()
 		self._pool = ThreadPoolExecutor(8)  # Pi's Promise.all
 		sys.setrecursionlimit(max(sys.getrecursionlimit(), 20_000))  # state() walks the AX tree recursively
@@ -396,8 +393,7 @@ class AxHelpers:
 
 	# --- page probes ---
 
-	def _evaluate(self, fn: str, context: int | None = None) -> Any:
-		"""context: an execution context id, for a call outside the page's own world."""
+	def _evaluate(self, fn: str) -> Any:
 		r = self.cdp(
 			'Runtime.evaluate',
 			expression=f'({fn})()',
@@ -405,31 +401,40 @@ class AxHelpers:
 			awaitPromise=True,
 			returnByValue=True,
 			userGesture=True,
-			**({} if context is None else {'contextId': context}),
 		)
+		return self._value(r)
+
+	@staticmethod
+	def _value(r: dict) -> Any:
 		if r.get('exceptionDetails'):
 			d = r['exceptionDetails']
 			raise RuntimeError((d.get('exception') or {}).get('description') or d.get('text'))
 		return (r.get('result') or {}).get('value')
 
 	def _probe(self) -> dict:
-		"""PROBE_JS in the isolated world of the current document. A navigation or a tab switch ends that world's
-		context, so a failed call looks the world up again; Chrome returns the same world for one name and document."""
-		if self._probe_context is not None:
-			# Chrome numbers contexts per renderer process, so after a navigation or a tab switch the stored id can name
-			# another world, even the page's own. The world's mark is checked before the probe writes anything.
-			check = f"if (globalThis.__buProbeWorld !== '{self._probe_mark}') throw new Error('Cannot find context: not the probe world');"
+		"""Runs PROBE_JS in the isolated world of the current document, and sets it up again after a navigation or a tab switch."""
+		if self._probe_fn is not None:
 			try:
-				return self._evaluate(f'() => {{ {check} return ({PROBE_JS})(); }}', self._probe_context)
+				return self._call_probe()
 			except RuntimeError as e:
 				if not is_context_loss(e):
 					raise
-		self._probe_context = None
 		frame = self.cdp('Page.getFrameTree')['frameTree']['frame']['id']
 		world = self.cdp('Page.createIsolatedWorld', frameId=frame, worldName=PROBE_WORLD)['executionContextId']
-		probe = self._evaluate(f"() => {{ globalThis.__buProbeWorld = '{self._probe_mark}'; return ({PROBE_JS})(); }}", world)
-		self._probe_context = world
-		return probe
+		self._probe_fn = self.cdp('Runtime.evaluate', expression=f'({PROBE_JS})', contextId=world)['result']['objectId']
+		return self._call_probe()
+
+	def _call_probe(self) -> dict:
+		"""Chrome resolves the object id only in the world that made it, so a stale id fails and runs no code in another world."""
+		return self._value(
+			self.cdp(
+				'Runtime.callFunctionOn',
+				objectId=self._probe_fn,
+				functionDeclaration='function () { return this(); }',
+				returnByValue=True,
+				userGesture=True,
+			)
+		)
 
 	def settle(self, cap_ms: float = 800, quiet_ms: float = 80, since: float = 0) -> dict:
 		"""Event-based wait, never a fixed sleep: document parsed, no fresh in-flight requests
