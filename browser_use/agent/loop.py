@@ -1373,7 +1373,7 @@ async def run(
 		messages = [replace(m, parts=[redact_part(p, forms) for p in m.parts]) for m in messages]
 	return AgentHistoryList(
 		status, text, output, steps, duration, usage, cost, partial, error, messages, success,
-		budget_hit=session.budget_hit,
+		budget_hit=session.budget_hit if session.finalizing else None,
 		finish_via=session.finish_via if status == 'completed' else None,
 	)
 
