@@ -196,6 +196,50 @@ VISIBLE_JS = r"""() => {
   return out.join(' ').replace(/\s+/g, ' ').toLowerCase();
 }"""
 
+# Outermost DOM subtrees no scroll can bring into the viewport: off-screen fixed elements (e.g. closed off-canvas
+# drawers or skip/shortcut menus parked at x = -10000) and non-fixed elements wholly before the document start.
+# Zero DOM mutations so PROBE_JS's MutationObserver never records a phantom page change.
+UNREACHABLE_JS = r"""() => {
+  const out = [];
+  const visitDoc = (doc) => {
+    const win = doc.defaultView;
+    const docEl = doc.documentElement;
+    if (!win || !docEl) return;
+    const rtl = getComputedStyle(docEl).direction === 'rtl' || (doc.body && getComputedStyle(doc.body).direction === 'rtl');
+    const vw = win.innerWidth, vh = win.innerHeight;
+    const rootW = docEl.clientWidth || vw;
+    const walkEl = (el, ancLeft, ancTop) => {
+      if (!el || el.nodeType !== Node.ELEMENT_NODE) return;
+      const r = el.getBoundingClientRect();
+      const cs = win.getComputedStyle(el);
+      if (r.width > 0 && r.height > 0) {
+        const fixedOff = cs.position === 'fixed' && (r.right <= 0 || r.bottom <= 0 || r.left >= vw || r.top >= vh);
+        const beforeStart = cs.position !== 'fixed' && (
+          r.bottom + win.scrollY + ancTop <= 0 ||
+          (!rtl ? r.right + win.scrollX + ancLeft <= 0 : r.left + win.scrollX + ancLeft >= rootW)
+        );
+        if (fixedOff || beforeStart) {
+          out.push(el);
+          if (el.tagName === 'IFRAME' && el.contentDocument?.documentElement) {
+            out.push(el.contentDocument.documentElement);
+          }
+          return;
+        }
+      }
+      const nextLeft = ancLeft + (el !== docEl && (cs.overflowX === 'auto' || cs.overflowX === 'scroll') ? el.scrollLeft : 0);
+      const nextTop = ancTop + (el !== docEl && (cs.overflowY === 'auto' || cs.overflowY === 'scroll') ? el.scrollTop : 0);
+      if (el.shadowRoot) {
+        for (const c of el.shadowRoot.children) walkEl(c, nextLeft, nextTop);
+      }
+      if (el.contentDocument) visitDoc(el.contentDocument);
+      for (const c of el.children) walkEl(c, nextLeft, nextTop);
+    };
+    walkEl(docEl, 0, 0);
+  };
+  visitDoc(document);
+  return out;
+}"""
+
 POINT_JS = r"""function(editableCover) {
   const e = this.nodeType === Node.ELEMENT_NODE ? this : this.parentElement;
   if (!e || !e.isConnected) throw Error('Target detached');
@@ -203,7 +247,19 @@ POINT_JS = r"""function(editableCover) {
   if (e.matches('input[type=file]')) throw Error("File input: clicking opens the OS file chooser; upload with DOM.setFileInputFiles instead");
   if (!e.checkVisibility({checkOpacity:true, checkVisibilityCSS:true})) throw Error('Target hidden');
   const r = e.getBoundingClientRect(), x = r.x + r.width/2, y = r.y + r.height/2;
-  if (!r.width || !r.height || x < 0 || y < 0 || x >= innerWidth || y >= innerHeight) throw Error('Target outside viewport');
+  if (!r.width || !r.height || x < 0 || y < 0 || x >= innerWidth || y >= innerHeight) {
+    if (r.width && r.height) {
+      let fixed = false;
+      for (let p = e; p; p = p.parentElement) {
+        if (getComputedStyle(p).position === 'fixed') { fixed = true; break; }
+      }
+      const doc = e.ownerDocument, docEl = doc.documentElement;
+      const rtl = getComputedStyle(docEl).direction === 'rtl' || (doc.body && getComputedStyle(doc.body).direction === 'rtl');
+      const beforeStart = r.bottom + scrollY <= 0 || (!rtl ? r.right + scrollX <= 0 : r.left + scrollX >= (docEl ? docEl.clientWidth : innerWidth));
+      if (fixed || beforeStart) throw Error('Target outside viewport (unreachable via scroll)');
+    }
+    throw Error('Target outside viewport');
+  }
   const hit = e.getRootNode().elementFromPoint(x, y);
   const textField = (n) => n && (['INPUT','TEXTAREA'].includes(n.tagName) || n.isContentEditable);
   const covered = !e.contains(hit) && !(hit && hit.contains(e) && getComputedStyle(hit).pointerEvents !== 'none' && hit.tagName === 'LABEL') && !(editableCover && textField(e) && textField(hit));
@@ -457,6 +513,42 @@ class AxHelpers:
 	def _visible_text(self) -> str:
 		return self._evaluate(VISIBLE_JS)
 
+	def _unreachable_nodes(self) -> set[int]:
+		"""backendDOMNodeIds of outermost elements that scrolling cannot bring into the viewport."""
+		res = self.cdp(
+			'Runtime.evaluate',
+			expression=f'({UNREACHABLE_JS})()',
+			timeout=CDP_TIMEOUT_MS,
+			returnByValue=False,
+		)
+		if res.get('exceptionDetails'):
+			return set()
+		arr_id = (res.get('result') or {}).get('objectId')
+		if not arr_id:
+			return set()
+		ids: set[int] = set()
+		try:
+			props = self.cdp('Runtime.getProperties', objectId=arr_id, ownProperties=True).get('result') or []
+			for p in props:
+				if not p.get('name', '').isdigit():
+					continue
+				obj_id = (p.get('value') or {}).get('objectId')
+				if not obj_id:
+					continue
+				try:
+					node = self.cdp('DOM.describeNode', objectId=obj_id).get('node') or {}
+					bid = node.get('backendNodeId')
+					if isinstance(bid, int):
+						ids.add(bid)
+				except Exception:
+					pass
+		finally:
+			try:
+				self.cdp('Runtime.releaseObject', objectId=arr_id)
+			except Exception:
+				pass
+		return ids
+
 	def _info(self) -> dict:
 		return self._evaluate('() => ({url: location.href, title: document.title})')
 
@@ -498,6 +590,7 @@ class AxHelpers:
 		frames_job = self._pool.submit(self._capture)
 		info_job = None if probe else self._pool.submit(self._info)
 		visible_job = self._pool.submit(self._visible_text)
+		unreachable_job = self._pool.submit(self._unreachable_nodes)
 		files_job = None if probe and probe.get('files') is False else self._pool.submit(self._file_inputs)
 		frames = frames_job.result()
 		info = probe or info_job.result()
@@ -505,6 +598,10 @@ class AxHelpers:
 			visible = visible_job.result()
 		except Exception:
 			visible = None
+		try:
+			unreachable = unreachable_job.result()
+		except Exception:
+			unreachable = set()
 		try:
 			files = files_job.result() if files_job else []
 		except Exception:
@@ -526,6 +623,9 @@ class AxHelpers:
 			def walk(n: dict | None, inside: str) -> None:
 				if not n:
 					return
+				id = n.get('backendDOMNodeId')
+				if id and id in unreachable:
+					return
 				role = val(n.get('role'))
 				role = '' if role is None else str(role)
 				name = norm(val(n.get('name')))
@@ -545,7 +645,6 @@ class AxHelpers:
 					for c in kids:
 						walk(by_id.get(c), fold(name))
 					return
-				id = n.get('backendDOMNodeId')
 				# Focusable wrappers (tabindex=-1 dialogs, <main>) are only controls if they carry a name, value or editing.
 				focusable = (
 					prop(n, 'focusable') and role != 'RootWebArea' and (name or val(n.get('value')) or prop(n, 'editable'))

@@ -69,6 +69,26 @@ PAGES = {
 	# the-internet.herokuapp.com/basic_auth: a 401 Basic Auth challenge fails the navigation to a blank error page.
 	'/dead': '<title>Dead</title><a href="/auth">Staging site</a>',
 	'/long': '<title>Long</title>' + ''.join(f'<button>Item number {i}</button>' for i in range(60)),
+	'/offscreen': """<title>Offscreen</title>
+<div style="position:fixed;top:12px;left:-10000px;width:360px">
+  <a href="#main">Skip to main content</a>
+  <button onclick="document.title='shortcut'">Add to cart, shift, alt, K</button>
+</div>
+<a href="#main" style="position:absolute;left:-9999px;top:0">Skip to content</a>
+<div style="position:fixed;top:0;left:0;width:300px;height:100%;transform:translateX(-100%)">
+  <a href="/next">My account</a> <button>Sign out</button>
+</div>
+<div id=carousel style="overflow-x:auto;white-space:nowrap;width:200px">
+  <button style="display:inline-block;width:150px" onclick="document.title='carousel-first'">Carousel First</button>
+  <button style="display:inline-block;width:150px">Carousel Second</button>
+  <button style="display:inline-block;width:150px">Carousel Third</button>
+</div>
+<main id="main"><h1>Product</h1><div style="height:1500px"></div>
+<button id=real onclick="document.title='added'">Add to cart</button></main>""",
+	'/rtl': """<html dir="rtl"><body><title>RTL</title>
+<a href="#main" style="position:absolute;right:-9999px;top:0">Skip RTL</a>
+<button onclick="document.title='rtl-ok'">Visible RTL</button>
+</body></html>""",
 }
 
 
@@ -494,3 +514,36 @@ async def test_agent_ultrafast_end_to_end(chrome, site, tmp_path):
 	text = ret.content[0]
 	assert re.search(r'\[ok\] click \[\d+\] button "Go" -> page changed\n\[state\] Act', text), text
 	assert '\nClicked\n' in text
+
+
+async def test_state_drops_unreachable_offscreen_controls_and_keeps_reachable_ones(repl, site):
+	"""Off-screen fixed/negative-start controls are dropped from bu.state(), while
+	below-the-fold and scrolled-carousel controls remain reachable and clickable."""
+	await cell(repl, f"new_tab('{site}/offscreen'); wait_for_load()")
+	await cell(repl, 'js("document.getElementById(\'carousel\').scrollLeft = 250")')
+	out, err = await cell(repl, 'bu.state(max=60000)' + IDOF)
+	assert err is None, err
+	for hidden in ('Skip to main content', 'Add to cart, shift, alt, K', 'Skip to content', 'My account', 'Sign out'):
+		assert hidden not in out, out
+	assert 'button "Add to cart"' in out, out
+	assert 'button "Carousel First"' in out, out
+
+	# Hardcoded DOM lookup against an unreachable control reports why scroll cannot reach it.
+	_, err = await cell(
+		repl,
+		"root = cdp('DOM.getDocument', depth=0)['root']['nodeId']\n"
+		"n = cdp('DOM.querySelector', nodeId=root, selector='a[style*=\"-9999px\"]')['nodeId']\n"
+		"bu.click(cdp('DOM.describeNode', nodeId=n)['node']['backendNodeId'])",
+	)
+	assert err and 'Target outside viewport (unreachable via scroll)' in err, err
+
+	# Scrolled-past carousel button and below-the-fold button are still reachable.
+	out, err = await cell(repl, "bu.click(idof('Carousel First'))")
+	assert err is None and '[state] carousel-first |' in out, (out, err)
+	out, err = await cell(repl, "bu.click(idof('Add to cart'))")
+	assert err is None and '[state] added |' in out, (out, err)
+
+	# RTL pages drop controls off the right start edge while keeping visible controls.
+	out, err = await cell(repl, f"goto_url('{site}/rtl'); bu.state()")
+	assert err is None, err
+	assert 'Skip RTL' not in out and 'button "Visible RTL"' in out, out
