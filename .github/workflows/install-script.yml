@@ -63,8 +63,10 @@ jobs:
       - name: Create venv and install browser-use
         run: |
           uv venv .venv --python 3.11
-          # --no-config exempts building the local package itself from [tool.uv] no-build = true
-          uv pip install --python .venv --no-config .
+          # Build the wheel first so [tool.uv] no-build = true and exclude-newer still apply to every dependency.
+          uv build --wheel --out-dir .dist-pip
+          uv pip install --python .venv .dist-pip/*.whl
+          rm -rf .dist-pip
 
       - name: Add venv to PATH
         run: |

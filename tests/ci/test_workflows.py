@@ -122,14 +122,19 @@ def test_ci_test_tools_are_a_standard_dependency_group():
 
 
 def test_uv_no_build_keeps_pip_install_workflow_working():
-	"""[tool.uv] no-build = true blocks third-party sdist builds during uv sync while exempting install-script's pip install."""
+	"""[tool.uv] no-build = true blocks third-party sdist builds while keeping install-script's pip install working under the freeze."""
 	import tomllib
 
 	pyproject = tomllib.loads((WORKFLOWS.parents[1] / 'pyproject.toml').read_text())
 	assert pyproject['tool']['uv']['no-build'] is True
 	steps = yaml.safe_load((WORKFLOWS / 'install-script.yml').read_text())['jobs']['test-pip-install']['steps']
-	install_cmd = next(step['run'] for step in steps if 'uv pip install' in step.get('run', ''))
-	assert '--no-config' in install_cmd
+	script = next(step['run'] for step in steps if 'uv pip install' in step.get('run', ''))
+	commands = [line.strip() for line in script.splitlines() if line.strip() and not line.lstrip().startswith('#')]
+	build_idx = next(i for i, cmd in enumerate(commands) if cmd.startswith('uv build --wheel'))
+	install_idx = next(i for i, cmd in enumerate(commands) if cmd.startswith('uv pip install '))
+	assert build_idx < install_idx
+	assert '--no-config' not in commands[install_idx]
+	assert '.whl' in commands[install_idx]
 
 
 def publish_steps() -> list[dict]:
