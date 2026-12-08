@@ -760,11 +760,14 @@ def _install(ns: dict, secrets: list) -> tuple[ax.AxHelpers | None, Captcha, Cal
 		)
 		return (response.get('result') or {}).get('value') if isinstance(response, dict) else None
 
-	def sync_policy_guard(session_id=None, target_key=None) -> None:
+	def sync_policy_guard(session_id=None, target_key=None) -> object:
 		try:
-			_record_policy_snapshot(policy_snapshot(session_id))
+			snapshot = policy_snapshot(session_id)
+			_record_policy_snapshot(snapshot)
+			return snapshot
 		except Exception:
 			_mark_policy_unavailable()
+			return None
 
 	def install_policy_guard(session_id=None, target_key=None, *, force_register=False) -> bool:
 		key = policy_target_key(session_id, target_key)
@@ -792,19 +795,30 @@ def _install(ns: dict, secrets: list) -> tuple[ax.AxHelpers | None, Captcha, Cal
 				'Page.addScriptToEvaluateOnNewDocument',
 				session_id,
 				source=guard_source,
-				runImmediately=True,
 			)
 			identifier = registration.get('identifier') if isinstance(registration, dict) else None
 			if not isinstance(identifier, str) or not identifier:
-				_mark_policy_unavailable()
-				return False
+				raise RuntimeError(f'Page.addScriptToEvaluateOnNewDocument returned no identifier: {registration!r}')
+
 			policy_script_ids[key] = identifier
-			sync_policy_guard(session_id, key)
+			# Register for future documents, then initialize the already-open document explicitly.
+			evaluation = raw_cdp(
+				'Runtime.evaluate',
+				session_id,
+				expression=guard_source,
+				returnByValue=True,
+			)
+			if isinstance(evaluation, dict) and evaluation.get('exceptionDetails'):
+				raise RuntimeError(f'Policy guard JavaScript failed to evaluate: {evaluation["exceptionDetails"]!r}')
+			snapshot = sync_policy_guard(session_id, key)
+			if not isinstance(snapshot, dict) or snapshot.get('unavailable'):
+				raise RuntimeError(f'Policy guard verification failed: {snapshot!r}')
 			if _POLICY_STATE['unavailable']:
 				return False
 			policy_installed.add(key)
 			return True
-		except Exception:
+		except Exception as exc:
+			print(f'[policy guard install failed for {key}]: {type(exc).__name__}: {exc}', file=sys.stderr, flush=True)
 			_mark_policy_unavailable()
 			return False
 
