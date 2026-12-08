@@ -765,7 +765,8 @@ def _install(ns: dict, secrets: list) -> tuple[ax.AxHelpers | None, Captcha, Cal
 			snapshot = policy_snapshot(session_id)
 			_record_policy_snapshot(snapshot)
 			return snapshot
-		except Exception:
+		except Exception as exc:
+			print(f'[policy guard snapshot failed]: {type(exc).__name__}: {exc}', file=sys.stderr, flush=True)
 			_mark_policy_unavailable()
 			return None
 
@@ -787,6 +788,7 @@ def _install(ns: dict, secrets: list) -> tuple[ax.AxHelpers | None, Captcha, Cal
 			):
 				_record_policy_snapshot(existing)
 				if _POLICY_STATE['unavailable']:
+					print(f'[existing policy guard unavailable for {key}]: {existing!r}', file=sys.stderr, flush=True)
 					return False
 				policy_installed.add(key)
 				return True
