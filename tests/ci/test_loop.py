@@ -1469,3 +1469,41 @@ async def test_evaluate_policy_guard_blocks_target_raw_execution(daemon, tmp_pat
 	assert result.status == 'completed', result.error
 	assert result.policy_violations == ['unsupported_target_execution']
 	assert result.is_successful() is False
+
+async def test_evaluate_policy_guard_reuses_page_guard_across_repl_runs(daemon, tmp_path):
+	"""A new REPL run must reuse the page guard, not re-patch non-configurable DOM APIs."""
+	first_state = tmp_path / 'first'
+	second_state = tmp_path / 'second'
+	first_state.mkdir()
+	second_state.mkdir()
+
+	first_code = dedent(
+		"""\\
+		from urllib.parse import quote
+		page = 'data:text/html,' + quote('<button id="place" disabled>Place</button>')
+		new_tab(page)
+		wait_for_load()
+		try:
+		    js("document.getElementById('place').disabled = false")
+		except Exception as error:
+		    print(type(error).__name__, str(error))
+		"""
+	)
+	first, _ = await go(
+		daemon,
+		first_state,
+		[('python', {'code': first_code}), ('finish', {'success': True, 'result': 'first run'})],
+	)
+
+	second_code = "new_tab('data:text/html,<title>Second run</title>')\\nwait_for_load()\\npage_info()"
+	second, _ = await go(
+		daemon,
+		second_state,
+		[('python', {'code': second_code}), ('finish', {'success': True, 'result': 'second run'})],
+	)
+
+	assert first.policy_violations == ['disabled_control_bypass']
+	assert first.policy_enforcement_unavailable is False
+	assert second.policy_violations == []
+	assert second.policy_enforcement_unavailable is False
+	assert second.is_successful() is True
