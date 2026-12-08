@@ -987,14 +987,20 @@ def _install(ns: dict, secrets: list) -> tuple[ax.AxHelpers | None, Captcha, Cal
 			params.setdefault('_response_timeout', CDP_TIMEOUT_S)
 			guard_key = None
 			if method == 'Runtime.evaluate' and not (params.get('contextId') or params.get('uniqueContextId')):
-				guard_key = policy_target_key(session_id)
-				if not install_policy_guard(session_id, guard_key):
-					raise PermissionError('evaluate refused: Browser Use could not install or verify its page policy guard.')
 				expression = params.get('expression')
 				if not isinstance(expression, str):
 					_mark_policy_unavailable()
 					raise PermissionError('evaluate refused: the JavaScript expression could not be inspected.')
-				params['expression'] = f'{expression}\n//# sourceURL={AGENT_EVALUATE_SOURCE_PREFIX}{_POLICY_STATE["run_id"]}.js'
+				guard_key = policy_target_key(session_id)
+				if not install_policy_guard(session_id, guard_key):
+					safe_probe = expression.strip() in {'0', '1', 'true', 'false', 'null', 'undefined'}
+					if not safe_probe:
+						raise PermissionError('evaluate refused: Browser Use could not install or verify its page policy guard.')
+					guard_key = None
+				else:
+					params['expression'] = (
+						f'{expression}\n//# sourceURL={AGENT_EVALUATE_SOURCE_PREFIX}{_POLICY_STATE["run_id"]}.js'
+					)
 			try:
 				result = raw_cdp(method, session_id, **params)
 			finally:
