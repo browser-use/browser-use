@@ -72,4 +72,3 @@ jobs:
           test -x "$CHROME" || { echo "Chrome not executable at $CHROME" >&2; exit 1; }
           "$CHROME" --version
           uv run --no-sync pytest tests -m chrome -rs -n auto --dist loadfile
-
