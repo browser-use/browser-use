@@ -737,6 +737,9 @@ def _install(ns: dict, secrets: list) -> tuple[ax.AxHelpers | None, Captcha, Cal
 
 	policy_installed: set[str] = set()
 	policy_targets: dict[str, str | None] = {}
+	# Chrome keeps addScriptToEvaluateOnNewDocument registrations for the lifetime of a target.
+	# Retain each identifier so a run reset can replace the old registration instead of leaking scripts.
+	policy_script_ids: dict[str, str] = {}
 
 	def policy_target_key(session_id=None, target_key=None) -> str:
 		if target_key:
@@ -782,12 +785,17 @@ def _install(ns: dict, secrets: list) -> tuple[ax.AxHelpers | None, Captcha, Cal
 				policy_installed.add(key)
 				return True
 			guard_source = POLICY_GUARD_SOURCE.replace(POLICY_GUARD_KEY, _POLICY_STATE['guard_key'])
-			raw_cdp(
+			registration = raw_cdp(
 				'Page.addScriptToEvaluateOnNewDocument',
 				session_id,
 				source=guard_source,
 				runImmediately=True,
 			)
+			identifier = registration.get('identifier') if isinstance(registration, dict) else None
+			if not isinstance(identifier, str) or not identifier:
+				_mark_policy_unavailable()
+				return False
+			policy_script_ids[key] = identifier
 			sync_policy_guard(session_id, key)
 			if _POLICY_STATE['unavailable']:
 				return False
@@ -809,7 +817,16 @@ def _install(ns: dict, secrets: list) -> tuple[ax.AxHelpers | None, Captcha, Cal
 			_POLICY_STATE['violations'] = []
 			_POLICY_STATE['unavailable'] = False
 		_save_policy_state()
-		sync_all_policy_guards()
+		for key, session_id in list(policy_targets.items()):
+			identifier = policy_script_ids.pop(key, None)
+			policy_installed.discard(key)
+			if identifier is not None:
+				try:
+					raw_cdp('Page.removeScriptToEvaluateOnNewDocument', session_id, identifier=identifier)
+				except Exception:
+					_mark_policy_unavailable()
+			if not install_policy_guard(session_id, key):
+					_mark_policy_unavailable()
 
 	with contextlib.suppress(Exception):  # no daemon yet
 		AGENT_TAB['id'] = raw_send({'meta': 'current_tab'})['targetId']
