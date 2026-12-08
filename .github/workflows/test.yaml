@@ -69,6 +69,7 @@ jobs:
       - env:
           CHROME: ${{ steps.setup-chrome.outputs.chrome-path }}
         run: |
-          test -x "$CHROME" || { echo "Chrome not executable at $CHROME" >&2; exit 1; }
+          CHROME="${CHROME:-$(command -v google-chrome || true)}"
+          test -x "$CHROME" || { echo "google-chrome not found or not executable at $CHROME" >&2; exit 1; }
           "$CHROME" --version
           uv run --no-sync pytest tests -m chrome -rs -n auto --dist loadfile
