@@ -567,3 +567,40 @@ class TestDomainListOptimization:
 		# Should work correctly
 		assert watchdog._is_url_allowed('https://blocked0.com') is False
 		assert watchdog._is_url_allowed('https://example.com') is True
+
+
+class TestFullUrlPatternMatching:
+	"""Full-URL allow/prohibit patterns must be compared on URL boundaries, not raw string prefixes."""
+
+	@staticmethod
+	def _watchdog(**profile_kwargs):
+		from bubus import EventBus
+
+		from browser_use.browser.watchdogs.security_watchdog import SecurityWatchdog
+
+		browser_profile = BrowserProfile(headless=True, user_data_dir=None, **profile_kwargs)
+		browser_session = BrowserSession(browser_profile=browser_profile)
+		return SecurityWatchdog(browser_session=browser_session, event_bus=EventBus())
+
+	def test_domain_prefix_confusion_is_rejected(self):
+		watchdog = self._watchdog(allowed_domains=['https://example.com'])
+
+		assert watchdog._is_url_allowed('https://example.com') is True
+		assert watchdog._is_url_allowed('https://example.com/path?q=1') is True
+		assert watchdog._is_url_allowed('https://example.com:8443/') is True
+		assert watchdog._is_url_allowed('https://example.com.attacker.com/') is False
+		assert watchdog._is_url_allowed('https://example.company/') is False
+
+	def test_userinfo_injection_is_rejected(self):
+		watchdog = self._watchdog(allowed_domains=['https://example.com'])
+
+		assert watchdog._is_url_allowed('https://example.com@attacker.com/') is False
+		assert watchdog._is_url_allowed('https://example.com:pw@attacker.com/') is False
+		assert watchdog._is_url_allowed('https://user:pw@example.com/') is True
+
+	def test_prohibited_full_url_pattern_not_bypassed(self):
+		watchdog = self._watchdog(prohibited_domains=['https://blocked.com'])
+
+		assert watchdog._is_url_allowed('https://blocked.com/x') is False
+		assert watchdog._is_url_allowed('https://user@blocked.com/x') is False
+		assert watchdog._is_url_allowed('https://blocked.com.other.org/') is True

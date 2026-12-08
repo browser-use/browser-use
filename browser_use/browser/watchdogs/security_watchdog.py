@@ -249,11 +249,42 @@ class SecurityWatchdog(BaseWatchdog):
 
 		return True
 
+	@staticmethod
+	def _strip_userinfo(url: str) -> str:
+		"""Remove the `user:pass@` part of the URL authority, if any."""
+		from urllib.parse import urlsplit
+
+		try:
+			parts = urlsplit(url)
+		except ValueError:
+			return url
+		if '@' not in parts.netloc:
+			return url
+		return parts._replace(netloc=parts.netloc.rsplit('@', 1)[1]).geturl()
+
+	@staticmethod
+	def _starts_with_url_prefix(url: str, pattern: str) -> bool:
+		"""Check that `url` starts with `pattern` on a URL boundary.
+
+		A plain `startswith` lets `https://example.com` match `https://example.com.attacker.com/`,
+		so the character after the prefix must start a port, path, query or fragment (or the
+		pattern must already end at such a boundary).
+		"""
+		if not url.startswith(pattern):
+			return False
+		if len(url) == len(pattern) or pattern.endswith(('/', '?', '#')):
+			return True
+		return url[len(pattern)] in '/?#:'
+
 	def _is_url_match(self, url: str, host: str, scheme: str, pattern: str) -> bool:
 		"""Check if a URL matches a pattern."""
 
 		# Full URL for matching (scheme + host)
 		full_url_pattern = f'{scheme}://{host}'
+
+		# Match against the URL as the browser will interpret it: userinfo (user:pass@) is dropped so
+		# that `https://allowed.com@attacker.com/` is treated as a request to attacker.com.
+		url = self._strip_userinfo(url)
 
 		# Handle glob patterns
 		if '*' in pattern:
@@ -283,7 +314,7 @@ class SecurityWatchdog(BaseWatchdog):
 			# Exact match
 			if '://' in pattern:
 				# Full URL pattern
-				if url.startswith(pattern):
+				if self._starts_with_url_prefix(url, pattern):
 					return True
 			else:
 				# Domain-only pattern (case-insensitive comparison)
