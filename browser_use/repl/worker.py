@@ -963,9 +963,7 @@ def _install(ns: dict, secrets: list) -> tuple[ax.AxHelpers | None, Captcha, Cal
 				and params['expression'].strip() in {'0', '1', 'true', 'false', 'null', 'undefined'}
 			)
 			if not safe_probe:
-				raise PermissionError(
-					'This page action is blocked because evaluate policy enforcement could not be verified.'
-				)
+				raise PermissionError('This page action is blocked because evaluate policy enforcement could not be verified.')
 		if known_secrets:
 			refuse_placeholder(method, params)
 		if method == 'DOM.setFileInputFiles':  # browser-harness upload_file() uses this trusted helper path
