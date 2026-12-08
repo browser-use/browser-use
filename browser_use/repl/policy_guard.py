@@ -10,16 +10,17 @@ POLICY_GUARD_KEY = '__BROWSER_USE_POLICY_GUARD_KEY__'
 POLICY_GUARD_RUN_ID = '__BROWSER_USE_POLICY_RUN_ID__'
 
 POLICY_GUARD_SNAPSHOT = (
-	"globalThis['__BROWSER_USE_POLICY_GUARD_KEY__']"
-	" ? globalThis['__BROWSER_USE_POLICY_GUARD_KEY__'].snapshot('__BROWSER_USE_POLICY_RUN_ID__') : null"
+	"globalThis[Symbol.for('browser-use.policy-guard')]"
+	" ? globalThis[Symbol.for('browser-use.policy-guard')].snapshot('__BROWSER_USE_POLICY_RUN_ID__', '__BROWSER_USE_POLICY_GUARD_KEY__') : null"
 )
 
 POLICY_GUARD_SOURCE = r"""
 (() => {
-  const KEY = '__BROWSER_USE_POLICY_GUARD_KEY__';
+  // Keep one guard per document across REPL runs, even when each run has a new verification token.
+  const REGISTRY = Symbol.for('browser-use.policy-guard');
   const AGENT_SOURCE_PREFIX = 'browser-use-agent-evaluate-';
   const GUARD_SOURCE = 'browser-use-policy-guard.js';
-  const existing = globalThis[KEY];
+  const existing = globalThis[REGISTRY];
   if (existing) return;
 
   const apply = Reflect.apply;
@@ -370,11 +371,11 @@ POLICY_GUARD_SOURCE = r"""
   state.unavailable = state.installationUnavailable;
 
   const api = Object.freeze({
-    snapshot(runId) {
+    snapshot(runId, guardKey) {
       const violations = state.violations[runId] || Object.create(null);
       return {
         runId,
-        guardKey: KEY,
+        guardKey,
         blocked: Object.keys(violations).length > 0,
         unavailable: state.unavailable,
         installationFailures: state.installationFailures.slice(),
@@ -382,7 +383,7 @@ POLICY_GUARD_SOURCE = r"""
       };
     }
   });
-  Object.defineProperty(globalThis, KEY, {
+  Object.defineProperty(globalThis, REGISTRY, {
     value: api, writable: false, configurable: false, enumerable: false
   });
 })();
