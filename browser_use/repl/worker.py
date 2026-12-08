@@ -826,7 +826,7 @@ def _install(ns: dict, secrets: list) -> tuple[ax.AxHelpers | None, Captcha, Cal
 				except Exception:
 					_mark_policy_unavailable()
 			if not install_policy_guard(session_id, key):
-					_mark_policy_unavailable()
+				_mark_policy_unavailable()
 
 	with contextlib.suppress(Exception):  # no daemon yet
 		AGENT_TAB['id'] = raw_send({'meta': 'current_tab'})['targetId']
@@ -940,21 +940,18 @@ def _install(ns: dict, secrets: list) -> tuple[ax.AxHelpers | None, Captcha, Cal
 
 	def _cdp(method, session_id=None, **params):
 		frozen = params.pop('_frozen', False)
-		blocked_method = (
-			method.startswith(('DOM.', 'Input.', 'Runtime.', 'Fetch.', 'Network.'))
-			or method in {
-				'Page.navigate',
-				'Page.reload',
-				'Page.setDocumentContent',
-				'Page.addScriptToEvaluateOnNewDocument',
-				'Target.createTarget',
-				'Target.attachToTarget',
-				'Target.sendMessageToTarget',
-				'Target.closeTarget',
-				'Target.detachFromTarget',
-				'Browser.setPermission',
-			}
-		)
+		blocked_method = method.startswith(('DOM.', 'Input.', 'Runtime.', 'Fetch.', 'Network.')) or method in {
+			'Page.navigate',
+			'Page.reload',
+			'Page.setDocumentContent',
+			'Page.addScriptToEvaluateOnNewDocument',
+			'Target.createTarget',
+			'Target.attachToTarget',
+			'Target.sendMessageToTarget',
+			'Target.closeTarget',
+			'Target.detachFromTarget',
+			'Browser.setPermission',
+		}
 		if _policy_locked() and (blocked_method or method.startswith('Browser.')):
 			raise PermissionError('Page actions are disabled after an evaluate policy violation.')
 		if _policy_unavailable() and blocked_method:
@@ -996,9 +993,7 @@ def _install(ns: dict, secrets: list) -> tuple[ax.AxHelpers | None, Captcha, Cal
 				if not isinstance(expression, str):
 					_mark_policy_unavailable()
 					raise PermissionError('evaluate refused: the JavaScript expression could not be inspected.')
-				params['expression'] = (
-					f'{expression}\n//# sourceURL={AGENT_EVALUATE_SOURCE_PREFIX}{_POLICY_STATE["run_id"]}.js'
-				)
+				params['expression'] = f'{expression}\n//# sourceURL={AGENT_EVALUATE_SOURCE_PREFIX}{_POLICY_STATE["run_id"]}.js'
 			try:
 				result = raw_cdp(method, session_id, **params)
 			finally:
