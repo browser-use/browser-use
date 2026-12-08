@@ -772,6 +772,8 @@ def _install(ns: dict, secrets: list) -> tuple[ax.AxHelpers | None, Captcha, Cal
 		if key in policy_installed:
 			return True
 		try:
+			# Page scripts are ignored until the Page domain is enabled on this target.
+			raw_cdp('Page.enable', session_id)
 			raw_cdp('Network.enable', session_id)
 			existing = policy_snapshot(session_id)
 			if (
