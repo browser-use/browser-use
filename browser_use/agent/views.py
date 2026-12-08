@@ -85,7 +85,7 @@ class JudgeDiagnostics:
 	"""result.judge_diagnostics: how the post-run judge ran, without any task content.
 
 	outcome: 'disabled' (Agent(judge=False)), 'skipped' (the run took no steps, so there was nothing to judge),
-	'succeeded' (the judge returned a verdict) or 'failed' (the cached and the separate judge both failed).
+	'succeeded' (the judge returned a verdict) or 'failed' (the judge attempt(s) did not return a verdict).
 	path: how the judge ran — 'cached' (one more turn of the run, read from the prompt cache), 'separate' (a fresh
 	judge_run) or 'cached_then_separate' (the cached turn was rejected, then judge_run ran); None when the judge
 	never ran. usage: the judge's own tokens ({'input', 'output', 'cache_read', 'cache_write', 'requests'}),
