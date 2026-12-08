@@ -55,13 +55,21 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: browser-actions/setup-chrome@48ad923757ca74d66703209fe939badbdf80f2f4 # v2.2.0
+        id: setup-chrome
+        with:
+          chrome-version: stable
       - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
         with:
           enable-cache: true
       - run: uv sync --locked --dev --all-extras --python 3.11
       # --dist loadfile keeps each module, which shares one Chrome, on one worker in file order. Spread per test,
       # test_parallel_browsers_with_bh_runtime_dir_never_share_a_daemon sees both Browsers on one tab (passes alone).
-      # Without google-chrome every chrome test would skip and the job would pass: fail instead, and list skips (-rs)
-      - run: |
-          CHROME="$(command -v google-chrome)" || { echo "google-chrome not found on PATH" >&2; exit 1; }
-          CHROME="$CHROME" uv run --no-sync pytest tests -m chrome -rs -n auto --dist loadfile
+      # Fail if browser setup breaks instead of letting every Chrome test skip.
+      - env:
+          CHROME: ${{ steps.setup-chrome.outputs.chrome-path }}
+        run: |
+          test -x "$CHROME" || { echo "Chrome not executable at $CHROME" >&2; exit 1; }
+          "$CHROME" --version
+          uv run --no-sync pytest tests -m chrome -rs -n auto --dist loadfile
+
