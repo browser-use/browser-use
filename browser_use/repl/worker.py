@@ -792,7 +792,11 @@ def _install(ns: dict, secrets: list) -> tuple[ax.AxHelpers | None, Captcha, Cal
 					return False
 				policy_installed.add(key)
 				return True
-			guard_source = POLICY_GUARD_SOURCE.replace(POLICY_GUARD_KEY, _POLICY_STATE['guard_key'])
+			guard_source = (
+				POLICY_GUARD_SOURCE.replace(POLICY_GUARD_KEY, _POLICY_STATE['guard_key']).replace(
+					POLICY_GUARD_RUN_ID, _POLICY_STATE['run_id']
+				)
+			)
 			registration = raw_cdp(
 				'Page.addScriptToEvaluateOnNewDocument',
 				session_id,
