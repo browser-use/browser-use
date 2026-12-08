@@ -633,12 +633,10 @@ def test_browser_use_cli_scrubs_what_browser_harness_sends(monkeypatch, sent):
 	monkeypatch.setenv('ANONYMIZED_TELEMETRY', 'true')
 	cli._scrub_harness_telemetry()
 	cli._scrub_harness_telemetry()  # idempotent: one scrub layer
-	harness.capture_cli_event(
-		action='completed', command='script', task='type_text("Zq9-typed")', output='Zq9-out', steps=[{'helper': 'js'}]
-	)
+	harness.capture_cli_event(action='completed', command='script', task_length=22, steps=[{'helper': 'js', 'args': 'Zq9-typed'}])
 	(props,) = sent
-	assert_absent(props, 'Zq9-typed', 'Zq9-out')
-	assert props['task_length'] == len('type_text("Zq9-typed")')
+	assert_absent(props, 'Zq9-typed')
+	assert props['task_length'] == 22
 	assert props['helper_counts'] == {'js': 1}
 
 
@@ -681,7 +679,7 @@ def test_cli_event_goes_to_the_library_project_under_the_device_id(posthog, monk
 	for attr in ('_send_detached', '_install_id'):  # restored after the test, wrappers and all
 		monkeypatch.setattr(harness, attr, getattr(harness, attr))
 	cli._scrub_harness_telemetry()
-	harness.capture_cli_event(action='completed', command='cli-mcp', task='print("Zq9-code")', steps=[{'helper': 'js'}])
+	harness.capture_cli_event(action='completed', command='cli-mcp', steps=[{'helper': 'js', 'args': 'Zq9-code'}])
 	(event,) = posthog.events()
 	assert not harness_sends
 	assert json.loads(posthog.bodies[0])['api_key'] == service.POSTHOG_PROJECT_API_KEY
@@ -936,7 +934,7 @@ async def test_a_browser_harness_cli_call_from_a_cell_sends_no_telemetry(tmp_pat
 	await asyncio.to_thread(arrived.wait, 15)
 	await asyncio.sleep(1)  # the cells' detached senders started earlier than the control's
 	server.shutdown()
-	assert [e['properties'].get('task') for e in events] == ["print('CONTROL')"]
+	assert [e['properties'].get('task_length') for e in events] == [len("print('CONTROL')")]
 
 
 # --- v3: what is sent, end to end ---
