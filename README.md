@@ -39,6 +39,8 @@
 
 <br/>
 
+**Browser Use is stealth browser infrastructure for AI agents.** 90.5% through bot walls on [Stealth Bench V2](https://browser-use.com/benchmarks/browsers), #1 of 7 cloud browsers.
+
 The open-source browser agent. Give it a task and the model does it in a real browser by writing Python: one persistent REPL, the [browser-harness](https://github.com/browser-use/browser-harness) helpers and raw Chrome DevTools Protocol (CDP). Runs on any LLM, locally or on [Browser Use Cloud](https://cloud.browser-use.com). MIT licensed.
 
 ```

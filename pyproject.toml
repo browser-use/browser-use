@@ -1,6 +1,6 @@
 [project]
 name = "browser-use"
-description = "Browser agent on Pydantic AI: one persistent Python REPL on raw CDP, cloud or local Chrome"
+description = "Stealth browser infrastructure for AI agents: the open-source browser agent on raw CDP, cloud or local Chrome"
 authors = [{ name = "Gregor Zunic" }]
 version = "1.0.11"
 readme = "README.md"
