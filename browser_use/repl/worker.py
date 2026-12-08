@@ -766,7 +766,7 @@ def _install(ns: dict, secrets: list) -> tuple[ax.AxHelpers | None, Captcha, Cal
 		except Exception:
 			_mark_policy_unavailable()
 
-	def install_policy_guard(session_id=None, target_key=None) -> bool:
+	def install_policy_guard(session_id=None, target_key=None, *, force_register=False) -> bool:
 		key = policy_target_key(session_id, target_key)
 		policy_targets[key] = session_id
 		if key in policy_installed:
@@ -775,7 +775,8 @@ def _install(ns: dict, secrets: list) -> tuple[ax.AxHelpers | None, Captcha, Cal
 			raw_cdp('Network.enable', session_id)
 			existing = policy_snapshot(session_id)
 			if (
-				isinstance(existing, dict)
+				not force_register
+				and isinstance(existing, dict)
 				and existing.get('runId') == _POLICY_STATE['run_id']
 				and existing.get('guardKey') == _POLICY_STATE['guard_key']
 			):
@@ -818,14 +819,16 @@ def _install(ns: dict, secrets: list) -> tuple[ax.AxHelpers | None, Captcha, Cal
 			_POLICY_STATE['unavailable'] = False
 		_save_policy_state()
 		for key, session_id in list(policy_targets.items()):
-			identifier = policy_script_ids.pop(key, None)
-			policy_installed.discard(key)
+			identifier = policy_script_ids.get(key)
 			if identifier is not None:
 				try:
 					raw_cdp('Page.removeScriptToEvaluateOnNewDocument', session_id, identifier=identifier)
 				except Exception:
 					_mark_policy_unavailable()
-			if not install_policy_guard(session_id, key):
+					continue
+				policy_script_ids.pop(key, None)
+			policy_installed.discard(key)
+			if not install_policy_guard(session_id, key, force_register=identifier is not None):
 				_mark_policy_unavailable()
 
 	with contextlib.suppress(Exception):  # no daemon yet
