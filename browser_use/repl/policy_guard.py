@@ -34,6 +34,7 @@ POLICY_GUARD_SOURCE = r"""
   const state = {
     unavailable: false,
     installationUnavailable: false,
+    installationFailures: [],
     agentDispatchDepth: 0,
     violations: Object.create(null)
   };
@@ -101,9 +102,16 @@ POLICY_GUARD_SOURCE = r"""
   }
 
   function patchMethod(prototype, name, wrap, required = true) {
-    if (!prototype) return !required;
+    if (!prototype) {
+      if (required) state.installationFailures.push('method ' + name + ': prototype missing');
+      return !required;
+    }
     const descriptor = Object.getOwnPropertyDescriptor(prototype, name);
     if (!descriptor || typeof descriptor.value !== 'function' || descriptor.configurable !== true) {
+      if (required) {
+        const reason = !descriptor ? 'descriptor missing' : typeof descriptor.value !== 'function' ? 'not a function' : 'not configurable';
+        state.installationFailures.push('method ' + (prototype.constructor && prototype.constructor.name || 'unknown') + '.' + name + ': ' + reason);
+      }
       return !required;
     }
     Object.defineProperty(prototype, name, {
@@ -116,9 +124,16 @@ POLICY_GUARD_SOURCE = r"""
   }
 
   function patchSetter(prototype, name, wrap, required = true) {
-    if (!prototype) return !required;
+    if (!prototype) {
+      if (required) state.installationFailures.push('setter ' + name + ': prototype missing');
+      return !required;
+    }
     const descriptor = Object.getOwnPropertyDescriptor(prototype, name);
     if (!descriptor || typeof descriptor.set !== 'function' || descriptor.configurable !== true) {
+      if (required) {
+        const reason = !descriptor ? 'descriptor missing' : typeof descriptor.set !== 'function' ? 'setter missing' : 'not configurable';
+        state.installationFailures.push('setter ' + (prototype.constructor && prototype.constructor.name || 'unknown') + '.' + name + ': ' + reason);
+      }
       return !required;
     }
     Object.defineProperty(prototype, name, {
@@ -150,6 +165,7 @@ POLICY_GUARD_SOURCE = r"""
 
     const nativeFetch = globalThis.fetch;
     if (typeof nativeFetch !== 'function') {
+      state.installationFailures.push('fetch: unavailable');
       okay = false;
     } else {
       const wrappedFetch = function(input, init) {
@@ -166,7 +182,8 @@ POLICY_GUARD_SOURCE = r"""
         Object.defineProperty(globalThis, 'fetch', {
           value: wrappedFetch, enumerable: true, writable: false, configurable: false
         });
-      } catch (_) {
+      } catch (error) {
+        state.installationFailures.push('fetch: could not wrap (' + String(error) + ')');
         okay = false;
       }
     }
@@ -191,6 +208,7 @@ POLICY_GUARD_SOURCE = r"""
         return apply(nativeSend, this, arguments);
       }) && okay;
     } else {
+      state.installationFailures.push('XMLHttpRequest: unavailable');
       okay = false;
     }
 
@@ -359,6 +377,7 @@ POLICY_GUARD_SOURCE = r"""
         guardKey: KEY,
         blocked: Object.keys(violations).length > 0,
         unavailable: state.unavailable,
+        installationFailures: state.installationFailures.slice(),
         violations: Object.assign({}, violations)
       };
     }
