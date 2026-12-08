@@ -36,6 +36,7 @@ import traceback
 import urllib.parse
 import urllib.request
 from collections import Counter
+from collections.abc import Callable
 from pathlib import Path
 
 from browser_use import ax
@@ -47,6 +48,13 @@ from browser_use.repl.capture import CDP_TIMEOUT_S, SCREENSHOT_TIMEOUT_S, captur
 from browser_use.repl.highlight import Highlighter
 from browser_use.repl.network_idle import wait_for_network_idle
 from browser_use.repl.page_info import install as install_page_info
+from browser_use.repl.policy_guard import (
+	AGENT_EVALUATE_SOURCE_PREFIX,
+	POLICY_GUARD_KEY,
+	POLICY_GUARD_RUN_ID,
+	POLICY_GUARD_SNAPSHOT,
+	POLICY_GUARD_SOURCE,
+)
 from browser_use.repl.session import (
 	MAX_OUTPUT_CHARS,
 	SECRET_PLACEHOLDER,
@@ -111,6 +119,105 @@ def totp(seed: str, now: float | None = None) -> str:
 
 
 STATE = Path(os.environ.get('BU_STATE_DIR', '.browser-use'))
+_POLICY_STATE_PATH = STATE / 'evaluate-policy.json'
+_POLICY_STATE_LOCK = threading.RLock()
+
+
+def _load_policy_state() -> dict:
+	try:
+		data = json.loads(_POLICY_STATE_PATH.read_text(encoding='utf-8'))
+	except (OSError, ValueError, TypeError):
+		return {
+			'run_id': os.urandom(16).hex(),
+			'guard_key': os.urandom(16).hex(),
+			'violations': [],
+			'unavailable': False,
+		}
+	if not isinstance(data, dict):
+		return {
+			'run_id': os.urandom(16).hex(),
+			'guard_key': os.urandom(16).hex(),
+			'violations': [],
+			'unavailable': False,
+		}
+	violations = data.get('violations')
+	run_id = data.get('run_id')
+	guard_key = data.get('guard_key')
+	if not isinstance(run_id, str) or not re.fullmatch(r'[0-9a-f]{32}', run_id):
+		run_id = os.urandom(16).hex()
+	if not isinstance(guard_key, str) or not re.fullmatch(r'[0-9a-f]{32}', guard_key):
+		guard_key = os.urandom(16).hex()
+	return {
+		'run_id': run_id,
+		'guard_key': guard_key,
+		'violations': sorted({str(code) for code in violations if isinstance(code, str)}) if isinstance(violations, list) else [],
+		'unavailable': bool(data.get('unavailable')),
+	}
+
+
+_POLICY_STATE = _load_policy_state()
+
+
+def _save_policy_state() -> None:
+	with _POLICY_STATE_LOCK:
+		_POLICY_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+		temporary = _POLICY_STATE_PATH.with_suffix('.tmp')
+		temporary.write_text(json.dumps(_POLICY_STATE, sort_keys=True), encoding='utf-8')
+		os.replace(temporary, _POLICY_STATE_PATH)
+
+
+def _record_policy_violation(code: str) -> None:
+	with _POLICY_STATE_LOCK:
+		_POLICY_STATE['violations'] = sorted(set(_POLICY_STATE['violations']) | {code})
+	_save_policy_state()
+
+
+def _mark_policy_unavailable() -> None:
+	with _POLICY_STATE_LOCK:
+		_POLICY_STATE['unavailable'] = True
+	_save_policy_state()
+
+
+def _record_policy_snapshot(snapshot: object) -> None:
+	if not isinstance(snapshot, dict):
+		_mark_policy_unavailable()
+		return
+	if snapshot.get('runId') != _POLICY_STATE['run_id'] or snapshot.get('guardKey') != _POLICY_STATE['guard_key']:
+		_mark_policy_unavailable()
+		return
+	if snapshot.get('unavailable'):
+		_mark_policy_unavailable()
+	violations = snapshot.get('violations')
+	if not isinstance(violations, dict):
+		_mark_policy_unavailable()
+		return
+	codes = {str(code) for code, count in violations.items() if isinstance(count, int) and count > 0}
+	if codes:
+		with _POLICY_STATE_LOCK:
+			_POLICY_STATE['violations'] = sorted(set(_POLICY_STATE['violations']) | codes)
+		_save_policy_state()
+
+
+def _policy_locked() -> bool:
+	"""A confirmed policy violation: stop all further browser actions."""
+	with _POLICY_STATE_LOCK:
+		return bool(_POLICY_STATE['violations'])
+
+
+def _policy_unavailable() -> bool:
+	"""The guard could not be verified: block page execution and mutation APIs."""
+	with _POLICY_STATE_LOCK:
+		return bool(_POLICY_STATE['unavailable'])
+
+
+def _policy_summary() -> dict:
+	with _POLICY_STATE_LOCK:
+		return {
+			'policy_violations': list(_POLICY_STATE['violations']),
+			'policy_enforcement_unavailable': bool(_POLICY_STATE['unavailable']),
+		}
+
+
 images: list[dict] = []
 NAVIGATING = ('Page.navigate', 'Target.createTarget')
 STAT_EVENTS = {'BrowserUse.captchaSolverStarted': 'captcha_started'}
@@ -522,7 +629,31 @@ EDITABLE = """function () {
 }"""
 
 
-def _install(ns: dict, secrets: list) -> tuple[ax.AxHelpers | None, Captcha]:
+def _install(ns: dict, secrets: list) -> tuple[ax.AxHelpers | None, Captcha, Callable[[str], None], Callable[[], None]]:
+	def observe_policy_requests(events: object) -> None:
+		"""Catch direct state-changing requests even when page code retained a native network function."""
+		if not isinstance(events, list):
+			return
+		for event in events:
+			if not isinstance(event, dict) or event.get('method') != 'Network.requestWillBeSent':
+				continue
+			params = event.get('params')
+			if not isinstance(params, dict):
+				continue
+			request = params.get('request')
+			initiator = params.get('initiator')
+			if not isinstance(request, dict) or not isinstance(initiator, dict):
+				continue
+			if str(request.get('method', 'GET')).upper() in {'GET', 'HEAD', 'OPTIONS'}:
+				continue
+			stack = initiator.get('stack')
+			frames = stack.get('callFrames') if isinstance(stack, dict) else None
+			if not isinstance(frames, list) or not frames or not isinstance(frames[0], dict):
+				continue
+			expected_source = f'{AGENT_EVALUATE_SOURCE_PREFIX}{_POLICY_STATE["run_id"]}.js'
+			if frames[0].get('url') == expected_source:
+				_record_policy_violation('direct_state_changing_request')
+
 	env = dict(os.environ)  # the allowlisted env the parent gave us
 	from browser_harness import helpers  # loads .env files and agent_helpers.py into this process
 
@@ -530,8 +661,19 @@ def _install(ns: dict, secrets: list) -> tuple[ax.AxHelpers | None, Captcha]:
 	os.environ.update(env)
 
 	raw_send = helpers._send
+	trusted_cdp_depth = threading.local()
 
 	def send(req, *args, **kwargs):  # every drain_events() read, also bu's background one, feeds the event counts
+		meta = req.get('meta') if isinstance(req, dict) else None
+		if _policy_locked() and meta in {'new_tab', 'switch_tab', 'close_tab', 'set_session'}:
+			raise PermissionError('Browser-harness navigation and tab actions are disabled after an evaluate policy violation.')
+		if _policy_unavailable() and meta in {'switch_tab', 'close_tab', 'set_session'}:
+			raise PermissionError('Tab changes are disabled because evaluate policy enforcement could not be verified.')
+		if isinstance(req, dict) and req.get('method') and not getattr(trusted_cdp_depth, 'depth', 0):
+			_record_policy_violation('raw_cdp_transport_bypass')
+			raise PermissionError(
+				'Raw browser-harness._send() CDP requests are blocked by the evaluate policy guard; use cdp() instead.'
+			)
 		if (size := len(json.dumps(req))) > MAX_IPC_REQUEST:
 			label = req.get('method') or req.get('meta') or 'request'
 			raise ValueError(
@@ -554,6 +696,7 @@ def _install(ns: dict, secrets: list) -> tuple[ax.AxHelpers | None, Captcha]:
 			on_tab(meta, tab)
 		if meta == 'drain_events' and isinstance(r, dict):
 			stats.observe(r.get('events'))
+			observe_policy_requests(r.get('events'))
 		return r
 
 	def on_tab(meta: str, tab: str) -> None:
@@ -567,6 +710,8 @@ def _install(ns: dict, secrets: list) -> tuple[ax.AxHelpers | None, Captcha]:
 			with contextlib.suppress(Exception):
 				raw_send({'method': 'Target.activateTarget', 'params': {'targetId': tab}})
 		unmark()
+		if not install_policy_guard(target_key=f'tab:{tab}'):
+			raise PermissionError('Browser Use could not install and verify the evaluate policy guard on this tab.')
 
 	def unmark() -> None:
 		"""Keep the attached tab's title free of a shared daemon's horse (UNMARK_JS), on this page and the next ones."""
@@ -578,10 +723,99 @@ def _install(ns: dict, secrets: list) -> tuple[ax.AxHelpers | None, Captcha]:
 
 	helpers._send = send
 	helpers.new_tab = _quiet_new_tab(helpers.new_tab)
-	raw_cdp = helpers.cdp
+	raw_helpers_cdp = helpers.cdp
+
+	def raw_cdp(method, session_id=None, **params):
+		depth = getattr(trusted_cdp_depth, 'depth', 0)
+		trusted_cdp_depth.depth = depth + 1
+		try:
+			return raw_helpers_cdp(method, session_id, **params)
+		finally:
+			trusted_cdp_depth.depth = depth
+
+	_save_policy_state()
+
+	policy_installed: set[str] = set()
+	policy_targets: dict[str, str | None] = {}
+
+	def policy_target_key(session_id=None, target_key=None) -> str:
+		if target_key:
+			return target_key
+		if session_id is not None:
+			return f'session:{session_id}'
+		return f'tab:{AGENT_TAB["id"] or "current"}'
+
+	def policy_snapshot(session_id=None) -> object:
+		snapshot_expression = POLICY_GUARD_SNAPSHOT.replace(POLICY_GUARD_KEY, _POLICY_STATE['guard_key']).replace(
+			POLICY_GUARD_RUN_ID, _POLICY_STATE['run_id']
+		)
+		response = raw_cdp(
+			'Runtime.evaluate',
+			session_id,
+			expression=snapshot_expression,
+			returnByValue=True,
+		)
+		return (response.get('result') or {}).get('value') if isinstance(response, dict) else None
+
+	def sync_policy_guard(session_id=None, target_key=None) -> None:
+		try:
+			_record_policy_snapshot(policy_snapshot(session_id))
+		except Exception:
+			_mark_policy_unavailable()
+
+	def install_policy_guard(session_id=None, target_key=None) -> bool:
+		key = policy_target_key(session_id, target_key)
+		policy_targets[key] = session_id
+		if key in policy_installed:
+			return True
+		try:
+			raw_cdp('Network.enable', session_id)
+			existing = policy_snapshot(session_id)
+			if (
+				isinstance(existing, dict)
+				and existing.get('runId') == _POLICY_STATE['run_id']
+				and existing.get('guardKey') == _POLICY_STATE['guard_key']
+			):
+				_record_policy_snapshot(existing)
+				if _POLICY_STATE['unavailable']:
+					return False
+				policy_installed.add(key)
+				return True
+			guard_source = POLICY_GUARD_SOURCE.replace(POLICY_GUARD_KEY, _POLICY_STATE['guard_key'])
+			raw_cdp(
+				'Page.addScriptToEvaluateOnNewDocument',
+				session_id,
+				source=guard_source,
+				runImmediately=True,
+			)
+			sync_policy_guard(session_id, key)
+			if _POLICY_STATE['unavailable']:
+				return False
+			policy_installed.add(key)
+			return True
+		except Exception:
+			_mark_policy_unavailable()
+			return False
+
+	def sync_all_policy_guards() -> None:
+		for key, session_id in list(policy_targets.items()):
+			sync_policy_guard(session_id, key)
+
+	def reset_policy_guard(run_id: str) -> None:
+		if not re.fullmatch(r'[0-9a-f]{32}', run_id):
+			raise ValueError('Invalid Browser Use policy run id.')
+		with _POLICY_STATE_LOCK:
+			_POLICY_STATE['run_id'] = run_id
+			_POLICY_STATE['violations'] = []
+			_POLICY_STATE['unavailable'] = False
+		_save_policy_state()
+		sync_all_policy_guards()
+
 	with contextlib.suppress(Exception):  # no daemon yet
 		AGENT_TAB['id'] = raw_send({'meta': 'current_tab'})['targetId']
 		unmark()
+		if AGENT_TAB['id']:
+			install_policy_guard(target_key=f'tab:{AGENT_TAB["id"]}')
 	cloud = os.environ.get('BU_REMOTE_BROWSER') == '1'
 	rules = DomainRules.from_json(os.environ.get('BU_DOMAINS'))
 	tabs_file = os.environ.get('BU_TABS_FILE')  # Browser('chrome') with domain restrictions
@@ -689,28 +923,78 @@ def _install(ns: dict, secrets: list) -> tuple[ax.AxHelpers | None, Captcha]:
 
 	def _cdp(method, session_id=None, **params):
 		frozen = params.pop('_frozen', False)
+		blocked_method = (
+			method.startswith(('DOM.', 'Input.', 'Runtime.', 'Fetch.', 'Network.'))
+			or method in {
+				'Page.navigate',
+				'Page.reload',
+				'Page.setDocumentContent',
+				'Page.addScriptToEvaluateOnNewDocument',
+				'Target.createTarget',
+				'Target.attachToTarget',
+				'Target.sendMessageToTarget',
+				'Target.closeTarget',
+				'Target.detachFromTarget',
+				'Browser.setPermission',
+			}
+		)
+		if _policy_locked() and (blocked_method or method.startswith('Browser.')):
+			raise PermissionError('Page actions are disabled after an evaluate policy violation.')
+		if _policy_unavailable() and blocked_method:
+			# A few fake CDP endpoints used by Browser Use control-plane tests expose Runtime.evaluate('1')
+			# as a literal connectivity probe but have no page execution context to guard.
+			safe_probe = (
+				method == 'Runtime.evaluate'
+				and isinstance(params.get('expression'), str)
+				and params['expression'].strip() in {'0', '1', 'true', 'false', 'null', 'undefined'}
+			)
+			if not safe_probe:
+				raise PermissionError(
+					'This page action is blocked because evaluate policy enforcement could not be verified.'
+				)
 		if known_secrets:
 			refuse_placeholder(method, params)
-		if method == 'DOM.setFileInputFiles':  # local paths, also on a remote browser (bu's recipe on the cloud default)
+		if method == 'DOM.setFileInputFiles':  # browser-harness upload_file() uses this trusted helper path
 			set_input_files(session_id, params)
 			return {}
+		if method == 'Target.createTarget':
+			url = params.get('url')
+			if url not in (None, '', 'about:blank'):
+				raise PermissionError(
+					'Target.createTarget with a URL is blocked. Create a blank target, attach the guard, then navigate.'
+				)
 		if method in NAVIGATING:
 			check_url(params.get('url', ''))
-			attached = method == 'Page.navigate' and session_id is None  # else another tab's session, or a new tab
+			attached = method == 'Page.navigate' and session_id is None
 			stats.url(params.get('url'), navigation=True, tab=_attached_tab() if attached else None)
-		# browser-harness sends its Windows key code as nativeVirtualKeyCode; macOS Chrome reads it as a Mac one, so a
-		# printable press_key() on a visible tab also opened chrome://settings/help. 0.x never sent it.
 		params.pop('nativeVirtualKeyCode', None)
 		if method != 'Page.captureScreenshot':
-			# browser-harness defaults to 5s IPC; heavy cloud pages (Maps, TripAdvisor) blew it on navigate/evaluate/input.
 			params.setdefault('_response_timeout', CDP_TIMEOUT_S)
-			result = raw_cdp(method, session_id, **params)
+			guard_key = None
+			if method == 'Runtime.evaluate' and not (params.get('contextId') or params.get('uniqueContextId')):
+				guard_key = policy_target_key(session_id)
+				if not install_policy_guard(session_id, guard_key):
+					raise PermissionError('evaluate refused: Browser Use could not install or verify its page policy guard.')
+				expression = params.get('expression')
+				if not isinstance(expression, str):
+					_mark_policy_unavailable()
+					raise PermissionError('evaluate refused: the JavaScript expression could not be inspected.')
+				params['expression'] = (
+					f'{expression}\n//# sourceURL={AGENT_EVALUATE_SOURCE_PREFIX}{_POLICY_STATE["run_id"]}.js'
+				)
+			try:
+				result = raw_cdp(method, session_id, **params)
+			finally:
+				if guard_key is not None:
+					sync_policy_guard(session_id, guard_key)
+			if method == 'Target.attachToTarget' and isinstance(result, dict) and result.get('sessionId'):
+				attached_session = str(result['sessionId'])
+				if not install_policy_guard(attached_session, f'session:{attached_session}'):
+					raise PermissionError('Browser Use could not install the page policy guard in the attached session.')
 			if method == 'Page.navigate' and isinstance(result, dict) and result.get('errorText'):
 				stats.nav_failed(result['errorText'])
 			if highlight:
 				highlight.after(method, session_id, params)
-			# Browser._touched_tabs: the agent's tabs are the ones it created or attached to (switch_tab), even one it
-			# left within the same cell; a tab of yours it never touched is not swept
 			tab = params.get('targetId') if method == 'Target.attachToTarget' else None
 			if method == 'Target.createTarget' and isinstance(result, dict):
 				tab = result.get('targetId')
@@ -718,15 +1002,16 @@ def _install(ns: dict, secrets: list) -> tuple[ax.AxHelpers | None, Captcha]:
 				with contextlib.suppress(OSError), open(tabs_file, 'a') as f:
 					f.write(f'{tab}\n')
 			return result
-		with highlight.hidden() if highlight else contextlib.nullcontext():  # the model never sees a highlight
+		with highlight.hidden() if highlight else contextlib.nullcontext():
 			result = capture(raw_cdp, helpers.current_tab, session_id, activate=cloud, frozen=frozen, **params)
-		# Every screenshot the agent takes is shown to the model as a native image.
 		if isinstance(result, dict) and result.get('data'):
 			fmt = params.get('format', 'png')
 			_add_image(base64.b64decode(result['data']), f'image/{"jpeg" if fmt == "jpeg" else fmt}')
 		return result
 
 	def plain(method, session_id=None, **params):
+		if _policy_locked() or _policy_unavailable():
+			raise PermissionError('File and DOM operations are disabled after an evaluate policy block.')
 		return raw_cdp(method, session_id, _response_timeout=params.pop('_response_timeout', CDP_TIMEOUT_S), **params)
 
 	def set_input_files(session_id, params) -> int:
@@ -737,7 +1022,6 @@ def _install(ns: dict, secrets: list) -> tuple[ax.AxHelpers | None, Captcha]:
 		return set_files(functools.partial(plain, session_id=session_id), object_id, params.get('files') or [], cloud)
 
 	dialog_aware, cdp = cdp, functools.wraps(raw_cdp)(timed)
-	helpers.cdp = cdp  # capture_screenshot() and friends go through the wrapper too
 	helpers.http_get = http_get
 	helpers.wait_for_network_idle = wait_for_network_idle  # browser-4; delete with network_idle.py at harness >= 0.1.14
 	install_page_info()  # cli-1: waits for a new document's <html>; delete with page_info.py
@@ -757,9 +1041,41 @@ def _install(ns: dict, secrets: list) -> tuple[ax.AxHelpers | None, Captcha]:
 	# browser-harness 0.1.14's report_run(): the Agent's judge reports the run (report_issue is the REPL's own, main())
 	ns.pop('report_run', None)
 
-	@functools.wraps(cdp)
-	def agent_cdp(method, session_id=None, **params):  # the agent's own cdp() calls, counted by method
+	def agent_cdp(method, session_id=None, **params):  # every public cdp() entry point, counted by method
 		stats.count('cdp', str(method))
+		if method == 'Runtime.evaluate' and (params.get('contextId') or params.get('uniqueContextId')):
+			_record_policy_violation('unsupported_runtime_context')
+			raise PermissionError(
+				'Runtime.evaluate with an explicit execution context is not supported by the evaluate policy guard; '
+				'use js() or the attached page context.'
+			)
+		if method in {'Runtime.compileScript', 'Runtime.runScript', 'Runtime.evaluateWithArguments'}:
+			_record_policy_violation('unsupported_runtime_execution')
+			raise PermissionError('This Runtime execution path is blocked by the evaluate policy guard.')
+		if method == 'Runtime.callFunctionOn':
+			_record_policy_violation('unsupported_runtime_call')
+			raise PermissionError('Runtime.callFunctionOn is blocked by the evaluate policy guard; use js() for page JavaScript.')
+		if method in {'Target.createTarget', 'Target.sendMessageToTarget'}:
+			_record_policy_violation('unsupported_target_execution')
+			raise PermissionError(
+				'Target-level raw execution is blocked by the evaluate policy guard; use new_tab() and supported cdp() calls.'
+			)
+		if method in {
+			'DOM.setAttributeValue',
+			'DOM.removeAttribute',
+			'DOM.setAttributesAsText',
+			'DOM.setNodeValue',
+			'DOM.setOuterHTML',
+			'DOM.removeNode',
+			'DOM.setNodeName',
+		}:
+			_record_policy_violation('direct_dom_mutation')
+			raise PermissionError(
+				'Direct DOM mutation through CDP is blocked by the evaluate policy guard; use an allowed browser interaction.'
+			)
+		if method == 'Page.addScriptToEvaluateOnNewDocument':
+			_mark_policy_unavailable()
+			raise PermissionError('Agent-injected page scripts are not supported while policy enforcement is active.')
 		if method == 'Input.insertText':
 			stats.record_typed(params.get('text'))
 		elif method == 'Input.dispatchKeyEvent' and params.get('text'):  # keyDown or char; keyUp and rawKeyDown type nothing
@@ -768,6 +1084,7 @@ def _install(ns: dict, secrets: list) -> tuple[ax.AxHelpers | None, Captcha]:
 			stats.end_keys()
 		return cdp(method, session_id, **params)
 
+	helpers.cdp = agent_cdp
 	ns['cdp'] = agent_cdp
 
 	shots = STATE / 'screenshots'
@@ -805,13 +1122,13 @@ def _install(ns: dict, secrets: list) -> tuple[ax.AxHelpers | None, Captcha]:
 				return str(tree['frame'].get('url') or '')
 			return next((u for c in tree.get('childFrames') or [] if (u := find(c)) is not None), None)
 
-		return find(helpers.cdp('Page.getFrameTree', session_id=session)['frameTree'])
+		return find(raw_cdp('Page.getFrameTree', session_id=session)['frameTree'])
 
 	def _focused(session: str | None, frame_id: str) -> dict | None:
 		"""DOM.describeNode of the focused element in a frame's document, through open and closed shadow roots, read
 		in an isolated world: page JS cannot change what document.activeElement reports there. None when none.
 		'_editable': whether typed keys edit it (an enabled, writable text field or contenteditable); None if unknown."""
-		cdp_ = helpers.cdp
+		cdp_ = raw_cdp
 
 		def described(obj: str) -> dict:
 			node = cdp_('DOM.describeNode', session_id=session, objectId=obj)['node']
@@ -856,7 +1173,7 @@ def _install(ns: dict, secrets: list) -> tuple[ax.AxHelpers | None, Captcha]:
 		the top frame into nested frames, cross-site iframe targets included (the attached tab's own target would type
 		into a focused attacker iframe). Raises when it cannot be established."""
 		session: str | None = None
-		frame_id = helpers.cdp('Page.getFrameTree')['frameTree']['frame']['id']
+		frame_id = raw_cdp('Page.getFrameTree')['frameTree']['frame']['id']
 		attached: list[str] = []
 		try:
 			for _ in range(16):
@@ -871,10 +1188,10 @@ def _install(ns: dict, secrets: list) -> tuple[ax.AxHelpers | None, Captcha]:
 					raise RuntimeError('focused frame has no id')
 				if _frame_url(session, child) is None:  # another process: a cross-site iframe target, frame id = target id
 					# listing the targets first also makes Chrome accept the attach ("No target with given id" without)
-					targets = helpers.cdp('Target.getTargets')['targetInfos']
+					targets = raw_cdp('Target.getTargets')['targetInfos']
 					if not any(t['targetId'] == child and t['type'] == 'iframe' for t in targets):
 						raise RuntimeError('focused frame is neither in the frame tree nor an iframe target')
-					sid = helpers.cdp('Target.attachToTarget', targetId=child, flatten=True)['sessionId']
+					sid = raw_cdp('Target.attachToTarget', targetId=child, flatten=True)['sessionId']
 					attached.append(sid)
 					session = sid
 				frame_id = child
@@ -882,7 +1199,7 @@ def _install(ns: dict, secrets: list) -> tuple[ax.AxHelpers | None, Captcha]:
 		finally:
 			for attached_sid in attached:
 				with contextlib.suppress(Exception):
-					helpers.cdp('Target.detachFromTarget', sessionId=attached_sid)
+					raw_cdp('Target.detachFromTarget', sessionId=attached_sid)
 
 	def _type_keys(value: str) -> None:
 		# Key events per character, as 0.x typed sensitive_data: forms that react to keydown/keyup (enable the submit
@@ -895,22 +1212,24 @@ def _install(ns: dict, secrets: list) -> tuple[ax.AxHelpers | None, Captcha]:
 			elif ch.isprintable():
 				helpers.press_key(ch)
 			else:
-				helpers.cdp('Input.insertText', text=ch)
+				raw_cdp('Input.insertText', text=ch)
 
 	def type_secret(name, id=None):
 		"""Type the secret called `name` into the input with backendNodeId `id`, replacing its text, or into the focused
 		element. Its value is hidden from your text output.
 		A domain-scoped secret types only while the frame that receives the text matches its domain. A secret whose
 		name ends in 'bu_2fa_code' is a TOTP seed: the current 6-digit code is typed, never the seed (0.x)."""
+		if _policy_locked() or _policy_unavailable():
+			raise PermissionError('Typing is disabled because evaluate policy enforcement was violated or unavailable.')
 		candidates = [(totp(v) if name.endswith('bu_2fa_code') else v, scope) for n, v, scope in secrets if n == name]
 		if not candidates:
 			raise KeyError(f'No secret named {name!r}; secret_names() lists them')
 		scoped = [(v, scope) for v, scope in candidates if scope is not None]
 		if id is not None:  # Pi's fillSecret(name, backendNodeId); focus and select the text so the keys replace it, as bu.type
-			helpers.cdp('DOM.focus', backendNodeId=id)
+			raw_cdp('DOM.focus', backendNodeId=id)
 			a = {'key': 'a', 'code': 'KeyA', 'windowsVirtualKeyCode': 65, 'modifiers': 2}
-			helpers.cdp('Input.dispatchKeyEvent', type='rawKeyDown', **a, commands=['selectAll'])
-			helpers.cdp('Input.dispatchKeyEvent', type='keyUp', **a)
+			raw_cdp('Input.dispatchKeyEvent', type='rawKeyDown', **a, commands=['selectAll'])
+			raw_cdp('Input.dispatchKeyEvent', type='keyUp', **a)
 		try:  # the browser's own records (frame trees, isolated worlds), never page JS
 			url, node = _recipient()
 		except Exception:  # unknown recipient: scoped secrets fail closed below
@@ -982,7 +1301,7 @@ def _install(ns: dict, secrets: list) -> tuple[ax.AxHelpers | None, Captcha]:
 		if name not in ('cdp', 'print') and not name.startswith('_') and inspect.isroutine(value):
 			if getattr(value, '__module__', None) in own:
 				ns[name] = _counted(name, value)
-	return bu, captcha
+	return bu, captcha, reset_policy_guard, sync_all_policy_guards
 
 
 def _ask_parent(rfile, wfile):
@@ -1286,7 +1605,7 @@ def main() -> None:
 	sys.stderr.reconfigure(encoding='utf-8', line_buffering=True)  # type: ignore[attr-defined]
 	_redact_between_cells(secrets)  # after reconfigure(): it seeks, which a pipe refuses
 	ns: dict = {'__name__': '__main__', '__bu_display': _display}
-	bu, captcha = _install(ns, secrets)
+	bu, captcha, reset_policy_guard, sync_all_policy_guards = _install(ns, secrets)
 	ask = _ask_parent(rfile, wfile)
 	if init.get('search'):
 		ns['search'] = _counted('search', _search(ask))
@@ -1322,13 +1641,21 @@ def main() -> None:
 		os.dup2(wfd, 2)
 		os.close(wfd)
 		try:
-			_back_to_agent_tab()
-			if msg['op'] == 'exec':
-				_run(_compile(msg['code'], msg['n']), ns, loop)
-			else:  # 'eval': read an existing value for delivery
-				obj = compile(msg['code'], '<finish>', 'eval', flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)
-				value = _run(obj, ns, loop) if obj.co_flags & inspect.CO_COROUTINE else eval(obj, ns)
-				value = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, default=_jsonable)
+			if msg['op'] == 'policy_reset':
+				reset_policy_guard(msg['code'])
+				value = 'Policy state reset for the new agent run.'
+			elif msg['op'] == 'policy_sync':
+				sync_all_policy_guards()
+				value = 'Policy state synchronized.'
+			else:
+				_back_to_agent_tab()
+				sync_all_policy_guards()
+				if msg['op'] == 'exec':
+					_run(_compile(msg['code'], msg['n']), ns, loop)
+				else:  # 'eval': read an existing value for delivery
+					obj = compile(msg['code'], '<finish>', 'eval', flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)
+					value = _run(obj, ns, loop) if obj.co_flags & inspect.CO_COROUTINE else eval(obj, ns)
+					value = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, default=_jsonable)
 		except BaseException as e:  # - the agent sees every failure
 			error_type = error_class(e)  # telemetry: a class the model's code defined is 'custom'
 			if isinstance(e, (SystemExit, KeyboardInterrupt)):
@@ -1347,6 +1674,8 @@ def main() -> None:
 				print(notice)
 			with contextlib.suppress(Exception):  # local: nothing else reads the daemon's events between cells
 				captcha.pump()
+			with contextlib.suppress(Exception):
+				sync_all_policy_guards()
 			with stats.lock:
 				started, stats.started = stats.started, []
 			if started:  # 0.x told the model too; buried in drain_events() output, it clicked again ('x (1).csv')
@@ -1364,6 +1693,7 @@ def main() -> None:
 		if hint := _rotate_hint(ns, raw, rotate_hinted):
 			output = f'{output}\n{hint}'.strip()
 		cell_stats = stats.take()
+		cell_stats.update(_policy_summary())
 		cell_stats['cut'] = len(raw) > MAX_OUTPUT_CHARS
 		send(
 			{

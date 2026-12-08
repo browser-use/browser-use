@@ -102,6 +102,9 @@ class AgentHistoryList:
 	downloads: list[Path] = field(default_factory=list)  # files this run downloaded, in agent.workspace/downloads
 	# the judge's verdict, labels and gotchas (Agent(judge=True), the default); None when off, not run or failed
 	judgement: Judgement | None = None
+	# Direct evaluate/CDP policy attempts blocked during this run.
+	policy_violations: list[str] = field(default_factory=list)
+	policy_enforcement_unavailable: bool = False
 
 	def __post_init__(self) -> None:
 		if self.status != 'completed':
@@ -141,10 +144,12 @@ class AgentHistoryList:
 		return self.status == 'completed'
 
 	def is_successful(self) -> bool | None:
-		"""The agent's verdict: True / False from finish(..., success); None when there is no verdict: the run did not
-		finish, or the agent answered in plain text or gave no success (0.x done defaulted it to True). For the 0.x
-		default use `is_done() and success is not False`. is_done() only says the run completed."""
-		return self.success if self.status == 'completed' else None
+		"""The agent's verdict, forced false when evaluate policy enforcement blocked or could not verify an action."""
+		if self.status != 'completed':
+			return None
+		if self.policy_violations or self.policy_enforcement_unavailable:
+			return False
+		return self.success
 
 	def errors(self) -> list[str]:
 		"""The error that ended the run, if any. Unlike 0.x (one entry per step), cell errors the agent recovered from

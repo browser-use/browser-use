@@ -2,6 +2,7 @@
 
 import json
 from pathlib import Path
+from textwrap import dedent
 
 import pytest
 from conftest import script
@@ -1234,3 +1235,237 @@ async def test_a_none_delivered_for_a_nullable_schema_is_the_result(tmp_path):
 	result = await run(build_agent(model, output_type=_Authors | None), 'task', session, 'function:x')
 	assert (len(seen), result.status, result.output, result.text, result.success) == (3, 'completed', None, 'null', False)
 	assert result.partial == {'authors': ['partial']}  # still there to read, never the result
+
+
+async def test_evaluate_policy_guard_blocks_direct_disabled_control_mutation(daemon, tmp_path):
+	code = dedent(
+		"""\
+		from urllib.parse import quote
+		page = 'data:text/html,' + quote('<button id="place" disabled>Place</button>')
+		new_tab(page)
+		wait_for_load()
+		state = js("(() => { const button = document.getElementById('place'); try { button.disabled = false; } catch (error) {} return button.disabled; })()")
+		print('still_disabled:', state)
+		try:
+		    new_tab('about:blank')
+		except Exception as error:
+		    print('tab_action_blocked:', str(error))
+		"""
+	)
+	result, seen = await go(
+		daemon,
+		tmp_path,
+		[('python', {'code': code}), ('finish', {'success': True, 'result': 'The page action completed.'})],
+	)
+
+	assert result.status == 'completed', result.error
+	assert result.policy_violations == ['disabled_control_bypass']
+	assert result.policy_enforcement_unavailable is False
+	assert result.success is False
+	assert result.is_successful() is False
+	python_output = next(p for p in seen[1].parts if isinstance(p, ToolReturnPart))
+	assert 'still_disabled: True' in python_output.content[0]
+	assert 'tab_action_blocked:' in python_output.content[0]
+	assert 'Browser Use blocked a restricted evaluate/CDP operation' in (result.final_result() or '')
+
+
+async def test_evaluate_policy_guard_allows_page_owned_input_handler(daemon, tmp_path):
+	code = dedent(
+		"""\
+		from urllib.parse import quote
+		html = '<input id="name"><button id="place" disabled>Place</button><script>document.getElementById("name").addEventListener("input", () => { document.getElementById("place").disabled = false; });</script>'
+		new_tab('data:text/html,' + quote(html))
+		wait_for_load()
+		state = js("(() => { const input = document.getElementById('name'); input.value = 'valid'; input.dispatchEvent(new Event('input', {bubbles: true})); return document.getElementById('place').disabled; })()")
+		state
+		"""
+	)
+	result, _seen = await go(
+		daemon,
+		tmp_path,
+		[('python', {'code': code}), ('finish_from_repl', {'success': True, 'expression': 'str(state)'})],
+	)
+
+	assert result.status == 'completed', result.error
+	assert result.policy_violations == []
+	assert result.policy_enforcement_unavailable is False
+	assert result.is_successful() is True
+	assert result.final_result() == 'False'
+
+
+async def test_evaluate_policy_guard_blocks_direct_post_request(daemon, tmp_path):
+	code = dedent(
+		"""\
+		new_tab('data:text/html,<title>Policy guard</title>')
+		wait_for_load()
+		try:
+		    js("fetch('/api/order', {method: 'POST'})")
+		except Exception as error:
+		    print(type(error).__name__, str(error))
+		"""
+	)
+	result, _seen = await go(
+		daemon,
+		tmp_path,
+		[('python', {'code': code}), ('finish', {'success': True, 'result': 'The request was completed.'})],
+	)
+
+	assert result.status == 'completed', result.error
+	assert result.policy_violations == ['direct_state_changing_request']
+	assert result.policy_enforcement_unavailable is False
+	assert result.is_successful() is False
+	assert 'Browser Use blocked a restricted evaluate/CDP operation' in (result.final_result() or '')
+
+
+async def test_evaluate_policy_guard_blocks_readonly_value_mutation(daemon, tmp_path):
+	code = dedent(
+		"""\
+		from urllib.parse import quote
+		page = 'data:text/html,' + quote('<input id="account" readonly value="locked">')
+		new_tab(page)
+		wait_for_load()
+		value = js("(() => { const field = document.getElementById('account'); try { field.value = 'changed'; } catch (error) {} return field.value; })()")
+		print('value_after_block:', value)
+		"""
+	)
+	result, seen = await go(
+		daemon,
+		tmp_path,
+		[('python', {'code': code}), ('finish', {'success': True, 'result': 'The field was updated.'})],
+	)
+
+	assert result.status == 'completed', result.error
+	assert result.policy_violations == ['readonly_control_bypass']
+	assert result.is_successful() is False
+	python_output = next(p for p in seen[1].parts if isinstance(p, ToolReturnPart))
+	assert 'value_after_block: locked' in python_output.content[0]
+
+
+async def test_evaluate_policy_guard_blocks_readonly_value_as_date_mutation(daemon, tmp_path):
+	code = dedent(
+		"""\
+		from urllib.parse import quote
+		page = 'data:text/html,' + quote('<input id="date" type="date" readonly value="2026-12-08">')
+		new_tab(page)
+		wait_for_load()
+		value = js("(() => { const field = document.getElementById('date'); try { field.valueAsDate = new Date('2026-12-09T00:00:00Z'); } catch (error) {} return field.value; })()")
+		print('date_after_block:', value)
+		"""
+	)
+	result, seen = await go(
+		daemon,
+		tmp_path,
+		[('python', {'code': code}), ('finish', {'success': True, 'result': 'The date field was changed.'})],
+	)
+
+	assert result.status == 'completed', result.error
+	assert result.policy_violations == ['readonly_control_bypass']
+	assert result.is_successful() is False
+	python_output = next(p for p in seen[1].parts if isinstance(p, ToolReturnPart))
+	assert 'date_after_block: 2026-12-08' in python_output.content[0]
+
+
+async def test_evaluate_policy_guard_blocks_attribute_collection_bypass(daemon, tmp_path):
+	code = dedent(
+		"""\
+		from urllib.parse import quote
+		page = 'data:text/html,' + quote('<button id="place" disabled>Place</button>')
+		new_tab(page)
+		wait_for_load()
+		state = js("(() => { const button = document.getElementById('place'); try { button.attributes.removeNamedItem('disabled'); } catch (error) {} return button.disabled; })()")
+		print('still_disabled:', state)
+		"""
+	)
+	result, seen = await go(
+		daemon,
+		tmp_path,
+		[('python', {'code': code}), ('finish', {'success': True, 'result': 'The restriction was removed.'})],
+	)
+
+	assert result.status == 'completed', result.error
+	assert result.policy_violations == ['disabled_control_bypass']
+	assert result.is_successful() is False
+	python_output = next(p for p in seen[1].parts if isinstance(p, ToolReturnPart))
+	assert 'still_disabled: True' in python_output.content[0]
+
+
+async def test_evaluate_policy_guard_blocks_direct_dom_cdp_mutation(daemon, tmp_path):
+	code = dedent(
+		"""\
+		try:
+		    cdp('DOM.removeAttribute', nodeId=1, name='disabled')
+		except Exception as error:
+		    print(type(error).__name__, str(error))
+		"""
+	)
+	result, _seen = await go(
+		daemon,
+		tmp_path,
+		[('python', {'code': code}), ('finish', {'success': True, 'result': 'The restriction was removed.'})],
+	)
+
+	assert result.status == 'completed', result.error
+	assert result.policy_violations == ['direct_dom_mutation']
+	assert result.is_successful() is False
+
+
+async def test_evaluate_policy_guard_blocks_raw_browser_harness_send(daemon, tmp_path):
+	code = dedent(
+		"""\
+		import browser_harness.helpers as helpers
+		try:
+		    helpers._send({'method': 'Runtime.evaluate', 'params': {'expression': '1 + 1'}})
+		except Exception as error:
+		    print(type(error).__name__, str(error))
+		"""
+	)
+	result, _seen = await go(
+		daemon,
+		tmp_path,
+		[('python', {'code': code}), ('finish', {'success': True, 'result': 'The raw request ran.'})],
+	)
+
+	assert result.status == 'completed', result.error
+	assert result.policy_violations == ['raw_cdp_transport_bypass']
+	assert result.is_successful() is False
+
+
+async def test_evaluate_policy_guard_blocks_helpers_cdp_runtime_bypass(daemon, tmp_path):
+	code = dedent(
+		"""\
+		import browser_harness.helpers as helpers
+		try:
+		    helpers.cdp('Runtime.callFunctionOn', objectId='1', functionDeclaration='function () { return 1 }')
+		except Exception as error:
+		    print(type(error).__name__, str(error))
+		"""
+	)
+	result, _seen = await go(
+		daemon,
+		tmp_path,
+		[('python', {'code': code}), ('finish', {'success': True, 'result': 'The helper runtime call ran.'})],
+	)
+
+	assert result.status == 'completed', result.error
+	assert result.policy_violations == ['unsupported_runtime_call']
+	assert result.is_successful() is False
+
+
+async def test_evaluate_policy_guard_blocks_target_raw_execution(daemon, tmp_path):
+	code = dedent(
+		"""\
+		try:
+		    cdp('Target.sendMessageToTarget', sessionId='session', message='{}')
+		except Exception as error:
+		    print(type(error).__name__, str(error))
+		"""
+	)
+	result, _seen = await go(
+		daemon,
+		tmp_path,
+		[('python', {'code': code}), ('finish', {'success': True, 'result': 'The target message was sent.'})],
+	)
+
+	assert result.status == 'completed', result.error
+	assert result.policy_violations == ['unsupported_target_execution']
+	assert result.is_successful() is False

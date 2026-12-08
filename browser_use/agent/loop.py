@@ -154,6 +154,10 @@ class Session:
 	request_params: Any = None  # the last request's tool definitions: the judge resends them for the cached prefix
 	summaries: list[ModelResponse] = field(default_factory=list)  # summarizer responses, counted in usage and cost
 	rec: RunRecorder = field(default_factory=RunRecorder)  # telemetry, step by step
+	policy_violations: list[str] = field(default_factory=list)
+	policy_enforcement_unavailable: bool = False
+	policy_run_id: str = field(default_factory=lambda: uuid.uuid4().hex)
+	policy_run_started: bool = False
 
 	def delivery_at(self) -> float:
 		"""Seconds into the run at which the delivery-only turn starts: 90% of the budget, or earlier on a short budget
@@ -173,12 +177,68 @@ class Session:
 		return redact(value, self.repl.secrets)
 
 
+def _record_policy_state(session: Session, stats: object) -> None:
+	"""Merge the REPL worker's persistent policy state into this run."""
+	if not isinstance(stats, dict):
+		return
+	codes = stats.get('policy_violations')
+	if isinstance(codes, list):
+		session.policy_violations = sorted(set(session.policy_violations) | {str(code) for code in codes})
+	session.policy_enforcement_unavailable = session.policy_enforcement_unavailable or bool(
+		stats.get('policy_enforcement_unavailable')
+	)
+
+
+def _policy_disclosure(session: Session) -> str | None:
+	"""A concise, factual disclosure; policy state is separate from the model's answer schema."""
+	disclosures: list[str] = []
+	if session.policy_violations:
+		codes = ', '.join(session.policy_violations)
+		disclosures.append(f'Browser Use blocked a restricted evaluate/CDP operation ({codes}).')
+	if session.policy_enforcement_unavailable:
+		disclosures.append('Browser Use could not verify evaluate policy enforcement for part of this run.')
+	if disclosures:
+		return ' '.join(disclosures) + ' The task must not be reported as successful.'
+	return None
+
+
+async def _ensure_policy_run_started(session: Session) -> None:
+	"""Reset the persistent worker's per-run policy view, but only when a REPL operation is actually needed."""
+	if session.policy_run_started or not isinstance(session.repl, Repl):
+		return
+	session.policy_run_started = True
+	try:
+		result = await session.repl.call('policy_reset', session.policy_run_id, 15)
+		_record_policy_state(session, result.get('stats'))
+		if result.get('error'):
+			session.policy_enforcement_unavailable = True
+	except Exception:
+		session.policy_enforcement_unavailable = True
+
+
+async def _sync_policy_state(session: Session) -> None:
+	"""Synchronize active page guards before any delivery is accepted."""
+	if not session.policy_run_started or not isinstance(session.repl, Repl):
+		return
+	try:
+		result = await session.repl.call('policy_sync', '', 15)
+		_record_policy_state(session, result.get('stats'))
+		if result.get('error'):
+			session.policy_enforcement_unavailable = True
+	except Exception:
+		session.policy_enforcement_unavailable = True
+
+
 async def python(ctx: RunContext[Session], code: str) -> list[Any]:
 	"""Run Python in the persistent REPL (browser-harness helpers and raw cdp() pre-imported).
 
 	Browser helpers are synchronous (do not await them); variables survive calls; the last expression is printed. Cell deadline
 	applies; checkpoint small batches before it. screenshot() returns native images.
 	"""
+	await _ensure_policy_run_started(ctx.deps)
+	if ctx.deps.policy_violations:
+		disclosure = _policy_disclosure(ctx.deps)
+		return [f'{disclosure} Do not run further Python or browser actions; finish with already verified evidence.']
 	# python is sequential (one cell at a time, as bu-pi): this cell starts now
 	started, t0, repl = time.monotonic(), now(), ctx.deps.repl
 	left = ctx.deps.delivery_at() - (started - ctx.deps.started)  # a cell never runs into the delivery turn's time
@@ -191,11 +251,14 @@ async def python(ctx: RunContext[Session], code: str) -> list[Any]:
 	grace = 10 if getattr(repl, 'mode', 'default') == 'ultrafast' else 0
 	r = await repl.call('exec', code, min(ctx.deps.cell_timeout_s + grace, max(left, 1.0)))
 	ctx.deps.stats.add_cell(r, code, time.monotonic() - started)
+	_record_policy_state(ctx.deps, r.get('stats'))
 	ctx.deps.rec.phase('repl_start', getattr(repl, 'start_ns', 0) - starts)
 	ctx.deps.rec.cell(r, code, now() - t0, ctx.deps.vision)
 	if r.get('browser_gone'):  # a model left without a browser went looking for another one (the user's own Chrome)
 		ctx.deps.budget_hit = 'browser_gone'
 	text = r['output']  # already cut to MAX_OUTPUT_CHARS by the worker
+	if disclosure := _policy_disclosure(ctx.deps):
+		text = f'{text}\n\n{disclosure}'
 	if r['error']:
 		text = f'{text}\nError: {r["error"]}'.strip()
 	line = redact(next((x for x in code.splitlines() if x.strip()), ''), ctx.deps.repl.secrets)  # live progress (0.x 'Step N')
@@ -336,7 +399,14 @@ def _outputs(output_type: Any) -> list[Any]:
 
 	async def finish_from_repl(ctx: RunContext[Session], expression: str, success: bool | None = None):
 		check_split_delivery(ctx)
+		await _ensure_policy_run_started(ctx.deps)
+		await _sync_policy_state(ctx.deps)
+		if disclosure := _policy_disclosure(ctx.deps):
+			raise ModelRetry(
+				f'{disclosure} Do not evaluate another REPL expression. Deliver only already verified evidence with finish(result=...).'
+			)
 		r = await ctx.deps.repl.call('eval', expression, ctx.deps.cell_timeout_s)
+		_record_policy_state(ctx.deps, r.get('stats'))
 		if r['error']:
 			ctx.deps.rec.retry('finish_expr_error')
 			raise ModelRetry(f'Expression failed: {r["error"][-2000:]}')
@@ -353,12 +423,17 @@ def _outputs(output_type: Any) -> list[Any]:
 					ctx.deps.rec.retry('finish_schema')
 					raise ModelRetry(f'Value does not match the result schema: {str(e)[:2000]}') from None
 			check_delivery(ctx, value)  # as finish: an empty structured value or links to unwritten files get the repair
+		if _policy_disclosure(ctx.deps):
+			success = False
 		ctx.deps.success, ctx.deps.finish_via = success, 'finish_from_repl'
 		return clean(ctx, value)
 
-	def finish(ctx: RunContext[Session], result, success: bool | None = None):
+	async def finish(ctx: RunContext[Session], result, success: bool | None = None):
+		await _sync_policy_state(ctx.deps)
 		check_split_delivery(ctx)
 		check_delivery(ctx, result)
+		if _policy_disclosure(ctx.deps):
+			success = False
 		ctx.deps.success, ctx.deps.finish_via = success, 'finish'
 		return clean(ctx, result)
 
@@ -378,6 +453,8 @@ def _outputs(output_type: Any) -> list[Any]:
 			note = 'That reply wrote a tool call as text; it was not run. ' if markup else ''
 			raise ModelRetry(f'{note}{DELIVERY_REPAIR}\n\nYour reply, not delivered yet:\n{text}')
 		ctx.deps.finish_via = 'text'
+		if _policy_disclosure(ctx.deps):
+			ctx.deps.success = False
 		if output_type is str:
 			check_delivery(ctx, text)
 			return clean(ctx, text)
@@ -1347,6 +1424,7 @@ async def run(
 		name = session.error_type = type(e).__name__
 		status = 'max_steps' if name == 'UsageLimitExceeded' else 'error'
 		error, messages = (explain_error and explain_error(e)) or described(e), session.messages
+	await _sync_policy_state(session)
 	CURRENT.reset(recording)
 	partial = session.partial()
 	new = messages[len(message_history or []) :]  # an earlier task's text is never this run's fallback
@@ -1366,12 +1444,31 @@ async def run(
 	steps = sum(isinstance(m, ModelResponse) for m in new)
 	duration = time.monotonic() - session.started
 	success = session.success if status == 'completed' else None
+	if status == 'completed' and _policy_disclosure(session):
+		success = False
+		if isinstance(output, str):
+			output = f'{output}\n\n{_policy_disclosure(session)}'
+			text = redact(as_text(output), session.repl.secrets)
 	session.messages = messages  # a follow-up continues the raw transcript: providers reject edited signed thinking
 	forms = secret_forms(session.repl.secrets)
 	if forms:  # model text, thinking and tool-call args can quote a secret read off a screenshot, and browser-use quotes
 		# them back in requests: the delivery repair turn quotes the reply, a schema error echoes the rejected input
 		messages = [replace(m, parts=[redact_part(p, forms) for p in m.parts]) for m in messages]
-	return AgentHistoryList(status, text, output, steps, duration, usage, cost, partial, error, messages, success)
+	return AgentHistoryList(
+		status,
+		text,
+		output,
+		steps,
+		duration,
+		usage,
+		cost,
+		partial,
+		error,
+		messages,
+		success,
+		policy_violations=list(session.policy_violations),
+		policy_enforcement_unavailable=session.policy_enforcement_unavailable,
+	)
 
 
 def redact_part(part: Any, forms: list[tuple[str, str]]) -> Any:
