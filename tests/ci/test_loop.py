@@ -1470,6 +1470,7 @@ async def test_evaluate_policy_guard_blocks_target_raw_execution(daemon, tmp_pat
 	assert result.policy_violations == ['unsupported_target_execution']
 	assert result.is_successful() is False
 
+
 async def test_evaluate_policy_guard_reuses_page_guard_across_repl_runs(daemon, tmp_path):
 	"""A new REPL run must reuse the page guard, not re-patch non-configurable DOM APIs."""
 	first_state = tmp_path / 'first'
