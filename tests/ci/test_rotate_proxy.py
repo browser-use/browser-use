@@ -262,15 +262,18 @@ async def test_rotate_proxy_fails_when_the_exit_ip_never_changes_and_keeps_503_a
 
 
 @pytest.mark.parametrize(
-	('own_key', 'model_key', 'sent'),
+	('own_key', 'stored_key', 'model_key', 'sent'),
 	[
-		('fake-own-key', 'fake-gateway-key', ()),  # the own key wins (_cloud looks it up itself)
-		('fake-own-key', None, ()),
-		(None, 'fake-gateway-key', ('fake-gateway-key',)),  # no own key: the gateway model's key
-		(None, None, ()),
+		('fake-own-key', None, 'fake-gateway-key', ()),  # the own key wins (_cloud looks it up itself)
+		(None, 'fake-stored-key', 'fake-gateway-key', ()),  # so does a stored `browser-use login` key
+		('fake-own-key', None, None, ()),
+		(None, None, 'fake-gateway-key', ('fake-gateway-key',)),  # no own key: the gateway model's key
+		(None, None, None, ()),
 	],
 )
-async def test_a_cdp_url_browser_rotates_with_its_own_key_before_the_gateway_models_key(monkeypatch, own_key, model_key, sent):
+async def test_a_cdp_url_browser_rotates_with_its_own_key_before_the_gateway_models_key(
+	monkeypatch, own_key, stored_key, model_key, sent
+):
 	import browser_use.auth as auth
 
 	keys = []
@@ -281,7 +284,7 @@ async def test_a_cdp_url_browser_rotates_with_its_own_key_before_the_gateway_mod
 		return {'mode': 'managed', 'country': 'us', 'exitIp': next(ips)}
 
 	monkeypatch.setattr(browser_mod, '_cloud', fake_cloud)
-	monkeypatch.setattr(auth, '_stored_api_key', lambda *a, **k: None)
+	monkeypatch.setattr(auth, '_stored_api_key', lambda *a, **k: stored_key)
 	monkeypatch.delenv('BROWSER_USE_API_KEY', raising=False)
 	if own_key:
 		monkeypatch.setenv('BROWSER_USE_API_KEY', own_key)
