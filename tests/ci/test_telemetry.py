@@ -1592,8 +1592,8 @@ atexit.register(lambda: marks.append(time.perf_counter()))  # runs first: before
 @pytest.mark.parametrize('live', [False, True])
 def test_a_one_shot_script_exits_fast_and_its_event_still_arrives(posthog, live, tmp_path):
 	"""A script that runs one Agent and exits: telemetry's exit handler hands the queued event to a detached sender
-	(< 150 ms), and the event reaches PostHog after the process is gone. With PostHog down it waits in the outbox for
-	the next process."""
+	(150 ms budget, 400 on Windows), and the event reaches PostHog after the process is gone. With PostHog down it
+	waits in the outbox for the next process."""
 	import browser_use.telemetry.service as service
 
 	posthog.state.down = not live
@@ -1603,7 +1603,10 @@ def test_a_one_shot_script_exits_fast_and_its_event_still_arrives(posthog, live,
 	assert 'EXIT' in out.stdout, (out.stdout, out.stderr[-3000:])
 	exit_ms = float(re.search(r'EXIT ([\d.]+)', out.stdout)[1])
 	print(f'\nexit handler with a queued event: {exit_ms:.1f} ms')
-	assert exit_ms < 150, out
+	# Windows needs ~170-190 ms for the same hand-off (measured locally and on CI runners, main failures 11-24 and
+	# 12-06 at 159-188 ms), so it gets its own budget; the point stays that this is a non-blocking hand-off.
+	exit_budget = 400 if sys.platform == 'win32' else 150
+	assert exit_ms < exit_budget, out
 	if live:
 		(event,) = posthog.events()
 		assert event['properties']['model'] == 'exit-test'
