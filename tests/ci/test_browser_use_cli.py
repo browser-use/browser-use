@@ -574,22 +574,32 @@ async def test_the_documented_first_example_waits_for_the_new_document(daemon, t
 	assert not failed and 'late body True' in out, out
 
 
-def test_page_info_wrapper_is_skipped_when_browser_harness_waits_itself(monkeypatch):
-	"""browser-harness >= 0.1.14 waits for <html> in page_info() (PAGE_INFO_ROOT_WAIT_S): no second wait on top."""
+def test_page_info_on_a_harness_that_waits_itself_only_adds_the_dialog_fallback(monkeypatch):
+	"""browser-harness >= 0.1.14 waits for <html> in page_info() (PAGE_INFO_ROOT_WAIT_S): no second wait on top. Its
+	dialog check runs before the evaluate: an alert() that opens between the two failed the evaluate (chrome CI 12-09,
+	"A JavaScript alert is open" after CDP_TIMEOUT_S). That is {dialog}, as browser-harness documents."""
 	from browser_harness import helpers
 
 	from browser_use.repl import page_info
 
+	calls, daemon = [], {'opens': True, 'dialog': None}
+
 	def harness_page_info():
-		return {}
+		calls.append(1)
+		if daemon['opens']:
+			daemon['dialog'] = {'type': 'alert', 'message': 'hi'}  # opens while the evaluate waits
+		raise RuntimeError("page_info(): the page has no <html> element after 5s (still loading); call page_info() again")
 
 	monkeypatch.setattr(helpers, 'page_info', harness_page_info)
+	monkeypatch.setattr(helpers, '_send', lambda req: {'dialog': daemon['dialog']})
 	monkeypatch.setattr(helpers, 'PAGE_INFO_ROOT_WAIT_S', 5.0, raising=False)
 	page_info.install()
-	assert helpers.page_info is harness_page_info
-	monkeypatch.delattr(helpers, 'PAGE_INFO_ROOT_WAIT_S')  # 0.1.13: wrapped
-	page_info.install()
-	assert helpers.page_info is not harness_page_info and helpers.page_info.__wrapped__ is harness_page_info
+	assert helpers.page_info.__wrapped__ is harness_page_info
+	assert helpers.page_info() == {'dialog': {'type': 'alert', 'message': 'hi'}} and len(calls) == 1
+	daemon.update(opens=False, dialog=None)
+	with pytest.raises(RuntimeError, match='no <html>'):  # no dialog: the harness's own error, no wait on top of its own
+		helpers.page_info()
+	assert len(calls) == 2
 
 
 async def test_page_info_waiting_for_the_document_still_reports_a_dialog(daemon, monkeypatch):
