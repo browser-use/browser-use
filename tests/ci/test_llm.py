@@ -8,6 +8,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, cast
 
 import pytest
+from pydantic import BaseModel
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models.openai import OpenAIChatModel, OpenAICompaction, OpenAIResponsesModel
 
@@ -1249,6 +1250,42 @@ def test_anthropic_models_use_prompt_caching():
 	assert 'cache' not in build_agent(ChatGoogle('gemini-2.5-pro', api_key='k').pydantic_model()).model_settings
 
 
+async def test_claude_is_cached_on_openrouter_bedrock_and_chatopenai_openrouter(chat_server, tmp_path):
+	"""#6543: only system == 'anthropic' got the cache setting, so Claude via 'openrouter:', 'bedrock:' or
+	ChatOpenAI(base_url=OpenRouter) sent no cache_control / cachePoint and every step re-billed the whole prompt.
+	A non-Claude model on those routes gets nothing, and a caller's own cache setting is left alone."""
+	from openai import AsyncOpenAI
+	from pydantic_ai.models.openrouter import OpenRouterModel
+	from pydantic_ai.providers.openrouter import OpenRouterProvider
+
+	from browser_use.agent.loop import build_agent
+
+	assert build_agent('openrouter:anthropic/claude-sonnet-4.6').model_settings.get('cache') is True
+	assert build_agent('bedrock:us.anthropic.claude-sonnet-4-5-20250929-v1:0').model_settings.get('cache') is True
+	assert 'cache' not in build_agent('openrouter:deepseek/deepseek-v3.2').model_settings
+	assert 'cache' not in build_agent('bedrock:amazon.nova-pro-v1:0').model_settings
+	assert build_agent('openrouter:anthropic/claude-sonnet-4.6', model_settings={'cache': False}).model_settings['cache'] is False
+
+	# ChatOpenAI pointed at OpenRouter becomes Pydantic AI's OpenRouter model, which can send cache_control
+	model, settings = resolve_model(
+		ChatOpenAI('anthropic/claude-sonnet-4.6', api_key='x', base_url='https://openrouter.ai/api/v1')
+	)
+	assert isinstance(model, OpenRouterModel)
+	assert build_agent(model, model_settings=settings).model_settings.get('cache') is True
+	assert isinstance(resolve_model(ChatOpenAI('m', api_key='x', base_url='http://localhost:1/v1'))[0], OpenAIChatModel)
+
+	# and the request really carries the breakpoints (OpenRouter's client pointed at the local chat server)
+	url, requests, _ = chat_server
+	router = OpenRouterModel(
+		'anthropic/claude-sonnet-4.6', provider=OpenRouterProvider(openai_client=AsyncOpenAI(base_url=url, api_key='x'))
+	)
+	result = await run(build_agent(router), 'task', Session(repl=Repl(tmp_path)), 'claude')
+	# the local server's reply lacks OpenRouter's response fields, so the run ends on exactly that validation error and
+	# nothing earlier: a regression that breaks the request or the client fails here instead of passing silently
+	assert result.status == 'error' and 'Invalid response from openrouter' in (result.error or ''), result.error
+	assert requests and 'cache_control' in json.dumps(requests[0][1])
+
+
 def test_base_url_accepts_url_objects():
 	"""Roast r2-13: ChatOpenAI(base_url=httpx.URL(...)) crashed with AttributeError; 0.x accepted it."""
 	import httpx
@@ -1392,3 +1429,115 @@ def test_openai_compatible_backends_are_priced_as_the_provider_at_their_url():
 	agent = Agent('t', ChatOpenAI('my-model', api_key='x', base_url='http://localhost:11434/v1'))
 	agent._build()
 	assert agent._model_ref == 'openai:my-model'  # unknown backend: unchanged, no made-up price
+
+
+def strict_violations(schema: dict, path: str = '$') -> list[str]:
+	"""OpenAI's strict-mode rules, which Bedrock enforces on a tool sent with "strict": true."""
+	bad = [f'{path}: default'] if 'default' in schema else []
+	if schema.get('type') == 'object':
+		if schema.get('additionalProperties') is not False:
+			bad.append(f'{path}: additionalProperties is not false')
+		bad += [f'{path}.{k}: not in required' for k in schema.get('properties', {}) if k not in schema.get('required', [])]
+	subs = [(f'{path}.{k}', v) for k, v in schema.get('properties', {}).items()]
+	subs += [(f'{path}|{i}', v) for i, v in enumerate(schema.get('anyOf', []))]
+	subs += [(f'{path}.$defs.{k}', v) for k, v in schema.get('$defs', {}).items()]
+	if isinstance(schema.get('items'), dict):
+		subs.append((f'{path}[]', schema['items']))
+	return bad + [b for p, s in subs for b in strict_violations(s, p)]
+
+
+def bedrock_via_openrouter(name: str, replies: list[dict], sent: list[dict]):
+	"""OpenRouterModel on a mock transport that answers as Bedrock does: a 400 for a strict tool OpenAI's rules reject."""
+	import httpx2
+	from openai import AsyncOpenAI
+	from pydantic_ai.models.openrouter import OpenRouterModel
+	from pydantic_ai.providers.openrouter import OpenRouterProvider
+
+	def handler(request):
+		body = json.loads(request.content)
+		sent.append(body)
+		for i, tool in enumerate(body['tools']):
+			f = tool['function']
+			if f.get('strict') and (bad := strict_violations(f['parameters'])):
+				error = {'message': f'Invalid schema for function {f["name"]!r}: {bad[0]}', 'type': 'invalid_request_error',
+						 'param': f'tools[{i}].parameters', 'code': 'invalid_function_parameters'}  # fmt: skip
+				return httpx2.Response(400, json={'error': error})
+		reply = {
+			'id': 'c1',
+			'object': 'chat.completion',
+			'created': 0,
+			'model': body['model'],
+			'provider': 'Amazon Bedrock',
+			'choices': [{'index': 0, 'finish_reason': 'tool_calls', 'message': replies.pop(0)}],
+			'usage': {'prompt_tokens': 10, 'completion_tokens': 2, 'total_tokens': 12},
+		}
+		return httpx2.Response(200, json=reply)
+
+	client = AsyncOpenAI(
+		api_key='x',
+		base_url='https://openrouter.ai/api/v1',
+		http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)),
+	)
+	return OpenRouterModel(name, provider=OpenRouterProvider(openai_client=client))
+
+
+def tool_call(name: str, arguments: dict) -> dict:
+	return {'role': 'assistant', 'content': None,
+			'tool_calls': [{'id': 't1', 'type': 'function', 'function': {'name': name, 'arguments': json.dumps(arguments)}}]}  # fmt: skip
+
+
+class Product(BaseModel):
+	name: str
+	price: float | None = None
+	tags: list[str] = []
+
+
+@pytest.mark.parametrize('output_type', [str, Product])
+async def test_openrouter_bedrock_models_get_no_strict_flag_on_strict_invalid_schemas(tmp_path, output_type):
+	"""'openrouter:amazon/ergo-1.0' 400ed on the first request: "Invalid schema for function 'finish_from_repl': ...
+	'success' is required by being declared in 'properties' but not present in 'required'" (Amazon Bedrock). Pydantic AI
+	sent "strict": true on every tool there (amazon/'s schema transformer never judges strictness), and finish's
+	optional verdict, a Tools action's defaults or a result model's defaults break OpenAI's strict rules. Those tools now
+	go out without strict and with the same schema, as on openai/; openai/ itself is untouched."""
+	from browser_use import Tools
+
+	tools = Tools()
+
+	@tools.action('Look up a price')
+	def get_price(sku: str, currency: str = 'USD', limit: int | None = None) -> str:
+		return '1'
+
+	@tools.action('Label a product')
+	def label(labels: dict[str, str]) -> str:
+		return 'ok'
+
+	result = Product(name='x').model_dump() if output_type is Product else 'ok'
+	for name in ('amazon/ergo-1.0', 'openai/gpt-6-luna'):
+		sent = []
+		model = bedrock_via_openrouter(name, [tool_call('finish', {'result': result, 'success': True})], sent)
+		agent = build_agent(model, output_type=output_type, tools=tools.functions)
+		r = await run(agent, 'task', Session(repl=Repl(tmp_path)), f'openrouter:{name}')
+		assert (r.status, r.success) == ('completed', True), (name, r.error)
+		functions = {t['function']['name']: t['function'] for t in sent[0]['tools']}
+		strict = {n: f.get('strict') for n, f in functions.items()}
+		if name.startswith('amazon/'):  # only python is strict-valid; the rest keep their schema and lose the flag
+			assert strict == {'python': True, 'get_price': None, 'label': None, 'finish_from_repl': None, 'finish': None}
+			assert not any(strict_violations(f['parameters']) for f in functions.values() if f.get('strict'))
+			assert 'success' not in functions['finish']['parameters']['required']
+		else:  # OpenAI's transformer already judges strictness: the optional verdict stays optional, no strict on finish
+			assert strict['python'] is True and not strict['finish'] and not strict['finish_from_repl'], strict
+			assert 'success' not in functions['finish']['parameters']['required']
+
+
+@pytest.mark.parametrize('tool', ['finish', 'finish_from_repl'])
+@pytest.mark.parametrize('success', [None, True, False, 'omitted'])
+async def test_finish_verdict_stays_optional_on_bedrock_routes(tmp_path, tool, success):
+	"""The verdict stays optional on the Ergo route: omitted or null reads as no verdict, true and false as given."""
+	args = {'result': 'Done.'} if tool == 'finish' else {'expression': "'Done.'"}
+	if success != 'omitted':
+		args['success'] = success
+	sent = []
+	model = bedrock_via_openrouter('amazon/ergo-1.0', [tool_call(tool, args)], sent)
+	r = await run(build_agent(model), 'task', Session(repl=Repl(tmp_path)), 'openrouter:amazon/ergo-1.0')
+	verdict = None if success == 'omitted' else success
+	assert (r.status, r.output, r.success, r.is_successful()) == ('completed', 'Done.', verdict, verdict)

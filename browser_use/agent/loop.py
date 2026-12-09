@@ -55,9 +55,13 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models import Model, ModelRequestContext
 from pydantic_ai.models.openai import OpenAIChatModel, OpenAICompaction, OpenAIResponsesModel, OpenAIResponsesModelSettings
+from pydantic_ai.models.openrouter import OpenRouterModel
 from pydantic_ai.models.wrapper import WrapperModel
+from pydantic_ai.profiles import InlineDefsJsonSchemaTransformer
 from pydantic_ai.profiles.anthropic import anthropic_model_profile
+from pydantic_ai.profiles.openai import OpenAIJsonSchemaTransformer
 from pydantic_ai.settings import ToolOrOutput
+from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.usage import UsageLimits
 from pydantic_core import PydanticSerializationError, to_json, to_jsonable_python
 
@@ -423,9 +427,43 @@ def _outputs(output_type: Any) -> list[Any]:
 	]
 
 
+def strict_tools(model: Any, tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+	"""Pydantic AI (2.66) sends "strict": true on every tool of an OpenAI-API model whose profile schema transformer only
+	inlines $defs (OpenRouter amazon/, qwen/, meta-llama/, z-ai/glm-5.3): that transformer never finds a schema strict-
+	incompatible. Bedrock enforces strict mode, so 'openrouter:amazon/ergo-1.0' 400ed on finish's optional success. There a
+	tool OpenAI's rules reject goes out without strict and with its schema unchanged, as on openai/ models. Every other
+	model's tools are untouched. Delete once Pydantic AI stops inferring strict there."""
+	while isinstance(model, WrapperModel):
+		model = model.wrapped
+	transformer = model.profile.get('json_schema_transformer')
+	if not (
+		isinstance(model, (OpenAIChatModel, OpenAIResponsesModel))
+		and model.profile.get('openai_supports_strict_tool_definition', True)
+		and isinstance(transformer, type)
+		and issubclass(transformer, InlineDefsJsonSchemaTransformer)
+	):
+		return tool_defs
+	out = []
+	for t in tool_defs:
+		if t.strict is None:
+			judge = OpenAIJsonSchemaTransformer(t.parameters_json_schema, strict=None)
+			judge.walk()
+			if not judge.is_strict_compatible:
+				t = replace(t, strict=False)
+		out.append(t)
+	return out
+
+
 class BrowserLoop(AbstractCapability[Session]):
 	"""Drop old screenshots in batches; one delivery-only turn near the time/step budget or after a structured text reply;
-	one retry of a transient provider error per run; a deadline per model request."""
+	one retry of a transient provider error per run; a deadline per model request; no strict flag on tools Pydantic AI
+	would send as strict without checking them (strict_tools)."""
+
+	async def prepare_tools(self, ctx: RunContext[Session], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+		return strict_tools(ctx.model, tool_defs)
+
+	async def prepare_output_tools(self, ctx: RunContext[Session], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+		return strict_tools(ctx.model, tool_defs)
 
 	async def before_model_request(self, ctx: RunContext[Session], request_context: ModelRequestContext):
 		s = ctx.deps
@@ -1119,6 +1157,20 @@ def _openai_reasoning_on_chat(model: Any) -> bool:
 	return bool(profile.get('openai_supports_reasoning')) and bool(profile.get('openai_supports_reasoning_effort_none'))
 
 
+def _wants_cache(model: Any, system: str, model_settings: dict | None) -> bool:
+	"""Claude caches nothing unless asked, on every route: Anthropic's API, OpenRouter (cache_control breakpoints) and
+	Bedrock (cachePoint blocks). Without it every request re-billed the whole prompt (cache_read was always 0; #6543
+	for OpenRouter and Bedrock). Pydantic AI's unified cache setting caches the system prompt, the tools and the
+	conversation so far, in the mode the client supports; any provider-specific cache setting the caller gave takes
+	precedence over it there, and a cache setting of the caller's own (on the model or in model_settings) is left alone."""
+	if 'cache' in {**(getattr(model, 'settings', None) or {}), **(model_settings or {})}:
+		return False
+	if system == 'anthropic':
+		return True
+	name = model.split(':', 1)[-1] if isinstance(model, str) else str(getattr(model, 'model_name', ''))
+	return system in ('openrouter', 'bedrock') and 'claude' in name.lower()
+
+
 def build_agent(
 	model: Any = 'openai-responses:gpt-6-luna',
 	*,
@@ -1168,6 +1220,8 @@ def build_agent(
 		# OpenAI's own reasoning models turn reasoning on by default on chat completions and then reject function tools
 		# (400 "use /v1/responses or set reasoning_effort to 'none'")
 		settings = {'openai_reasoning_effort': 'none'} if _openai_reasoning_on_chat(model) else {}
+		if _wants_cache(model, 'openrouter' if isinstance(model, OpenRouterModel) else 'chat', model_settings):
+			settings['cache'] = True
 		capabilities = [BrowserLoop(), Compaction(compact_at_tokens, max_context_chars), Recording()]
 	else:  # other providers: unified thinking (dropped where the profile has none), the provider's own max_tokens
 		settings = {'thinking': reasoning_effort or 'medium'} if reasoning else {}
@@ -1177,13 +1231,9 @@ def build_agent(
 			# google-genai retries nothing unless asked; the OpenAI and Anthropic SDKs retry each request twice. Gemini's
 			# second 503 'overloaded' of a run ended it (BrowserLoop's one retry per run was spent).
 			settings['max_retries'] = 2
+		if _wants_cache(model, system, model_settings):
+			settings['cache'] = True
 		if system == 'anthropic':
-			# Anthropic caches nothing unless asked: every request re-billed the whole prompt (cache_read was always 0).
-			# Pydantic AI's unified cache setting caches the system prompt, the tools and the conversation so far, in the
-			# mode the client supports; any anthropic_cache* setting the caller gave takes precedence over it there, and
-			# a cache setting of the caller's own (on the model or in model_settings) is left alone.
-			if 'cache' not in own:
-				settings['cache'] = True
 			# Claude models with adaptive thinking return no thinking text unless asked (display 'omitted'); bu-pi's pi-ai
 			# asks for 'summarized'. Without it every thinking block came back empty (124 of 124 on Haiku bub2-001), the
 			# history lacked the reasoning bu-pi's context size counts, and Haiku never compacted (matrix v2: 0, bu-pi 17).
