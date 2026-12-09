@@ -52,9 +52,9 @@ def slug(rng: random.Random, n: int = 10) -> str:
 
 
 HELPER_FILE = str(Path(browser_use.__file__).resolve().parent / 'helper_sim.py')
-# GitHub's macOS runners, shared by the -n auto workers, took up to 1.8x a wall-time bound for a few ms of work (108 ms
-# for 60, 189 for 150): such bounds stretch on CI, where a laptop's ms are not the runner's.
-CI_SLOWDOWN = 3 if os.environ.get('CI') else 1
+# GitHub's runners, shared by the -n auto workers, took up to 1.8x a wall-time bound for a few ms of work on macOS (108 ms
+# for 60, 189 for 150) and 3.5x on Windows (529 ms for 150: spawning the detached sender): such bounds stretch on CI.
+CI_SLOWDOWN = (6 if sys.platform == 'win32' else 3) if os.environ.get('CI') else 1
 
 
 def lib_raise(exception: str) -> str:
