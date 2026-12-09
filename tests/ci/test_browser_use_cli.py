@@ -588,7 +588,7 @@ def test_page_info_on_a_harness_that_waits_itself_only_adds_the_dialog_fallback(
 		calls.append(1)
 		if daemon['opens']:
 			daemon['dialog'] = {'type': 'alert', 'message': 'hi'}  # opens while the evaluate waits
-		raise RuntimeError("page_info(): the page has no <html> element after 5s (still loading); call page_info() again")
+		raise RuntimeError('page_info(): the page has no <html> element after 5s (still loading); call page_info() again')
 
 	monkeypatch.setattr(helpers, 'page_info', harness_page_info)
 	monkeypatch.setattr(helpers, '_send', lambda req: {'dialog': daemon['dialog']})
