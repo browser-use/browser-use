@@ -950,6 +950,28 @@ def fake_browser(monkeypatch):
 	return stops
 
 
+@pytest.mark.parametrize(
+	('schema', 'expression', 'expected'),
+	[
+		(int | str, "'123'", '123'),
+		(int | str, '123', 123),
+		(str | list[int], 'json.dumps([1, 2])', '[1, 2]'),
+		(str | list[int], 'saved', '[1, 2]'),
+		(list[int], 'json.dumps([1, 2])', [1, 2]),
+		(list[int], 'saved', [1, 2]),
+	],
+)
+async def test_finish_from_repl_preserves_strings_allowed_by_the_schema(fake_browser, tmp_path, schema, expression, expected):
+	model, _ = script(
+		('python', {'code': 'saved = json.dumps([1, 2])'}), ('finish_from_repl', {'expression': expression, 'success': True})
+	)
+	agent = Agent('Return the value', model, browser=Browser(local=True), workspace=tmp_path, output_model_schema=schema)
+
+	result = await agent.run()
+
+	assert result.structured_output == expected, result.error
+
+
 async def test_two_agents_never_run_on_one_browser_at_once(fake_browser, tmp_path):
 	"""H5: two Agents on one Browser drove one tab, and the first to finish stopped the browser under the other. The
 	second run now raises before it starts anything; one after another (keep_alive) still works."""

@@ -347,11 +347,16 @@ def _outputs(output_type: Any) -> list[Any]:
 			value = _unquoted(r['value'], expression)
 			check_delivery(ctx, value)
 		else:
+			# The worker sends native strings unchanged and serializes other values to JSON. A string ID like
+			# '123' must remain a string for int | str. A JSON-encoded model or list can still be parsed.
+			first, fallback = adapter.validate_json, adapter.validate_python
+			if r.get('value_is_string'):
+				first, fallback = adapter.validate_python, adapter.validate_json
 			try:
-				value = adapter.validate_json(r['value'])
+				value = first(r['value'])
 			except ValidationError as e:
-				try:  # a str comes back as is, not as JSON text: answer = 'no' for Literal['yes', 'no'] or a StrEnum
-					value = adapter.validate_python(r['value'])
+				try:
+					value = fallback(r['value'])
 				except ValidationError:
 					ctx.deps.rec.retry('finish_schema')
 					raise ModelRetry(f'Value does not match the result schema: {str(e)[:2000]}') from None
