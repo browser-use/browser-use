@@ -374,6 +374,12 @@ class ChatAnthropic(_Chat):
 		return {}
 
 
+def _google_user_agent() -> str:
+	from browser_use.utils import get_browser_use_version
+
+	return f'browser-use/{get_browser_use_version()}'
+
+
 class ChatGoogle(_Chat):
 	provider = 'google'
 
@@ -383,12 +389,17 @@ class ChatGoogle(_Chat):
 
 	def pydantic_model(self) -> Any:
 		try:
+			from pydantic_ai.models import get_user_agent
 			from pydantic_ai.models.google import GoogleModel
 			from pydantic_ai.providers.google import GoogleProvider
 		except ImportError:
 			raise ImportError(extra_hint('google')) from None
 		key = self.api_key or _env_key('GOOGLE_API_KEY', 'GEMINI_API_KEY')  # GoogleProvider's order
-		return GoogleModel(self.model, provider=GoogleProvider(api_key=key))
+		return GoogleModel(
+			self.model,
+			provider=GoogleProvider(api_key=key),
+			settings={'extra_headers': {'user-agent': f'{get_user_agent()} {_google_user_agent()}'}},
+		)
 
 	def model_settings(self) -> dict:
 		return {}
@@ -493,7 +504,10 @@ def provider_preflight(model: Any) -> str | None:
 			key, path = api.api_key, name if '/' in str(name) else f'models/{name}'  # 'models/gemini-2.5-flash' as is
 			# the version the requests go to: 'gemini-flash-latest' is on v1beta, not on v1 (google-genai 3's default)
 			version = api._http_options.api_version or 'v1beta'
-			url, headers = f'https://{GOOGLE_HOST}/{version}/{path}', {'x-goog-api-key': key}
+			url, headers = (
+				f'https://{GOOGLE_HOST}/{version}/{path}',
+				{'x-goog-api-key': key, 'User-Agent': _google_user_agent()},
+			)
 		else:
 			return None
 		if not key or not isinstance(key, str):
