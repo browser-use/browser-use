@@ -16,6 +16,7 @@ import sys
 import sysconfig
 import warnings
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from functools import cache, lru_cache
 from importlib.metadata import PackageNotFoundError, version
@@ -30,6 +31,7 @@ MAX_NAME = 64  # characters per name
 MAX_URLS, MAX_URL = 50, 200  # per run, characters per URL
 MAX_ERRORS, MAX_ERROR = 20, 300  # per run, characters per error message
 MAX_RESULT = 500  # characters of the final result
+MAX_GOTCHAS = 5  # the judge's gotchas per run (as judge.MAX_GOTCHAS)
 CLI_CONTENT = ('task', 'output', 'steps')  # browser-harness cli_event fields that carry the code or its output
 
 
@@ -118,13 +120,22 @@ def page_url(url: Any) -> str | None:
 # start a match only where a run of its characters starts: without them a 32k run of letters took 2.5 s (each start
 # scanned to the run's end), in the telemetry thread, holding the GIL a run in this process needs.
 EMAIL = re.compile(r'(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+(?:@|%40)[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}')
-KEYS = re.compile(
+KEY_PREFIX = (
 	r'(?<![A-Za-z0-9])(?:sk-ant-|sk-|sk_|rk_|bu_|gsk_|xai-|hf_|ghp_|gho_|ghs_|ghu_|github_pat_|glpat-|xox[abpr]-|nvapi-'
-	r'|pplx-|r8_|phc_)[A-Za-z0-9_-]{8,}'
+	r'|pplx-|r8_|phc_|AIza)'
+)
+KEYS = re.compile(
+	KEY_PREFIX + r'[A-Za-z0-9_-]{8,}'
 	r'|(?<![A-Za-z0-9])(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Za-z0-9])'
 	r'|AIza[A-Za-z0-9_-]{20,}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]*)?'
 	r'|(?<![A-Za-z0-9])(?=[A-Za-z]*[0-9])(?=[0-9]*[A-Za-z])[A-Za-z0-9]{32,}'  # a random run no word or slug has
 )
+# a key as a provider's error masks it ('Incorrect API key provided: sk-proj-****kX0A', 'sk-...***...eeb', 'AIzaSy...Q2w'):
+# its prefix and its last characters still identify it. Both sides bounded: an unbounded lazy run before the mask made
+# each prefix ('sk-'*12000) scan to the text's end, 26 s in the telemetry thread
+MASKED_KEY = re.compile(KEY_PREFIX + r'[A-Za-z0-9_-]{0,64}(?:\*{2,}|\.{3}|…)[A-Za-z0-9_.*…-]{0,96}')
+# the key a provider's 401 quotes, masked or not: OpenAI 'api key provided: sk-...', DeepSeek 'Your api key: ****f3a1'
+KEY_PROVIDED = re.compile(r'(?i)(api[ _-]?key(?: provided)?:\s*)[^\s\'",]+')
 # a token has a digit or a capital after a small letter (base64); a word ('Basic information') has neither
 BEARER = re.compile(r'\b([Bb]earer|[Bb]asic|BEARER|BASIC)(\s+)(?=\S*(?:\d|[a-z]\S*[A-Z]))[A-Za-z0-9._~+/=-]{8,}')
 # in an Authorization header, any token: one BEARER does not know (lowercase, no digit) too
@@ -159,6 +170,43 @@ TASK_WORDS = 5  # and so is each run of this many of its words in a row, quoted 
 MIN_TYPED = 4  # typed text this long or longer is sent as <typed>
 MAX_TYPED = 65536  # characters of one typed text kept to scrub it (a long message the agent wrote, 4096 cut its end)
 ENV_SECRET = re.compile(r'(?i)(?:key|token|secret|password|passwd|credentials?)$')
+SECRET_KEYS = re.compile(r'(bu_|bucdp_)[A-Za-z0-9_-]{33,}|(whsec_)[A-Za-z0-9+/=_%-]{32,}')
+# The JWT form starts at the start of a run of token characters, so its match time stays linear.
+JWTS = re.compile(r'(?<![A-Za-z0-9_-])([A-Za-z0-9_-]{11,})\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}')
+
+
+def _scrub_text(text: str) -> str:
+	"""Replace each API key, CDP token, webhook secret and JWT in the text with its prefix and '***'."""
+	found = [(m.start(), m.end(), (m[1] or m[2]) + '***') for m in SECRET_KEYS.finditer(text)]
+	pos = 0 if '.eyJ' in text else len(text)
+	while m := JWTS.search(text, pos):
+		start = m[1].find('eyJ')
+		# A run without a JWT header can end directly before a JWT, so the search continues after the run.
+		is_jwt = 0 <= start <= len(m[1]) - 11
+		if is_jwt:
+			found.append((m.start() + start, m.end(), 'eyJ***'))
+		pos = m.end() if is_jwt else m.end(1)
+	out, last = [], 0
+	for start, end, mask in sorted(found):
+		# A key form inside a JWT belongs to the JWT, so the earlier mask covers both.
+		if start >= last:
+			out.append(text[last:start] + mask)
+		last = max(last, end)
+	return ''.join(out) + text[last:]
+
+
+def scrub_secrets(value: Any) -> Any:
+	"""Replace each API key, CDP token, webhook secret and JWT in nested keys and values with its prefix and '***'."""
+	if isinstance(value, str):
+		return _scrub_text(value)
+	if isinstance(value, dict):
+		return {scrub_secrets(k) if isinstance(k, str) else k: scrub_secrets(v) for k, v in value.items()}
+	if isinstance(value, (list, tuple)):
+		return [scrub_secrets(v) for v in value]
+	if value is None or isinstance(value, (bool, int, float)):
+		return value
+	# The sender writes each other value as str(value), so the scrub runs on that text.
+	return scrub_secrets(str(value))
 
 
 def scrub(
@@ -214,7 +262,8 @@ def _scrub(text: str, forms: list[tuple[str, str]], tasks: tuple[str, ...], type
 	out = AUTHORIZATION.sub(lambda m: m[1] + '<credential>', out)
 	out = COOKIE.sub(lambda m: m[1] + '<credential>', out)
 	out = ASSIGNED.sub(lambda m: m[1] + m[2] + '<credential>', out)
-	return NUMBER.sub('<number>', EMAIL.sub('<email>', KEYS.sub('<credential>', out)))
+	out = KEY_PROVIDED.sub(lambda m: m[1] + '<credential>', MASKED_KEY.sub('<credential>', out))
+	return NUMBER.sub('<number>', EMAIL.sub('<email>', scrub_secrets(KEYS.sub('<credential>', out))))
 
 
 def _url(m: re.Match) -> str:
@@ -344,6 +393,20 @@ def provider_name(provider: Any) -> str:
 	return name[:MAX_NAME] if isinstance(name, str) else 'other'
 
 
+def judged(judgement: dict | None, cost: float | None, clean: Callable[[str], str | None]) -> dict | None:
+	"""The judge's whole answer as agent_event sends it: its text fields scrubbed (clean, as error messages), at most
+	MAX_GOTCHAS gotchas, and what the judge cost. None when the run was not judged."""
+	if judgement is None:
+		return None
+	return {
+		**judgement,
+		'failure_reason': clean(judgement['failure_reason']) if judgement['failure_reason'] else None,
+		'description': clean(judgement['description']) or '',
+		'gotchas': [g for g in (clean(g) for g in judgement['gotchas'][:MAX_GOTCHAS]) if g],
+		'cost_usd': cost,
+	}
+
+
 def top(counter: Counter, n: int = MAX_KEYS) -> dict[str, int]:
 	return dict(counter.most_common(n))
 
@@ -449,6 +512,13 @@ def error_class(e: BaseException | type) -> str:
 	return cls.__name__[:MAX_NAME] if known else 'custom'
 
 
+def group_class(e: BaseException) -> str:
+	"""An exception group's class with the classes inside it (error_class each), 'ExceptionGroup(BrokenPipeError)'."""
+	if not isinstance(e, BaseExceptionGroup):
+		return error_class(e)
+	return f'{error_class(e)}({", ".join(sorted({group_class(inner) for inner in e.exceptions}))})'[:MAX_ERROR]
+
+
 CDP_PART = re.compile(r'[A-Za-z][A-Za-z0-9]{0,63}')
 CLOUD_METHODS = frozenset({'BrowserUse.setCaptchaSolverEnabled', 'BrowserUse.getCaptchaSolverEnabled'})
 
@@ -490,6 +560,7 @@ def _version(*dists: str) -> str | None:
 def environment() -> dict[str, Any]:
 	"""Where browser-use runs; the same for every event of a process."""
 	from browser_use.config import is_running_in_docker
+	from browser_use.utils import has_display, is_ssh
 
 	return {
 		'os': platform.system() or 'unknown',
@@ -501,6 +572,9 @@ def environment() -> dict[str, Any]:
 		'is_docker': is_running_in_docker(),
 		'is_ci': bool(os.getenv('CI') or os.getenv('GITHUB_ACTIONS')),
 		'is_notebook': 'ipykernel' in sys.modules,
+		'is_colab': 'google.colab' in sys.modules,
+		'is_ssh': is_ssh(),
+		'has_display': has_display(),
 	}
 
 
@@ -607,7 +681,9 @@ def scrub_cli_event(payload: dict, error: BaseException | None = None) -> dict:
 		return payload
 	steps = [s for s in props.get('steps') or [] if isinstance(s, dict)]
 	clean = {k: v for k, v in props.items() if k not in CLI_CONTENT}
-	if clean.get('error_message') is not None and error is not None and raised_by_cell(error):
+	if clean.get('error_message') is not None and isinstance(error, BaseExceptionGroup):
+		clean['error_message'] = group_class(error)  # 'ExceptionGroup' (11-11, 3% of --cli-mcp devices) named no cause
+	elif clean.get('error_message') is not None and error is not None and raised_by_cell(error):
 		clean['error_message'] = error_class(error)
 	elif clean.get('error_message') is not None:  # a traceback's frames quote the code: its last line only
 		clean['error_message'] = scrub(error_line(clean['error_message']), [], MAX_ERROR) or None

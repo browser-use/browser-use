@@ -31,6 +31,7 @@ from pydantic_ai.exceptions import (
 	ModelConnectionError,
 	ModelContextWindowExceededError,
 	ModelRateLimitError,
+	ModelRequestRejectedError,
 	ModelRequestTimeout,
 	ModelServerError,
 	ModelUnavailableError,
@@ -54,16 +55,20 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models import Model, ModelRequestContext
 from pydantic_ai.models.openai import OpenAIChatModel, OpenAICompaction, OpenAIResponsesModel, OpenAIResponsesModelSettings
+from pydantic_ai.models.openrouter import OpenRouterModel
 from pydantic_ai.models.wrapper import WrapperModel
+from pydantic_ai.profiles import InlineDefsJsonSchemaTransformer
 from pydantic_ai.profiles.anthropic import anthropic_model_profile
+from pydantic_ai.profiles.openai import OpenAIJsonSchemaTransformer
 from pydantic_ai.settings import ToolOrOutput
+from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.usage import UsageLimits
 from pydantic_core import PydanticSerializationError, to_json, to_jsonable_python
 
 from browser_use.agent.prompt import SYSTEM_PROMPT, secrets_prompt
 from browser_use.agent.views import AgentHistoryList
 from browser_use.ax import AX_PROMPT
-from browser_use.llm import model_ref, skip_responses_transform
+from browser_use.llm import gateway_llm, model_ref, skip_responses_transform
 from browser_use.logging_config import printable
 from browser_use.repl import Repl, check_mode, redact
 from browser_use.repl.session import SECRET_PLACEHOLDER, redact_forms, secret_forms
@@ -78,6 +83,11 @@ except ImportError:  # optional: Pydantic AI needs only httpx2
 	httpx = None
 
 logger = logging.getLogger(__name__)
+# Screenshots pile up until PRUNE_IMAGES_AT tool results carry one, then all but the newest KEEP_IMAGE_RESULTS lose them
+# in one go. Pruning rewrites an earlier message, which breaks the provider's prompt cache from there on: pruning on
+# every new screenshot made each such request a cache miss (BU Bench 1.0.3: 705 steps, 27.8M input, 1.6M cached).
+# Not never: Anthropic rejects a request with more than 100 images.
+PRUNE_IMAGES_AT = 20
 KEEP_IMAGE_RESULTS = 2
 DELIVER_NOW = (
 	'Budget nearly exhausted. Deliver the verified result now with finish/finish_from_repl. '
@@ -108,6 +118,10 @@ MODEL_TIMEOUT_S = 300  # bu-pi modelTimeoutMs: one model request, all its SDK at
 # all cut bu-smart turns that were still streaming and asked again; the gateway billed every cut attempt in full, and
 # cost_usd counted none of them (staging: 5 cuts, $1.84 billed, cost_usd $0.0074).
 STREAM_TIMEOUT_S = 930
+# The Browser Use gateway holds credit for a call's worst case (its whole input plus max_output_tokens) before running
+# it: bu-pi's 32768 made a small balance refuse calls it could pay for. Agent turns (code, delivery) stay far below 16k;
+# one that reaches it ends as a 'length' finish, which the loop recovers from as it did at 32k.
+GATEWAY_MAX_TOKENS = 16_384
 NOT_RUN = 'Not run: this is the delivery-only turn. Call finish or finish_from_repl now with what you have.'
 NO_TIME = 'Not run: the time budget is spent. The next turn is delivery-only: finish or finish_from_repl with what you have.'
 LINK = re.compile(r'\]\(<?([^)\s>]+)>?\)')  # markdown link targets
@@ -139,6 +153,8 @@ class Session:
 	usage_after: int = 0  # Compaction: responses before this index were measured before the checkpoint
 	overflowed_step: int | None = None  # Compaction: the request step a context-window error forced a compaction in
 	provider_retried: bool = False  # BrowserLoop: bu-pi's one provider retry per run is used
+	unforced: bool = False  # the model rejected the forced delivery tool choice: delivery requests stay auto
+	request_params: Any = None  # the last request's tool definitions: the judge resends them for the cached prefix
 	summaries: list[ModelResponse] = field(default_factory=list)  # summarizer responses, counted in usage and cost
 	rec: RunRecorder = field(default_factory=RunRecorder)  # telemetry, step by step
 
@@ -411,9 +427,43 @@ def _outputs(output_type: Any) -> list[Any]:
 	]
 
 
+def strict_tools(model: Any, tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+	"""Pydantic AI (2.66) sends "strict": true on every tool of an OpenAI-API model whose profile schema transformer only
+	inlines $defs (OpenRouter amazon/, qwen/, meta-llama/, z-ai/glm-5.3): that transformer never finds a schema strict-
+	incompatible. Bedrock enforces strict mode, so 'openrouter:amazon/ergo-1.0' 400ed on finish's optional success. There a
+	tool OpenAI's rules reject goes out without strict and with its schema unchanged, as on openai/ models. Every other
+	model's tools are untouched. Delete once Pydantic AI stops inferring strict there."""
+	while isinstance(model, WrapperModel):
+		model = model.wrapped
+	transformer = model.profile.get('json_schema_transformer')
+	if not (
+		isinstance(model, (OpenAIChatModel, OpenAIResponsesModel))
+		and model.profile.get('openai_supports_strict_tool_definition', True)
+		and isinstance(transformer, type)
+		and issubclass(transformer, InlineDefsJsonSchemaTransformer)
+	):
+		return tool_defs
+	out = []
+	for t in tool_defs:
+		if t.strict is None:
+			judge = OpenAIJsonSchemaTransformer(t.parameters_json_schema, strict=None)
+			judge.walk()
+			if not judge.is_strict_compatible:
+				t = replace(t, strict=False)
+		out.append(t)
+	return out
+
+
 class BrowserLoop(AbstractCapability[Session]):
-	"""Keep only recent screenshots; one delivery-only turn near the time/step budget or after a structured text reply;
-	one retry of a transient provider error per run; a deadline per model request."""
+	"""Drop old screenshots in batches; one delivery-only turn near the time/step budget or after a structured text reply;
+	one retry of a transient provider error per run; a deadline per model request; no strict flag on tools Pydantic AI
+	would send as strict without checking them (strict_tools)."""
+
+	async def prepare_tools(self, ctx: RunContext[Session], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+		return strict_tools(ctx.model, tool_defs)
+
+	async def prepare_output_tools(self, ctx: RunContext[Session], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+		return strict_tools(ctx.model, tool_defs)
 
 	async def before_model_request(self, ctx: RunContext[Session], request_context: ModelRequestContext):
 		s = ctx.deps
@@ -433,15 +483,18 @@ class BrowserLoop(AbstractCapability[Session]):
 				ctx.enqueue(DELIVER_NOW)
 		if s.finalizing:  # restrict this very request
 			settings: dict[str, Any] = dict(request_context.model_settings or {})  # resolved before this hook
-			settings['tool_choice'] = delivery_tool_choice(request_context.model, settings)
+			settings['tool_choice'] = UNFORCED if s.unforced else delivery_tool_choice(request_context.model, settings)
 			request_context.model_settings = cast(Any, settings)
 		return request_context
 
 	async def prepare_model_request(self, ctx: RunContext[Session], request_context: ModelRequestContext):
 		"""The request's deadline, per attempt: a retry after the provider's Retry-After kept the deadline computed
 		before the sleep and ran past the delivery turn's start (status timeout, no answer)."""
+		ctx.deps.request_params = request_context.model_request_parameters
 		settings: dict[str, Any] = dict(request_context.model_settings or {})
 		_deadlines(ctx.deps, settings, request_context.model, MODEL_TIMEOUT_S)
+		if ctx.deps.finalizing and ctx.deps.unforced:  # each attempt starts from before_model_request's choice
+			settings['tool_choice'] = UNFORCED
 		request_context.model_settings = cast(Any, settings)
 		return request_context
 
@@ -459,6 +512,13 @@ class BrowserLoop(AbstractCapability[Session]):
 			s.rec.retry('model_timeout')
 			logger.warning(f'{error.model_name}: no answer within {error.timeout:.1f} s; asking again')
 			raise ModelRetry(f'The model request got no answer within {error.timeout:.1f} s.')
+		if s.finalizing and not s.unforced and isinstance(error, ModelRequestRejectedError) and _rejects_tool_choice(error):
+			# DeepSeek and Qwen with thinking, gpt-oss and vLLM reject a forced tool choice their profile does not flag:
+			# the run ended in an error with no delivery. Ask again with the choice left to the model, python withheld.
+			s.unforced = True
+			s.rec.retry('delivery_unforced')
+			logger.warning(f'{error.model_name} rejected the forced delivery tool choice; asking again without forcing it')
+			raise RetryModelRequest()
 		if s.provider_retried or not isinstance(error, ModelAPIError):
 			raise error
 		retries = (request_context.model_settings or {}).get('max_retries')  # the SDK's retries for this request, if set
@@ -1015,7 +1075,15 @@ def delivery_tool_choice(model: Any, settings: dict) -> Any:
 		thinks
 		and (not p.get('supports_forced_tool_choice_with_thinking', True) or p.get('forced_tool_choice_disables_thinking', False))
 	)
-	return DELIVERY_TOOLS if forcing else ToolOrOutput(function_tools=[])
+	return DELIVERY_TOOLS if forcing else UNFORCED
+
+
+UNFORCED = ToolOrOutput(function_tools=[])  # the delivery tools only, the model choosing whether to call one
+
+
+def _rejects_tool_choice(error: ModelRequestRejectedError) -> bool:
+	text = str(error).lower()
+	return 'tool_choice' in text or 'tool choice' in text
 
 
 def _is_image(c: Any) -> bool:
@@ -1023,7 +1091,16 @@ def _is_image(c: Any) -> bool:
 
 
 def _prune_images(messages: list[ModelMessage]) -> list[ModelMessage] | None:
-	"""Keep images only in the last KEEP_IMAGE_RESULTS tool results. Returns None when nothing changes."""
+	"""Once more than PRUNE_IMAGES_AT tool results carry images, keep images only in the last KEEP_IMAGE_RESULTS. Returns
+	None when nothing changes, so the history (and the provider's cached prefix) stays byte-identical between prunes."""
+	with_images = sum(
+		isinstance(p, ToolReturnPart) and isinstance(p.content, list) and any(map(_is_image, p.content))
+		for m in messages
+		if isinstance(m, ModelRequest)
+		for p in m.parts
+	)
+	if with_images <= PRUNE_IMAGES_AT:
+		return None
 	out, seen, changed = list(messages), 0, False
 	for i in range(len(out) - 1, -1, -1):
 		m = out[i]
@@ -1080,6 +1157,20 @@ def _openai_reasoning_on_chat(model: Any) -> bool:
 	return bool(profile.get('openai_supports_reasoning')) and bool(profile.get('openai_supports_reasoning_effort_none'))
 
 
+def _wants_cache(model: Any, system: str, model_settings: dict | None) -> bool:
+	"""Claude caches nothing unless asked, on every route: Anthropic's API, OpenRouter (cache_control breakpoints) and
+	Bedrock (cachePoint blocks). Without it every request re-billed the whole prompt (cache_read was always 0; #6543
+	for OpenRouter and Bedrock). Pydantic AI's unified cache setting caches the system prompt, the tools and the
+	conversation so far, in the mode the client supports; any provider-specific cache setting the caller gave takes
+	precedence over it there, and a cache setting of the caller's own (on the model or in model_settings) is left alone."""
+	if 'cache' in {**(getattr(model, 'settings', None) or {}), **(model_settings or {})}:
+		return False
+	if system == 'anthropic':
+		return True
+	name = model.split(':', 1)[-1] if isinstance(model, str) else str(getattr(model, 'model_name', ''))
+	return system in ('openrouter', 'bedrock') and 'claude' in name.lower()
+
+
 def build_agent(
 	model: Any = 'openai-responses:gpt-6-luna',
 	*,
@@ -1109,7 +1200,7 @@ def build_agent(
 			'openai_reasoning_effort': reasoning_effort,
 			'openai_reasoning_summary': 'auto',
 			'openai_reasoning_context': 'auto',  # bu-pi sends no context; Pydantic AI would send all_turns
-			'max_tokens': 32_768,
+			'max_tokens': GATEWAY_MAX_TOKENS if gateway_llm(model) else 32_768,
 		}
 		if reasoning_effort is None:
 			del settings['openai_reasoning_effort']
@@ -1129,6 +1220,8 @@ def build_agent(
 		# OpenAI's own reasoning models turn reasoning on by default on chat completions and then reject function tools
 		# (400 "use /v1/responses or set reasoning_effort to 'none'")
 		settings = {'openai_reasoning_effort': 'none'} if _openai_reasoning_on_chat(model) else {}
+		if _wants_cache(model, 'openrouter' if isinstance(model, OpenRouterModel) else 'chat', model_settings):
+			settings['cache'] = True
 		capabilities = [BrowserLoop(), Compaction(compact_at_tokens, max_context_chars), Recording()]
 	else:  # other providers: unified thinking (dropped where the profile has none), the provider's own max_tokens
 		settings = {'thinking': reasoning_effort or 'medium'} if reasoning else {}
@@ -1138,13 +1231,9 @@ def build_agent(
 			# google-genai retries nothing unless asked; the OpenAI and Anthropic SDKs retry each request twice. Gemini's
 			# second 503 'overloaded' of a run ended it (BrowserLoop's one retry per run was spent).
 			settings['max_retries'] = 2
+		if _wants_cache(model, system, model_settings):
+			settings['cache'] = True
 		if system == 'anthropic':
-			# Anthropic caches nothing unless asked: every request re-billed the whole prompt (cache_read was always 0).
-			# Pydantic AI's unified cache setting caches the system prompt, the tools and the conversation so far, in the
-			# mode the client supports; any anthropic_cache* setting the caller gave takes precedence over it there, and
-			# a cache setting of the caller's own (on the model or in model_settings) is left alone.
-			if 'cache' not in own:
-				settings['cache'] = True
 			# Claude models with adaptive thinking return no thinking text unless asked (display 'omitted'); bu-pi's pi-ai
 			# asks for 'summarized'. Without it every thinking block came back empty (124 of 124 on Haiku bub2-001), the
 			# history lacked the reasoning bu-pi's context size counts, and Haiku never compacted (matrix v2: 0, bu-pi 17).

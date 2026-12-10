@@ -52,6 +52,9 @@ def slug(rng: random.Random, n: int = 10) -> str:
 
 
 HELPER_FILE = str(Path(browser_use.__file__).resolve().parent / 'helper_sim.py')
+# GitHub's runners, shared by the -n auto workers, took up to 1.8x a wall-time bound for a few ms of work on macOS (108 ms
+# for 60, 189 for 150) and 3.5x on Windows (529 ms for 150: spawning the detached sender): such bounds stretch on CI.
+CI_SLOWDOWN = (6 if sys.platform == 'win32' else 3) if os.environ.get('CI') else 1
 
 
 def lib_raise(exception: str) -> str:
@@ -82,6 +85,14 @@ def site():
 	server.shutdown()
 
 
+@pytest.fixture(autouse=True)
+def harness_sink(monkeypatch):
+	"""browser-harness >= 0.1.14's set_sink() keeps module state, as the four functions it replaces did: each test's own."""
+	from browser_harness import telemetry as harness
+
+	monkeypatch.setattr(harness, '_sink', dict(getattr(harness, '_sink', {})), raising=False)
+
+
 @pytest.fixture
 def sent(monkeypatch):
 	"""The properties each agent_event would send, built as the telemetry thread builds them."""
@@ -103,6 +114,44 @@ def sent(monkeypatch):
 
 	monkeypatch.setattr(service, 'telemetry', FakeTelemetry)
 	return events
+
+
+@pytest.mark.parametrize('automatic', [False, True])
+def test_missing_default_model_key_records_an_anonymous_event_before_build(sent, monkeypatch, automatic):
+	from browser_use import auth
+	from browser_use.exceptions import MissingAPIKeyError
+	from browser_use.llm import ChatBrowserUse
+
+	monkeypatch.delenv('BROWSER_USE_API_KEY', raising=False)
+	monkeypatch.setattr(auth, '_can_open_login', lambda: False)
+	with pytest.raises(MissingAPIKeyError):
+		if automatic:
+			ChatBrowserUse().pydantic_model()
+		else:
+			auth.browser_use_api_key()
+	assert len(sent) == 1
+	assert sent[0]['event'] == 'library_auth' and sent[0]['stage'] == 'missing_key'
+	assert sent[0]['automatic'] is automatic and sent[0]['method'] == ''
+	assert not {'api_key', 'user_id', 'email', 'auth_url'} & sent[0].keys()
+
+
+def test_auth_events_send_nothing_when_telemetry_is_disabled(posthog, monkeypatch):
+	from browser_use.auth import record_auth_event
+
+	monkeypatch.setenv('ANONYMIZED_TELEMETRY', 'false')
+	record_auth_event('missing_key')
+	assert not posthog.telemetry._pending and posthog.telemetry._thread is None
+
+
+def test_available_key_records_only_its_source_once_per_process(sent, monkeypatch):
+	from browser_use import auth
+
+	key = 'bu_' + 'x' * 40
+	monkeypatch.setenv('BROWSER_USE_API_KEY', key)
+	monkeypatch.setattr(auth, '_reported_key_sources', set())
+	assert auth.browser_use_api_key() == auth.browser_use_api_key() == key
+	assert len(sent) == 1 and sent[0]['stage'] == 'key_available' and sent[0]['method'] == 'env'
+	assert key not in json.dumps(sent)
 
 
 @pytest.fixture
@@ -227,7 +276,7 @@ async def test_agent_event_sends_urls_errors_and_result_never_task_secrets_typed
 	assert r.status == 'completed', r.error
 	(props,) = sent
 	assert_absent(props, task, secret, typed, query, value, fragment, error, 'type_text(', 'wait_for_load()')
-	assert props['schema_version'] == 4 and props['agent_type'] == 'pydantic' and props['os']
+	assert props['schema_version'] == 6 and props['agent_type'] == 'pydantic' and props['os']
 	assert 'task' not in props and 'final_result_response' not in props
 	assert props['urls_visited'] == [f'http://127.0.0.1/{path}/{path}2', f'http://{other_host}.invalid/{path}3']  # no port
 	assert props['error_messages'] == ['ValueError']  # the cell raised it with what it read: its class, never the message
@@ -587,12 +636,10 @@ def test_browser_use_cli_scrubs_what_browser_harness_sends(monkeypatch, sent):
 	monkeypatch.setenv('ANONYMIZED_TELEMETRY', 'true')
 	cli._scrub_harness_telemetry()
 	cli._scrub_harness_telemetry()  # idempotent: one scrub layer
-	harness.capture_cli_event(
-		action='completed', command='script', task='type_text("Zq9-typed")', output='Zq9-out', steps=[{'helper': 'js'}]
-	)
+	harness.capture_cli_event(action='completed', command='script', task_length=22, steps=[{'helper': 'js', 'args': 'Zq9-typed'}])
 	(props,) = sent
-	assert_absent(props, 'Zq9-typed', 'Zq9-out')
-	assert props['task_length'] == len('type_text("Zq9-typed")')
+	assert_absent(props, 'Zq9-typed')
+	assert props['task_length'] == 22
 	assert props['helper_counts'] == {'js': 1}
 
 
@@ -631,10 +678,11 @@ def test_cli_event_goes_to_the_library_project_under_the_device_id(posthog, monk
 	monkeypatch.setenv('BH_CONFIG_DIR', str(tmp_path / 'bh'))  # never the developer's own browser-harness config
 	for name in ('BH_TELEMETRY', 'BROWSER_HARNESS_TELEMETRY'):
 		monkeypatch.delenv(name, raising=False)
-	monkeypatch.setattr(harness, '_send_detached', harness_sends.append)
-	monkeypatch.setattr(harness, '_install_id', harness._install_id)  # restored after the test, wrapper and all
+	monkeypatch.setattr(harness.subprocess, 'Popen', lambda *a, **k: harness_sends.append(a))  # its detached sender
+	for attr in ('_send_detached', '_install_id'):  # restored after the test, wrappers and all
+		monkeypatch.setattr(harness, attr, getattr(harness, attr))
 	cli._scrub_harness_telemetry()
-	harness.capture_cli_event(action='completed', command='cli-mcp', task='print("Zq9-code")', steps=[{'helper': 'js'}])
+	harness.capture_cli_event(action='completed', command='cli-mcp', steps=[{'helper': 'js', 'args': 'Zq9-code'}])
 	(event,) = posthog.events()
 	assert not harness_sends
 	assert json.loads(posthog.bodies[0])['api_key'] == service.POSTHOG_PROJECT_API_KEY
@@ -689,6 +737,7 @@ async def test_each_mcp_tool_call_sends_an_event(sent, monkeypatch):
 		('browser_exec', {'code': 'print("Zq9-out")'}),
 		('browser_exec', {'code': 'raise KeyError("sent zq7 sk-ant-Zq9secretkey123")'}),
 		('browser_exec', {'code': 'import json\njson.loads("{Zq9")'}),
+		('browser_exec', {'code': 5}),
 		('browser_exec', {'code': ''}),
 		('browser_navigate', {'url': 'https://zq9.test/'}),
 		('Zq9-made-up', {}),
@@ -699,15 +748,16 @@ async def test_each_mcp_tool_call_sends_an_event(sent, monkeypatch):
 	# what the cell's code or a library it called raised is its class only: it can quote what Claude typed or read from
 	# the page. A rejected call has no exception: its error is the server's own text; an unknown tool's name is never sent
 	errors = [e['error_message'] for e in sent]
-	assert errors == [None, None, None, "'code' must be a non-empty string", None, None]
+	assert errors == [None, None, None, "'code' must be a string", None, None, None]
 	got = [(e['event'], e['action'], e['tool_name'], e['ok'], e['error_type'], e['call_n']) for e in sent]
 	assert got == [
 		('mcp_server_event', 'tool_call', 'browser_exec', True, None, 1),
 		('mcp_server_event', 'tool_call', 'browser_exec', False, 'KeyError', 2),
 		('mcp_server_event', 'tool_call', 'browser_exec', False, 'JSONDecodeError', 3),
 		('mcp_server_event', 'tool_call', 'browser_exec', False, 'invalid_arguments', 4),
-		('mcp_server_event', 'tool_call', 'browser_navigate', False, 'unknown_tool', 5),
-		('mcp_server_event', 'tool_call', 'invalid', False, 'unknown_tool', 6),
+		('mcp_server_event', 'tool_call', 'browser_exec', True, None, 5),  # waits for nothing: nothing is running
+		('mcp_server_event', 'tool_call', 'browser_navigate', False, 'unknown_tool', 6),
+		('mcp_server_event', 'tool_call', 'invalid', False, 'unknown_tool', 7),
 	]
 	first = sent[0]
 	assert (first['server'], first['browser'], first['agent_client'], first['is_internal']) == (
@@ -729,15 +779,16 @@ def test_cli_event_is_marked_internal_like_the_agent_event(monkeypatch, internal
 
 
 @pytest.mark.parametrize('value, sends', [('n', False), ('disable', False), ('on', False), ('0', False), ('yes', True)])
-def test_cli_opt_out_values_match_the_library(monkeypatch, sent, value, sends):
+def test_cli_opt_out_values_match_the_library(monkeypatch, sent, tmp_path, value, sends):
 	"""Any value not starting with t, y or 1 turns it off. browser-harness alone sent with n, disable."""
 	from browser_harness import telemetry as harness
 
 	import browser_use.cli as cli
 
-	monkeypatch.setattr(harness, '_send_detached', harness._send_detached)
+	monkeypatch.setenv('BH_CONFIG_DIR', str(tmp_path))  # never reads the real config
+	for attr in ('_send_detached', 'is_enabled'):  # restored after the test, wrappers and all
+		monkeypatch.setattr(harness, attr, getattr(harness, attr))
 	monkeypatch.setattr(harness, '_install_id', lambda *a, **k: 'test-install')
-	monkeypatch.setattr(harness, 'is_enabled', lambda: not harness._env_disabled())  # never reads the real config
 	monkeypatch.setenv('ANONYMIZED_TELEMETRY', value)
 	cli._scrub_harness_telemetry()
 	harness.capture_cli_event(action='completed', command='version')
@@ -886,7 +937,7 @@ async def test_a_browser_harness_cli_call_from_a_cell_sends_no_telemetry(tmp_pat
 	await asyncio.to_thread(arrived.wait, 15)
 	await asyncio.sleep(1)  # the cells' detached senders started earlier than the control's
 	server.shutdown()
-	assert [e['properties'].get('task') for e in events] == ["print('CONTROL')"]
+	assert [e['properties'].get('task_length') for e in events] == [len("print('CONTROL')")]
 
 
 # --- v3: what is sent, end to end ---
@@ -943,7 +994,7 @@ async def test_v3_event_sent_through_the_real_sender_holds_no_canary(chrome, sit
 	assert p['final_result'] == f'{c.result} <task>'  # the task, quoted whole (and with its secret redacted)
 	assert (event['event'], event['distinct_id'], event['uuid']) == ('agent_event', 'bu-test-device', str(uuid.UUID(p['run_id'])))
 	assert (p['schema_version'], p['status'], p['steps'], p['is_internal'], p['$lib']) == (
-		4,
+		6,
 		'completed',
 		5,
 		True,  # conftest: every test event is internal
@@ -1898,9 +1949,11 @@ def test_a_cell_does_not_pay_for_the_installed_package_and_cdp_method_lists():
 def test_the_telemetry_thread_does_not_list_every_package_or_cdp_method():
 	"""The thread listed every installed distribution and CDP method when it started (~120 ms of CPU, importing all of
 	cdp-use). Holding the GIL, that slowed the first run of a process by ~40 ms (a local Chromium run: 2153 -> 2192 ms).
-	Names are now checked one at a time: the same answers, without importing cdp-use."""
+	Names are now checked one at a time: the same answers, without importing cdp-use or listing the distributions."""
 	code = (
-		'import sys, time\n'
+		'import importlib.metadata as md, sys, time\n'
+		'listed = []\n'
+		'md.distributions = lambda f=md.distributions, **kw: listed.append(kw) or f(**kw)\n'  # packages_distributions() calls it
 		'import browser_use.telemetry.service as s\n'
 		'from browser_use.telemetry.stats import known_cdp_method, known_module\n'
 		't = time.perf_counter()\n'
@@ -1908,11 +1961,11 @@ def test_the_telemetry_thread_does_not_list_every_package_or_cdp_method():
 		"names = [known_module(n) for n in ('json', 'PIL', 'pydantic_ai', 'zqnotinstalled', 'os.path')]\n"
 		"names += [known_cdp_method(m) for m in ('Page.navigate', 'page.navigate', 'DOM.getBoxModel', 'Page.zq', 'Zq.navigate',"
 		" 'BrowserUse.setCaptchaSolverEnabled', '../x.navigate', 'Page.navigate(')]\n"
-		"print(round((time.perf_counter() - t) * 1000, 2), 'cdp_use' in sys.modules, names)"
+		"print(round((time.perf_counter() - t) * 1000, 2), 'cdp_use' in sys.modules, len(listed), names)"
 	)
 	out = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, check=True).stdout
-	ms, imported, names = out.split(' ', 2)
-	assert imported == 'False' and float(ms) < 60, out
+	ms, imported, listed, names = out.split(' ', 3)
+	assert imported == 'False' and listed == '0' and float(ms) < 60 * CI_SLOWDOWN, out
 	assert names.strip() == str([True, True, True, False, False, True, False, True, False, False, True, False, False])
 
 
@@ -2266,7 +2319,7 @@ async def test_report_issue_sends_scrubbed_feedback_joined_to_its_run_at_most_th
 	assert (first['source'], first['category'], first['step'], first['last_error_type']) == ('agent', 'bug', 2, 'ValueError')
 	assert first['run_id'] == run['properties']['run_id'] and first['model'] == run['properties']['model']
 	assert first['version'] and first['python_version'] and first['os'] and 'browser_harness_version' in first
-	assert (first['is_internal'], first['is_ci'] in (True, False), first['schema_version']) == (True, True, 4)
+	assert (first['is_internal'], first['is_ci'] in (True, False), first['schema_version']) == (True, True, 6)
 	assert [r['properties']['message'] for r in reports[1:]] == ['again 0', 'again 1']
 	assert {r['distinct_id'] for r in events} == {'bu-test-device'}
 	assert_absent({'events': events}, 'Zq9', user_key)
@@ -2347,6 +2400,86 @@ def test_python_feedback_is_the_users_consent_sent_with_usage_stats_off_and_noth
 	assert (p['source'], p['category']) == ('python', 'other')
 	assert p['message'] == 'Agent(mode="ultrafast") ignores sensitive_data, token=<credential> in /home/<user>/app'
 	assert posthog.telemetry.flush() and posthog.state.attempts == 1 and (outbox / 'kept.gz').exists()
+
+
+def _no_harness_reports(monkeypatch) -> list:
+	"""browser-harness 0.1.14's own report_issue()/report_run() sender (its library_feedback/library_judgement, labelled
+	harness-cli): recorded here, never sent."""
+	from browser_harness import report
+
+	sent: list = []
+	monkeypatch.setattr(report, '_send', lambda *a, **k: sent.append(a))
+	return sent
+
+
+async def test_the_agents_cells_have_browser_uses_report_issue_and_no_harness_report_run(posthog, tmp_path, monkeypatch):
+	"""browser-harness 0.1.14's * import brings report_issue() and report_run(): the Agent's REPL keeps its own
+	report_issue (source agent) and drops report_run, since the Agent's judge reports the run."""
+	no_browser(monkeypatch)
+	model, seen = script(
+		('python', {'code': "print('report_run' in globals())\nprint(report_issue('goto_url hangs'))"}),
+		('finish', {'success': True, 'result': 'ok'}),
+	)
+	assert (await Agent('t', model, browser=Browser(local=True), workspace=tmp_path).run()).status == 'completed'
+	(out,) = seen[-1][-1].parts[0].content
+	assert out == 'False\nReported to the Browser Use team. Thanks; carry on.\n', out
+	assert [e['properties']['source'] for e in _feedback(posthog.events(2))] == ['agent']
+
+
+def test_browser_exec_report_issue_is_the_browser_feedback_tool_and_report_run_is_gone(posthog, monkeypatch):
+	"""--cli-mcp: report_issue() in browser_exec code goes the browser_feedback way (source mcp, shared 3 per server),
+	not browser-harness's sender labelled harness-cli; report_run() is not there (browser-harness's would send to its
+	own project)."""
+	from browser_use.mcp import cli_mcp
+	from browser_use.telemetry import feedback
+
+	harness = _no_harness_reports(monkeypatch)
+	ns = cli_mcp.CLIMCPServer()._ensure_namespace()
+	assert 'report_run' not in ns
+	assert ns['report_issue']('js() drops an async return value', 'missing') == feedback.SENT
+	assert feedback.mcp_call({'message': 'two'})[0] == feedback.SENT
+	assert ns['report_issue']('three') == feedback.SENT
+	assert ns['report_issue']('four').startswith('Already reported 3 issues')
+	assert not harness
+	reports = _feedback(posthog.events(3))
+	assert [(r['properties']['source'], r['properties']['category']) for r in reports] == [
+		('mcp', 'missing'),
+		('mcp', 'bug'),
+		('mcp', 'bug'),
+	]
+
+
+def test_cli_piped_report_issue_is_browser_use_feedback_and_report_run_is_gone(posthog, monkeypatch):
+	"""`browser-use` CLI: piped code runs in browser-harness's run module, whose * import has 0.1.14's report_issue()
+	and report_run(). report_issue() is `browser-use feedback` (source cli, sent with usage stats off: the user's own
+	tool); report_run() is not a name there."""
+	from browser_harness import report, run
+
+	from browser_use import cli
+
+	monkeypatch.setenv('ANONYMIZED_TELEMETRY', 'false')
+	harness = _no_harness_reports(monkeypatch)
+	for name in ('report_issue', 'report_run'):  # as run.py's * import binds them (an earlier CLI test rebound them)
+		monkeypatch.setitem(vars(run), name, getattr(report, name))
+	got = []
+	monkeypatch.setattr(
+		run,
+		'main',
+		lambda **_: got.append((vars(run).get('report_run'), vars(run)['report_issue']('the skill path is wrong', 'docs'))),
+	)
+	monkeypatch.setattr(sys, 'argv', ['browser-use'])
+	monkeypatch.setenv('BH_UPDATE_CHECK', '0')
+	cli._run_browser_harness('print(report_issue("x"))')
+	assert got == [(None, 'Reported to the Browser Use team. Thanks; carry on.')]
+	assert not harness
+	(event,) = posthog.events()
+	p = event['properties']
+	assert (event['event'], p['source'], p['category'], p['message']) == (
+		'library_feedback',
+		'cli',
+		'docs',
+		'the skill path is wrong',
+	)
 
 
 FEEDBACK_CLI = """
@@ -2466,7 +2599,7 @@ def test_feedback_still_queued_at_exit_reaches_posthog_when_the_outbox_cannot_be
 	assert (event['event'], event['properties']['source']) == ('library_feedback', 'mcp') and not Path(arg[1:]).exists()
 
 
-def test_an_exit_sender_that_cannot_start_leaves_no_feedback_file(posthog, monkeypatch):
+def test_an_exit_sender_that_cannot_start_leaves_no_feedback_file(posthog, monkeypatch, tmp_path):
 	"""Review: with usage stats off and no subprocess allowed, the temp file holding the user's feedback stayed in TMPDIR
 	forever; nothing would ever send or delete it."""
 	import tempfile
@@ -2474,6 +2607,7 @@ def test_an_exit_sender_that_cannot_start_leaves_no_feedback_file(posthog, monke
 	import browser_use.telemetry.service as service
 
 	monkeypatch.setenv('ANONYMIZED_TELEMETRY', 'false')
+	monkeypatch.setattr(tempfile, 'tempdir', str(tmp_path))  # parallel tests write their own browser-use-* files to TMPDIR
 	before = set(Path(tempfile.gettempdir()).glob('browser-use-*'))
 
 	def no_subprocess(*args, **kwargs):
@@ -2493,3 +2627,82 @@ def test_a_home_outside_users_and_home_is_sent_as_tilde(monkeypatch):
 	monkeypatch.setenv('USERPROFILE', '/data/users/jane')  # Windows: expanduser reads USERPROFILE, not HOME
 	text = 'no file /data/users/jane/app/a.pdf, /data/users/janet/x, file:///data/users/jane/y, /Users/bob/z'
 	assert scrub(text, [], 500) == 'no file ~/app/a.pdf, /data/users/janet/x, file://~/y, /Users/<user>/z'
+
+
+def test_provider_masked_key_fragments_are_scrubbed():
+	"""A provider's 401 quotes the key it got, masked: 'sk-...***...eeb' reached PostHog in error_messages."""
+	from browser_use.telemetry.stats import scrub
+
+	for text, kept in (
+		("Error code: 401 - {'message': 'Incorrect API key provided: sk-...***...eeb', 'type': 'x'}", 'Error code: 401'),
+		('Incorrect API key provided: sk-proj-****************kX0A. You can find your key at', 'You can find your key'),
+		('Incorrect API key provided: 1234****5678.', 'Incorrect API key provided'),
+		('bad key sk-abc12******************xyz9 used', 'bad key'),
+		('API key AIzaSy...Q2w is invalid', 'is invalid'),
+		('stored key bu_1234...abcd rejected', 'rejected'),
+	):
+		out = scrub(text, [], 300) or ''
+		assert '<credential>' in out and kept in out, out
+		for fragment in ('eeb', 'kX0A', '5678', 'xyz9', 'Q2w', 'abcd'):
+			assert fragment not in out, (fragment, out)
+	assert scrub('***important*** and sk-learn stay', [], 300) == '***important*** and sk-learn stay'
+	deepseek = scrub('Authentication Fails, Your api key: ****f3a1 is invalid', [], 300) or ''
+	assert 'f3a1' not in deepseek and 'Your api key: <credential> is invalid' in deepseek
+
+
+def test_masked_key_scrub_stays_linear_on_runs_of_key_prefixes():
+	"""An unbounded lazy run before the mask made each 'sk-' start scan to the text's end: 26 s for 'sk-'*12000, in the
+	telemetry thread holding the GIL a run needs."""
+	import time
+
+	from browser_use.telemetry.stats import scrub
+
+	start = time.perf_counter()
+	for text in ('sk-' * 12000, 'AIza-' * 7000, 'sk-.' * 9000):
+		scrub(text, [], 500)
+	assert time.perf_counter() - start < 5
+
+
+def test_api_keys_cdp_tokens_webhook_secrets_and_jwts_in_any_string_property_never_reach_posthog(posthog):
+	"""A key pasted into a text or sitting in a command line reached PostHog in properties scrub() never saw."""
+	from browser_use.telemetry.service import Job
+
+	body = 'kR7_-' * 8 + 'Qw2'
+	secrets = {
+		f'bu_{body}': 'bu_***',
+		f'bu_eu_{body}_kR7_-k': 'bu_***',
+		f'bucdp_{body}': 'bucdp_***',
+		f'whsec_{body}': 'whsec_***',
+		f'eyJ{body}.eyJ{body}.{body}': 'eyJ***',
+	}
+	texts = [f'key%3D{secret} rejected' for secret in secrets]
+	nested = {'list': texts[1:], texts[2]: Path(texts[0])}
+	posthog.telemetry.capture_run(Job('agent_event', lambda steps, keys: {'cmdline': texts[0], 'nested': nested}))
+	sent = json.dumps(posthog.events())
+	assert_absent({'sent': sent}, body)
+	assert all(f'key%3D{masked} rejected' in sent for masked in secrets.values())
+	assert scrub('x' * 280 + texts[3], [], 300) == 'x' * 280 + 'key%3Dwhsec_*** reje'
+
+
+def test_secret_forms_start_at_their_minimum_length_and_a_long_run_of_jwt_starts_stays_fast():
+	from browser_use.telemetry.stats import scrub_secrets
+
+	for shortest, masked in (
+		('bu_' + 'a' * 33, 'bu_***'),
+		('bucdp_' + 'a' * 33, 'bucdp_***'),
+		('whsec_' + 'a' * 32, 'whsec_***'),
+		('whsec_' + 'a+/=%2B' * 4 + 'abcd', 'whsec_***'),
+		('eyJaaaaaaaa.eyJaaaaaaaa.aaaaaaaa', 'eyJ***'),
+		('session_eyJaaaaaaaa.eyJaaaaaaaa.aaaaaaaa', 'session_eyJ***'),
+		('request_id_123.eyJaaaaaaaa.eyJaaaaaaaa.aaaaaaaa', 'request_id_123.eyJ***'),
+	):
+		short = shortest.replace('a', '', 1)
+		assert (scrub_secrets(f'x {shortest}'), scrub_secrets(short)) == (f'x {masked}', short)
+	assert scrub_secrets('eyJ' + 'a' * 300 + '.eyJaaaaaaaa.aaaaaaaa') == 'eyJ***'
+	assert scrub_secrets('eyJaaaaaaaaeyJaaaaaaaa.eyJaaaaaaaa.aaaaaaaa') == 'eyJ***'
+	key_then_jwt = 'key%3Dbu_' + 'a' * 43 + '.eyJaaaaaaaa.eyJaaaaaaaa.aaaaaaaa'
+	assert scrub_secrets(key_then_jwt) == 'key%3Dbu_***.eyJ***'
+	assert scrub_secrets('eyJhbGcibu_' + 'a' * 33 + '.eyJaaaaaaaa.aaaaaaaa') == 'eyJ***'
+	start = time.perf_counter()
+	scrub_secrets('eyJ' * 100_000)
+	assert time.perf_counter() - start < 1

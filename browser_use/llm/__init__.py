@@ -1,4 +1,4 @@
-"""Models. Default: bu-fast on the Browser Use gateway (one Browser Use API key runs model and browser).
+"""Models. Default: bu-4.0 on the Browser Use gateway (one Browser Use API key runs model and browser).
 
 ChatBrowserUse  the gateway: stateless OpenAI Responses (store=false, encrypted reasoning) + server-side compaction
 ChatOpenAI      api.openai.com -> Responses API (the evaluated setup); the gateway URL -> as ChatBrowserUse;
@@ -17,19 +17,22 @@ import os
 import re
 import urllib.error
 import urllib.request
-from typing import Any
+from typing import Any, cast
 from urllib.parse import urlparse
 
 from pydantic import SecretStr
 
 from browser_use.auth import browser_use_api_key, clean_api_key
+from browser_use.exceptions import tagged
 from browser_use.utils import urlopen_keyed
 
 logger = logging.getLogger(__name__)
 GATEWAY_URL = 'https://api.browser-use.com/api/v4/llm/v1'
 BILLING_URL = 'https://cloud.browser-use.com/settings?tab=billing'
-DEFAULT_MODEL = 'bu-fast'  # gpt-6-luna, medium reasoning, default tier (the evaluated setup). bu-ultrafast: low, priority
-GATEWAY_UPSTREAM = {'bu-smart': 'gpt-6.1-sol', 'bu-smart-v1': 'gpt-6.1-sol'}  # other bu-* aliases run gpt-6-luna
+KEY_REJECTED = 'Browser Use API key rejected (401)'
+DEFAULT_MODEL = 'bu-4.0'  # BU 4.0; also bu-4.0-mini, bu-4.0-pro. bu-fast: gpt-6-luna, medium; bu-ultrafast: low, priority
+# Other bu-* models get the gpt-6-luna request profile.
+GATEWAY_UPSTREAM = {'bu-smart': 'gpt-6.1-sol', 'bu-smart-v1': 'gpt-6.1-sol'}
 LEGACY_MODEL = re.compile(r'bu-(latest|\d+-\d+)\b')  # bu-2-0, bu-1-0, bu-2-0-mini-preview, bu-latest: the 0.x gateway
 PREFLIGHT_TIMEOUT_S = 15
 GOOGLE_HOST = 'generativelanguage.googleapis.com'
@@ -159,7 +162,8 @@ def gateway_model(model: str, api_key: str, base_url: str) -> Any:
 
 
 class ChatBrowserUse(_Chat):
-	"""Browser Use gateway models ('bu-fast', 'bu-ultrafast', 'bu-smart', or a listed OpenAI model such as 'gpt-6.1-sol').
+	"""Browser Use gateway models ('bu-4.0', 'bu-4.0-mini', 'bu-4.0-pro', 'bu-fast', 'bu-ultrafast', 'bu-smart', or a listed
+	OpenAI model such as 'gpt-6.1-sol').
 	Key: BROWSER_USE_API_KEY or `browser-use login`. Without Agent(reasoning=...) a bu-* alias's own effort applies; a
 	listed OpenAI model gets 'medium', as with ChatOpenAI."""
 
@@ -173,7 +177,16 @@ class ChatBrowserUse(_Chat):
 			raise ValueError(
 				f"{model} needs browser-use<1.0 (pip install 'browser-use<1.0'), or use bu-fast with browser-use 1.0."
 			)
-		key = clean_api_key(plain, 'ChatBrowserUse(api_key=...)', f'The model {model}') if (plain := _plain(api_key)) else None
+		key = (
+			clean_api_key(
+				plain,
+				'ChatBrowserUse(api_key=...)',
+				f'The model {model}',
+				'default_model' if model == DEFAULT_MODEL else 'gateway_model',
+			)
+			if (plain := _plain(api_key))
+			else None
+		)
 		# 0.13 README: ChatBrowserUse(model='openai/gpt-5.5'). The gateway lists and serves 'gpt-5.5' and answers 400 to
 		# the prefixed name, so it is sent without it.
 		model = model.removeprefix('openai/') if isinstance(model, str) else model
@@ -185,8 +198,13 @@ class ChatBrowserUse(_Chat):
 			)
 
 	def pydantic_model(self) -> Any:
-		key = self.api_key or browser_use_api_key(f'The default model ({self.model})')
+		key = self.api_key or browser_use_api_key(f'The default model ({self.model})', self.key_gate, auto_login=True)
 		return gateway_model(self.model, key, self.base_url)
+
+	@property
+	def key_gate(self) -> str:
+		"""What needs the key, for telemetry: the default model (bu-fast) or another gateway model."""
+		return 'default_model' if self.model == DEFAULT_MODEL else 'gateway_model'
 
 	def model_settings(self) -> dict:
 		return {}
@@ -202,9 +220,15 @@ class ChatBrowserUse(_Chat):
 		if code == 'legacy_model' or (status == 400 and LEGACY_MODEL.match(self.model)):
 			return f"{self.model} needs browser-use<1.0 (pip install 'browser-use<1.0'), or use bu-fast with browser-use 1.0."
 		if status == 400 and code in ('invalid_model', 'model_not_on_gateway'):
-			return f'{self.model} is not on the Browser Use gateway (400): {message or "use bu-fast, bu-ultrafast or bu-smart."}'
+			return f'{self.model} is not on the Browser Use gateway (400): {message or "use bu-4.0, bu-4.0-mini or bu-4.0-pro."}'
 		if status == 401:
-			return 'Browser Use API key rejected (401): check api_key=..., or BROWSER_USE_API_KEY / `browser-use login`.'
+			return f'{KEY_REJECTED}: check api_key=..., or BROWSER_USE_API_KEY / `browser-use login`.'
+		if status == 402 and code == 'payment_required':  # the gateway's unpaid-account gate, checked before the balance
+			return (
+				f'{self.model} needs credits added to your Browser Use account once (402; free sign-up credit covers cloud '
+				f'browsers, not the model): {tagged(BILLING_URL, {"ref": "bu-lib"})}\nNo payment: your own model on the same browser, '
+				'e.g. llm=ChatOpenAI("gpt-6-luna").'
+			)
 		if status == 402:
 			return f'Out of Browser Use credits (402): add credits at {BILLING_URL} and run again'
 		if status == 403:
@@ -226,7 +250,7 @@ class ChatBrowserUse(_Chat):
 	def preflight(self) -> str | None:
 		"""GET {base_url}/models (free): a gateway that is not there, a rejected key or a model the gateway does not
 		list fails here, before a cloud browser is created and billed. Returns the error line, or None."""
-		key = self.api_key or browser_use_api_key(f'The default model ({self.model})')
+		key = self.api_key or browser_use_api_key(f'The default model ({self.model})', self.key_gate)
 		url = f'{self.base_url.rstrip("/")}/models'
 		request = urllib.request.Request(url, headers={'Authorization': f'Bearer {key}'})
 		try:
@@ -304,6 +328,19 @@ class ChatOpenAI(_Chat):
 			env = os.environ.get('OPENAI_API_KEY', '')
 			key = self.api_key or (env if env.startswith('bu_') else None)
 			return ChatBrowserUse(self.model, api_key=key, base_url=self.url).pydantic_model()
+		if urlparse(self.url or '').hostname == 'openrouter.ai':
+			# Pydantic AI's OpenRouter model: same chat completions API, but it can send the cache_control breakpoints Claude
+			# needs (a plain OpenAIChatModel never does, so every step re-billed the whole prompt, #6543). The provider's
+			# per-model profile keeps the cache support; the two OpenAI-only features stay off as for other servers.
+			from pydantic_ai.models.openrouter import OpenRouterModel
+			from pydantic_ai.providers.openrouter import OpenRouterProvider
+
+			router = OpenRouterProvider(api_key=self.api_key or _env_key('OPENROUTER_API_KEY', 'OPENAI_API_KEY'))
+			return OpenRouterModel(
+				self.model,
+				provider=router,
+				profile=cast(Any, {**(router.model_profile(self.model) or {}), **compatible_profile()}),
+			)
 		provider = OpenAIProvider(api_key=self.api_key or _env_key('OPENAI_API_KEY'), base_url=self.base_url)
 		if self.is_official:  # Responses API + server-side compaction: what we evaluate
 			return OpenAIResponsesModel(self.model, provider=provider)
