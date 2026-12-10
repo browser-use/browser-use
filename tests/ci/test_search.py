@@ -343,9 +343,7 @@ def test_search_cleans_api_key_in_http_error_reason_fallback(monkeypatch):
 			raise http.client.IncompleteRead(b'')
 
 	def boom(*_args, **_kwargs):
-		raise BrokenBodyError(
-			'https://api.browser-use.com/api/v4/search', 502, 'bad gateway bu_secret_key', {}, None
-		)
+		raise BrokenBodyError('https://api.browser-use.com/api/v4/search', 502, 'bad gateway bu_secret_key', {}, None)
 
 	monkeypatch.setattr(search_mod, 'urlopen_keyed', boom)
 	search = search_mod.WebSearch('bu_secret_key', 'https://api.browser-use.com/api/v4/search')
