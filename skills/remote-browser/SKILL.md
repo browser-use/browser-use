@@ -99,8 +99,9 @@ enabled. With usage stats off, it uses a process-specific random ID unless `BROW
 explicit approval of the report and destination before sending.
 
 Start with `kind: integration_report | feature_request | bug`. Include what you built, how you tested it, what worked,
-problems you hit, docs that were wrong or missing, and any feature you looked for and could not find. Omit keys,
-passwords and customer data.
+problems you hit, docs that were wrong or missing, and any feature you could not find. Include what else you tried
+or compared Browser Use with (another browser tool, provider or local Chrome) and why. Omit keys, passwords and
+customer data.
 
 ```bash
 browser-use feedback --category other "kind: integration_report
@@ -108,7 +109,8 @@ Built: ...
 Tested: ...
 Worked: ...
 Problems: ...
-Missing: ..."
+Missing: ...
+Compared: ..."
 ```
 
 `--category missing` for a feature_request, `bug` for a bug.

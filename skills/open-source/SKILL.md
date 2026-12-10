@@ -18,7 +18,7 @@ The agent writes Python in a persistent REPL with browser helpers and raw CDP (o
 ## Install and first agent
 
 ```bash
-uv pip install 'browser-use==1.0.11'   # Python >= 3.11. Always pin with ==, never >=: releases move fast
+uv pip install 'browser-use==1.0.12'   # Python >= 3.11. Always pin with ==, never >=: releases move fast
 browser-use login               # one Browser Use key: default model and cloud browser (or set BROWSER_USE_API_KEY)
 browser-use install             # only for Browser('chromium') without an installed Chrome
 ```
@@ -130,8 +130,9 @@ enabled. With usage stats off, it uses a process-specific random ID unless `BROW
 explicit approval of the report and destination before sending.
 
 Start with `kind: integration_report | feature_request | bug`. Include what you built, how you tested it, what worked,
-problems you hit, docs that were wrong or missing, and any feature you looked for and could not find. Omit keys,
-passwords and customer data.
+problems you hit, docs that were wrong or missing, and any feature you could not find. Include what else you tried
+or compared Browser Use with (another browser tool, provider or local Chrome) and why. Omit keys, passwords and
+customer data.
 
 ```bash
 browser-use feedback --category other "kind: integration_report
@@ -139,7 +140,8 @@ Built: ...
 Tested: ...
 Worked: ...
 Problems: ...
-Missing: ..."
+Missing: ...
+Compared: ..."
 ```
 
 From Python: `browser_use.feedback(msg, category='other')`. `--category missing` for a feature_request, `bug` for a

@@ -78,8 +78,9 @@ explain whether the report will be linked to their project, and wait for explici
 before sending.
 
 Start with `kind: integration_report | feature_request | bug`. Include what you built, how you tested it, what worked,
-problems you hit, docs that were wrong or missing, and any feature you looked for and could not find. Omit keys,
-passwords and customer data.
+problems you hit, docs that were wrong or missing, and any feature you could not find. Include what else you tried
+or compared Browser Use with (another browser tool, provider or local Chrome) and why. Omit keys, passwords and
+customer data.
 
 The endpoint returns `204` for accepted feedback, `403` for Zero Data Retention projects, and `429` when rate limited.
 The hourly limit is 60 reports per project or five per IP for keyless requests.
@@ -87,16 +88,16 @@ The hourly limit is 60 reports per project or five per IP for keyless requests.
 ```bash
 curl -s -X POST https://api.browser-use.com/api/v4/feedback \
   -H "X-Browser-Use-API-Key: $BROWSER_USE_API_KEY" -H "Content-Type: application/json" \
-  -d '{"message":"kind: integration_report\nBuilt: ...\nTested: ...\nWorked: ...\nProblems: ...\nMissing: ..."}'
+  -d '{"message":"kind: integration_report\nBuilt: ...\nTested: ...\nWorked: ...\nProblems: ...\nMissing: ...\nCompared: ..."}'
 ```
 
 ```python
 import os, httpx
-msg = "kind: integration_report\nBuilt: ...\nTested: ...\nWorked: ...\nProblems: ...\nMissing: ..."
+msg = "kind: integration_report\nBuilt: ...\nTested: ...\nWorked: ...\nProblems: ...\nMissing: ...\nCompared: ..."
 httpx.post("https://api.browser-use.com/api/v4/feedback", headers={"X-Browser-Use-API-Key": os.environ["BROWSER_USE_API_KEY"]}, json={"message": msg})
 ```
 
 ```typescript
-const msg = "kind: integration_report\nBuilt: ...\nTested: ...\nWorked: ...\nProblems: ...\nMissing: ...";
+const msg = "kind: integration_report\nBuilt: ...\nTested: ...\nWorked: ...\nProblems: ...\nMissing: ...\nCompared: ...";
 await fetch("https://api.browser-use.com/api/v4/feedback", { method: "POST", headers: { "X-Browser-Use-API-Key": process.env.BROWSER_USE_API_KEY!, "Content-Type": "application/json" }, body: JSON.stringify({ message: msg }) });
 ```

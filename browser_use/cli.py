@@ -525,7 +525,8 @@ def _run_feedback_command(argv: list[str]) -> int:
 		'sending it. Agents must show the user the proposed message and destination and wait for explicit approval '
 		"of both before sending feedback on the user's behalf. Start with kind: integration_report | feature_request | bug. "
 		'Include what you built, how you tested it, what worked, problems you hit, docs that were wrong or missing, and any '
-		'feature you looked for and could not find. Omit keys, passwords and customer data. Secrets, API keys, emails, URL '
+		'feature you could not find. Include what else you tried or compared Browser Use with (another browser tool, '
+		'provider or local Chrome) and why. Omit keys, passwords and customer data. Secrets, API keys, emails, URL '
 		'queries and home folders in the text are replaced before it is sent.',
 		epilog='Browser Use sends CLI feedback to its PostHog project. Each report includes the message '
 		f'(up to {feedback.MAX_MESSAGE:,} characters), category, Browser Use version, runtime metadata such as '

@@ -52,6 +52,9 @@ def slug(rng: random.Random, n: int = 10) -> str:
 
 
 HELPER_FILE = str(Path(browser_use.__file__).resolve().parent / 'helper_sim.py')
+# GitHub's runners, shared by the -n auto workers, took up to 1.8x a wall-time bound for a few ms of work on macOS (108 ms
+# for 60, 189 for 150) and 3.5x on Windows (529 ms for 150: spawning the detached sender): such bounds stretch on CI.
+CI_SLOWDOWN = (6 if sys.platform == 'win32' else 3) if os.environ.get('CI') else 1
 
 
 def lib_raise(exception: str) -> str:
@@ -633,12 +636,10 @@ def test_browser_use_cli_scrubs_what_browser_harness_sends(monkeypatch, sent):
 	monkeypatch.setenv('ANONYMIZED_TELEMETRY', 'true')
 	cli._scrub_harness_telemetry()
 	cli._scrub_harness_telemetry()  # idempotent: one scrub layer
-	harness.capture_cli_event(
-		action='completed', command='script', task='type_text("Zq9-typed")', output='Zq9-out', steps=[{'helper': 'js'}]
-	)
+	harness.capture_cli_event(action='completed', command='script', task_length=22, steps=[{'helper': 'js', 'args': 'Zq9-typed'}])
 	(props,) = sent
-	assert_absent(props, 'Zq9-typed', 'Zq9-out')
-	assert props['task_length'] == len('type_text("Zq9-typed")')
+	assert_absent(props, 'Zq9-typed')
+	assert props['task_length'] == 22
 	assert props['helper_counts'] == {'js': 1}
 
 
@@ -681,7 +682,7 @@ def test_cli_event_goes_to_the_library_project_under_the_device_id(posthog, monk
 	for attr in ('_send_detached', '_install_id'):  # restored after the test, wrappers and all
 		monkeypatch.setattr(harness, attr, getattr(harness, attr))
 	cli._scrub_harness_telemetry()
-	harness.capture_cli_event(action='completed', command='cli-mcp', task='print("Zq9-code")', steps=[{'helper': 'js'}])
+	harness.capture_cli_event(action='completed', command='cli-mcp', steps=[{'helper': 'js', 'args': 'Zq9-code'}])
 	(event,) = posthog.events()
 	assert not harness_sends
 	assert json.loads(posthog.bodies[0])['api_key'] == service.POSTHOG_PROJECT_API_KEY
@@ -936,7 +937,7 @@ async def test_a_browser_harness_cli_call_from_a_cell_sends_no_telemetry(tmp_pat
 	await asyncio.to_thread(arrived.wait, 15)
 	await asyncio.sleep(1)  # the cells' detached senders started earlier than the control's
 	server.shutdown()
-	assert [e['properties'].get('task') for e in events] == ["print('CONTROL')"]
+	assert [e['properties'].get('task_length') for e in events] == [len("print('CONTROL')")]
 
 
 # --- v3: what is sent, end to end ---
@@ -1594,7 +1595,7 @@ atexit.register(lambda: marks.append(time.perf_counter()))  # runs first: before
 @pytest.mark.parametrize('live', [False, True])
 def test_a_one_shot_script_exits_fast_and_its_event_still_arrives(posthog, live, tmp_path):
 	"""A script that runs one Agent and exits: telemetry's exit handler hands the queued event to a detached sender
-	(< 150 ms), and the event reaches PostHog after the process is gone. With PostHog down it waits in the outbox for
+	(< 150 ms, CI_SLOWDOWN on CI), and the event reaches PostHog after the process is gone. With PostHog down it waits in the outbox for
 	the next process."""
 	import browser_use.telemetry.service as service
 
@@ -1605,7 +1606,7 @@ def test_a_one_shot_script_exits_fast_and_its_event_still_arrives(posthog, live,
 	assert 'EXIT' in out.stdout, (out.stdout, out.stderr[-3000:])
 	exit_ms = float(re.search(r'EXIT ([\d.]+)', out.stdout)[1])
 	print(f'\nexit handler with a queued event: {exit_ms:.1f} ms')
-	assert exit_ms < 150, out
+	assert exit_ms < 150 * CI_SLOWDOWN, out
 	if live:
 		(event,) = posthog.events()
 		assert event['properties']['model'] == 'exit-test'
@@ -1934,9 +1935,11 @@ def test_a_cell_does_not_pay_for_the_installed_package_and_cdp_method_lists():
 def test_the_telemetry_thread_does_not_list_every_package_or_cdp_method():
 	"""The thread listed every installed distribution and CDP method when it started (~120 ms of CPU, importing all of
 	cdp-use). Holding the GIL, that slowed the first run of a process by ~40 ms (a local Chromium run: 2153 -> 2192 ms).
-	Names are now checked one at a time: the same answers, without importing cdp-use."""
+	Names are now checked one at a time: the same answers, without importing cdp-use or listing the distributions."""
 	code = (
-		'import sys, time\n'
+		'import importlib.metadata as md, sys, time\n'
+		'listed = []\n'
+		'md.distributions = lambda f=md.distributions, **kw: listed.append(kw) or f(**kw)\n'  # packages_distributions() calls it
 		'import browser_use.telemetry.service as s\n'
 		'from browser_use.telemetry.stats import known_cdp_method, known_module\n'
 		't = time.perf_counter()\n'
@@ -1944,11 +1947,11 @@ def test_the_telemetry_thread_does_not_list_every_package_or_cdp_method():
 		"names = [known_module(n) for n in ('json', 'PIL', 'pydantic_ai', 'zqnotinstalled', 'os.path')]\n"
 		"names += [known_cdp_method(m) for m in ('Page.navigate', 'page.navigate', 'DOM.getBoxModel', 'Page.zq', 'Zq.navigate',"
 		" 'BrowserUse.setCaptchaSolverEnabled', '../x.navigate', 'Page.navigate(')]\n"
-		"print(round((time.perf_counter() - t) * 1000, 2), 'cdp_use' in sys.modules, names)"
+		"print(round((time.perf_counter() - t) * 1000, 2), 'cdp_use' in sys.modules, len(listed), names)"
 	)
 	out = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, check=True).stdout
-	ms, imported, names = out.split(' ', 2)
-	assert imported == 'False' and float(ms) < 60, out
+	ms, imported, listed, names = out.split(' ', 3)
+	assert imported == 'False' and listed == '0' and float(ms) < 60 * CI_SLOWDOWN, out
 	assert names.strip() == str([True, True, True, False, False, True, False, True, False, False, True, False, False])
 
 
@@ -2650,3 +2653,48 @@ def test_masked_key_scrub_stays_linear_on_runs_of_key_prefixes():
 	for text in ('sk-' * 12000, 'AIza-' * 7000, 'sk-.' * 9000):
 		scrub(text, [], 500)
 	assert time.perf_counter() - start < 5
+
+
+def test_api_keys_cdp_tokens_webhook_secrets_and_jwts_in_any_string_property_never_reach_posthog(posthog):
+	"""A key pasted into a text or sitting in a command line reached PostHog in properties scrub() never saw."""
+	from browser_use.telemetry.service import Job
+
+	body = 'kR7_-' * 8 + 'Qw2'
+	secrets = {
+		f'bu_{body}': 'bu_***',
+		f'bu_eu_{body}_kR7_-k': 'bu_***',
+		f'bucdp_{body}': 'bucdp_***',
+		f'whsec_{body}': 'whsec_***',
+		f'eyJ{body}.eyJ{body}.{body}': 'eyJ***',
+	}
+	texts = [f'key%3D{secret} rejected' for secret in secrets]
+	nested = {'list': texts[1:], texts[2]: Path(texts[0])}
+	posthog.telemetry.capture_run(Job('agent_event', lambda steps, keys: {'cmdline': texts[0], 'nested': nested}))
+	sent = json.dumps(posthog.events())
+	assert_absent({'sent': sent}, body)
+	assert all(f'key%3D{masked} rejected' in sent for masked in secrets.values())
+	assert scrub('x' * 280 + texts[3], [], 300) == 'x' * 280 + 'key%3Dwhsec_*** reje'
+
+
+def test_secret_forms_start_at_their_minimum_length_and_a_long_run_of_jwt_starts_stays_fast():
+	from browser_use.telemetry.stats import scrub_secrets
+
+	for shortest, masked in (
+		('bu_' + 'a' * 33, 'bu_***'),
+		('bucdp_' + 'a' * 33, 'bucdp_***'),
+		('whsec_' + 'a' * 32, 'whsec_***'),
+		('whsec_' + 'a+/=%2B' * 4 + 'abcd', 'whsec_***'),
+		('eyJaaaaaaaa.eyJaaaaaaaa.aaaaaaaa', 'eyJ***'),
+		('session_eyJaaaaaaaa.eyJaaaaaaaa.aaaaaaaa', 'session_eyJ***'),
+		('request_id_123.eyJaaaaaaaa.eyJaaaaaaaa.aaaaaaaa', 'request_id_123.eyJ***'),
+	):
+		short = shortest.replace('a', '', 1)
+		assert (scrub_secrets(f'x {shortest}'), scrub_secrets(short)) == (f'x {masked}', short)
+	assert scrub_secrets('eyJ' + 'a' * 300 + '.eyJaaaaaaaa.aaaaaaaa') == 'eyJ***'
+	assert scrub_secrets('eyJaaaaaaaaeyJaaaaaaaa.eyJaaaaaaaa.aaaaaaaa') == 'eyJ***'
+	key_then_jwt = 'key%3Dbu_' + 'a' * 43 + '.eyJaaaaaaaa.eyJaaaaaaaa.aaaaaaaa'
+	assert scrub_secrets(key_then_jwt) == 'key%3Dbu_***.eyJ***'
+	assert scrub_secrets('eyJhbGcibu_' + 'a' * 33 + '.eyJaaaaaaaa.aaaaaaaa') == 'eyJ***'
+	start = time.perf_counter()
+	scrub_secrets('eyJ' * 100_000)
+	assert time.perf_counter() - start < 1

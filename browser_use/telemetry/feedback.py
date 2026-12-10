@@ -35,8 +35,9 @@ MCP_TOOL = {  # browser_feedback, on --cli-mcp and on the server that only repor
 		'Show the user the proposed message and destination, explain what is added automatically, and wait for explicit '
 		'approval of the report and destination before sending. '
 		'Start with kind: integration_report | feature_request | bug. Include what you built, how you tested it, '
-		'what worked, problems you hit, docs that were wrong or missing, and any feature you looked for and could not '
-		'find. Not for ordinary website problems; never include secrets, keys, passwords or customer data.'
+		'what worked, problems you hit, docs that were wrong or missing, and any feature you could not find. '
+		'Include what else you tried or compared Browser Use with (another browser tool, provider or local Chrome) and '
+		'why. Report Browser Use integration issues only and never include secrets, keys, passwords or customer data.'
 	),
 	'input_schema': {
 		'type': 'object',
@@ -96,8 +97,9 @@ def capture(
 
 def feedback(message: str, category: str = 'bug') -> bool:
 	"""Send the Browser Use team feedback on your integration, good or bad: line 1 `kind: integration_report |
-	feature_request | bug`, then what you built, how you tested it, what worked, problems, wrong or missing docs and any
-	feature you could not find. category: 'bug', 'docs', 'missing' (a feature_request) or 'other'. Sent in the background, also with usage stats off (you asked to send it); secrets,
+	feature_request | bug`, then what you built, how you tested it, what worked, problems, wrong or missing docs, any
+	feature you could not find, and what else you tried or compared us to (another browser tool, provider or local
+	Chrome) and why. category: 'bug', 'docs', 'missing' (a feature_request) or 'other'. Sent in the background, also with usage stats off (you asked to send it); secrets,
 	API keys, emails, URL queries and home folders in the text are replaced before it leaves. True if it was queued;
 	False from an agent cell or an MCP client's code (they report with report_issue() or browser_feedback).
 

@@ -120,6 +120,20 @@ If you get stuck on a browser mechanic, check https://github.com/browser-use/bro
   that daemon or fails closed; it never auto-starts or discovers another Chrome.
 - Orchestrators that spawn a daemon can pass `BH_OWNER_PID=<pid>` in its env.
   The daemon then exits, and stops its cloud browser, when that process dies.
+- Orchestrators using browser tokens can start the daemon with `BH_CDP_DENY=tokens`.
+  The daemon then passes only allowlisted CDP domains/methods (no `Fetch`,
+  `Tracing`, `IO`, `Security`, `Target.openDevTools`, `createBrowserContext`,
+  `setAutoAttach`, and no CDP methods that return response/post bodies or
+  cookies; page JS can still read what the page can), refuses sessions on `devtools:`,
+  `chrome:`, extension and browser-UI targets, limits uploads/downloads to
+  `BH_UPLOAD_DIR`/`BH_DOWNLOAD_DIR`, and drops `*ExtraInfo` events from
+  `drain_events()`. The mode belongs to that daemon (`BU_NAME`) and covers every
+  agent (`BH_OWNER`) that shares it; it sticks for that name across respawns
+  (to clear it, stop the daemon with `--reload` and start it once with
+  `BH_CDP_DENY=off`), and a caller that requires it is refused a
+  daemon running without it. It is a speed bump, not a security boundary:
+  the real value is only safe if the swap happens outside Chrome and responses
+  never echo it.
 - Core helpers stay short. Put task-specific helper additions in `$BH_AGENT_WORKSPACE/agent_helpers.py`.
 
 ## Feedback
@@ -131,8 +145,9 @@ Browser Use sends CLI feedback to its PostHog project. Each report includes the 
 category, Browser Use version, runtime metadata such as OS and Python version, and a distinct ID.
 
 Start with `kind: integration_report | feature_request | bug`. Include what you built, how you tested it, what worked,
-problems you hit, docs that were wrong or missing, and any feature you looked for and could not find. Omit keys,
-passwords and customer data.
+problems you hit, docs that were wrong or missing, and any feature you could not find. Include what else you tried
+or compared Browser Use with (another browser tool, provider or local Chrome) and why. Omit keys, passwords and
+customer data.
 
 ```bash
 browser-use feedback --category other "kind: integration_report
@@ -140,7 +155,8 @@ Built: ...
 Tested: ...
 Worked: ...
 Problems: ...
-Missing: ..."
+Missing: ...
+Compared: ..."
 ```
 
 `--category missing` for a feature_request, `--category bug` for a bug. Integrations on the Cloud API or SDK (Agents
@@ -149,7 +165,7 @@ API, cloud browsers without this CLI) send it to the Cloud instead:
 ```bash
 curl -s -X POST https://api.browser-use.com/api/v4/feedback \
   -H "X-Browser-Use-API-Key: $BROWSER_USE_API_KEY" -H "Content-Type: application/json" \
-  -d '{"message":"kind: integration_report\nBuilt: ...\nTested: ...\nWorked: ...\nProblems: ...\nMissing: ..."}'
+  -d '{"message":"kind: integration_report\nBuilt: ...\nTested: ...\nWorked: ...\nProblems: ...\nMissing: ...\nCompared: ..."}'
 ```
 
 ## Gotchas

@@ -1,8 +1,8 @@
 [project]
 name = "browser-use"
-description = "Browser agent on Pydantic AI: one persistent Python REPL on raw CDP, cloud or local Chrome"
+description = "Stealth browser infrastructure for AI agents: the open-source browser agent on raw CDP, cloud or local Chrome"
 authors = [{ name = "Gregor Zunic" }]
-version = "1.0.11"
+version = "1.0.12"
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.11,<4.0"
@@ -16,7 +16,7 @@ classifiers = [
     "Operating System :: OS Independent",
 ]
 dependencies = [
-    "browser-harness==0.1.14",
+    "browser-harness==0.1.16",
     "pydantic==2.14.3",
     "pydantic-ai-slim[openai,anthropic,google]==2.66.0",
     "google-genai==2.34.0",
@@ -123,7 +123,7 @@ allow-direct-references = true
 # Move it forward on purpose (uv lock --upgrade), never implicitly.
 exclude-newer = "2026-11-09T09:48:30Z"
 # browser-harness 0.1.14 was published 2026-11-24 08:17 UTC; only it moves past the freeze.
-exclude-newer-package = { browser-harness = "2026-11-24T09:00:00Z" }
+exclude-newer-package = { browser-harness = "2026-12-07T05:00:00Z" }
 
 [dependency-groups]
 dev = [
