@@ -16,11 +16,11 @@ it is stopped, so a later process (the next CLI call) knows it too.
 """
 
 import ast
+import http.client
 import ipaddress
 import os
 import socket
 import time
-import http.client
 import urllib.error
 import urllib.parse
 import urllib.request
