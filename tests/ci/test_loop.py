@@ -803,6 +803,29 @@ async def test_existing_file_link_and_short_answer_pass(daemon, tmp_path):
 		assert (len(seen), result.output) == (1, answer)
 
 
+@pytest.mark.parametrize(
+	'output_type, answer, plain_text, expected_requests',
+	[
+		(str, '✓', True, 1),
+		(str, '€', False, 1),
+		(str, '$', False, 1),
+		(dict[str, str], {'status': '✓'}, False, 1),
+		(str, '~~~', True, 2),
+		(str, '===', False, 2),
+		(str, '|||', False, 2),
+		(str, '⋯', False, 2),
+		(dict[str, str], {'status': '⋯'}, False, 2),
+	],
+)
+async def test_delivery_distinguishes_symbols_from_placeholders(tmp_path, output_type, answer, plain_text, expected_requests):
+	reply = answer if plain_text else ('finish', {'result': answer, 'success': True})
+	model, seen = script(reply, reply)
+	result = await run(
+		build_agent(model, output_type=output_type), 'Read the displayed symbol', Session(repl=FakeRepl(tmp_path)), 'function:x'
+	)
+	assert (result.status, result.output, len(seen)) == ('completed', answer, expected_requests)
+
+
 async def test_partial_result_is_accepted_without_a_continue_turn(daemon, tmp_path):
 	# The early-partial guard was removed: bench 1106 showed it fired in 57/120 runs, +30 steps/task, no score gain (bu-pi has none).
 	first = 'Partial: only 5 of 37 listings checked.'

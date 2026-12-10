@@ -14,6 +14,7 @@ import json
 import logging
 import re
 import time
+import unicodedata
 import uuid
 from collections.abc import AsyncGenerator, AsyncIterable, Awaitable, Callable, Sequence
 from contextlib import AsyncExitStack
@@ -219,12 +220,21 @@ def as_text(value: Any) -> str:
 
 
 def _holds_nothing(v: Any) -> bool:
-	"""JSON with no value: empty lists, objects and strings, null. A number or a boolean is a value."""
+	"""Empty JSON values and placeholder strings. Letters, digits and symbols can carry a result."""
 	if isinstance(v, dict):
 		return all(_holds_nothing(x) for x in v.values())
 	if isinstance(v, list):
 		return all(_holds_nothing(x) for x in v)
-	return v is None or (isinstance(v, str) and not re.search(r'[^\W_]', v))
+	if isinstance(v, str):
+		return not any(
+			char.isalnum()
+			or char == '$'
+			or (
+				not char.isascii() and unicodedata.category(char).startswith('S') and 'ELLIPSIS' not in unicodedata.name(char, '')
+			)
+			for char in v
+		)
+	return v is None
 
 
 def check_split_delivery(ctx: RunContext[Session]) -> None:
@@ -264,7 +274,7 @@ def check_delivery(ctx: RunContext[Session], value: Any) -> None:
 	problem = None  # (what is wrong, the retry's stats cause)
 	# '...', '' (a one-character answer like '7' is fine); a structured result with no value in it: Sonnet 5.5 sent
 	# finish({"authors": []}, success=False) with 34 authors in the REPL
-	if not re.search(r'[^\W_]', text) or (not isinstance(value, str) and _holds_nothing(json.loads(text))):
+	if _holds_nothing(value if isinstance(value, str) else json.loads(text)):
 		problem = (f'The result {text[:20]!r} is a placeholder, not the answer.', 'delivery_placeholder')
 	else:
 		missing = sorted(
