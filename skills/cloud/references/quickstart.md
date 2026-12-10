@@ -161,7 +161,7 @@ Current prices: https://browser-use.com/pricing.md
 - Set `start_url`
 
 **Login issues?**
-- Profile sync (easiest): see the [profile sync guide](https://github.com/browser-use/browser-harness/blob/main/interaction-skills/profile-sync.md)
+- Cloud profiles (easiest): create a profile via the API/dashboard (`client.profiles.create()`) or `Browser(cloud_profile_id=...)` to reuse logins across runs
 - Secrets (per-domain credentials)
 - 1Password (most secure, auto 2FA)
 

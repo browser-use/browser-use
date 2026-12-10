@@ -87,7 +87,7 @@ await client.profiles.delete(profile.id)
 
 Upload local browser cookies to cloud profiles:
 
-See the [profile sync guide](https://github.com/browser-use/browser-harness/blob/main/interaction-skills/profile-sync.md) to sync local browser cookies to a cloud profile.
+Create a cloud profile (`client.profiles.create()`) and open a live session with `profile_id` to log into sites once; subsequent sessions with that `profile_id` reuse the saved cookies.
 
 Opens a browser where you log into sites. Returns a `profile_id` to use in tasks.
 
@@ -95,7 +95,7 @@ Opens a browser where you log into sites. Returns a `profile_id` to use in tasks
 
 ### 1. Profile Sync (Easiest)
 
-Log in locally and sync cookies to cloud using the [profile sync guide](https://github.com/browser-use/browser-harness/blob/main/interaction-skills/profile-sync.md).
+Log in once inside a cloud session attached to a persistent `profile_id` (`client.profiles.create()`) to reuse cookies across tasks.
 
 ### 2. Secrets (Domain-Scoped)
 
