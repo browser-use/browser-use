@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
+import shutil
 import sys
 import time
 from contextlib import redirect_stderr, redirect_stdout
 from importlib.metadata import PackageNotFoundError, version
-from io import StringIO
+from io import StringIO, TextIOWrapper
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 
@@ -35,7 +38,8 @@ def _set_harness_client_env() -> None:
 
 def _scrub_harness_telemetry() -> None:
 	"""browser-harness's cli_event carries the piped code, its output, helper arguments and error text. In the
-	browser-use CLI those never leave the machine: every event is scrubbed, then sent by the library's
+	browser-use CLI the code, output and arguments never leave the machine, the error message is sent as its exception
+	line with credentials scrubbed, or as its class when the piped code raised it (stats.scrub_cli_event): every event is scrubbed, then sent by the library's
 	sender to the library's PostHog project under its device id, next to the same machine's agent_events (browser-harness
 	would send it to its own project under its own install id, and create that id). ANONYMIZED_TELEMETRY turns it off as
 	in the library (browser-harness alone only knows 0, false, no and off): its is_enabled() says so too, else it built the
@@ -44,6 +48,42 @@ def _scrub_harness_telemetry() -> None:
 
 	from browser_use.config import CONFIG
 
+	def install_id(create: bool = True) -> str | None:
+		"""The id `browser-use telemetry status` shows: the one cli_event is sent under."""
+		from browser_use.telemetry.service import get_or_create_device_id
+
+		return get_or_create_device_id() if create and CONFIG.ANONYMIZED_TELEMETRY else None
+
+	def status(out: dict) -> dict:
+		"""`browser-use telemetry status|enable|disable`: whether browser-use sends, ANONYMIZED_TELEMETRY read as the
+		library reads it (browser-harness alone took n or disable for on)."""
+		from browser_use.telemetry import service
+
+		service._harness_config_disabled = bool(out.get('disabled_by_config'))  # enable/disable just changed it
+		out['disabled_by_env'] = bool(out.get('disabled_by_env')) or not CONFIG.ANONYMIZED_TELEMETRY
+		out['enabled'] = service.telemetry().enabled
+		if not out['enabled']:
+			out['install_id'] = None
+		return out
+
+	def send(payload: dict) -> None:
+		from browser_use.telemetry.service import Job
+		from browser_use.telemetry.service import telemetry as product_telemetry
+		from browser_use.telemetry.stats import scrub_cli_event
+
+		if not product_telemetry().enabled:
+			return
+
+		event = scrub_cli_event(payload, sys.exc_info()[1])  # browser-harness sends while it handles the piped code's error
+		props = event.get('properties') or {}
+		product_telemetry().notice = False  # no log line on the CLI's stderr each call (it never had one)
+		product_telemetry().capture_run(Job(str(event.get('event') or 'cli_event'), lambda steps, keys: props))
+
+	set_sink = getattr(telemetry, 'set_sink', None)
+	if set_sink is not None:  # browser-harness >= 0.1.14: its public hook, no private functions replaced
+		set_sink(send, enabled=lambda: bool(CONFIG.ANONYMIZED_TELEMETRY), install_id=install_id, status=status)
+		return
+	# browser-harness 0.1.13: replace the four functions set_sink() hooks. Delete with the 0.1.13 pin.
 	enabled = telemetry.is_enabled
 	if not getattr(enabled, '__bu_scrubbed__', False):
 
@@ -54,31 +94,22 @@ def _scrub_harness_telemetry() -> None:
 		telemetry.is_enabled = is_enabled
 	if not getattr(telemetry._install_id, '__bu_scrubbed__', False):
 
-		def install_id(config: dict | None = None, *, create: bool = True) -> str | None:
-			"""The id `browser-use telemetry status` shows: the one cli_event is sent under."""
-			from browser_use.telemetry.service import get_or_create_device_id
+		def harness_install_id(config: dict | None = None, *, create: bool = True) -> str | None:
+			return install_id(create)
 
-			return get_or_create_device_id() if create and CONFIG.ANONYMIZED_TELEMETRY else None
+		harness_install_id.__bu_scrubbed__ = True  # type: ignore[attr-defined]
+		telemetry._install_id = harness_install_id
+	if not getattr(telemetry.status, '__bu_scrubbed__', False):
+		harness_status = telemetry.status
 
-		install_id.__bu_scrubbed__ = True  # type: ignore[attr-defined]
-		telemetry._install_id = install_id
-	if getattr(telemetry._send_detached, '__bu_scrubbed__', False):
-		return
+		def status_() -> dict:
+			return status(harness_status())
 
-	def scrubbed(payload: dict) -> None:
-		if not CONFIG.ANONYMIZED_TELEMETRY:
-			return
-		from browser_use.telemetry.service import Job
-		from browser_use.telemetry.service import telemetry as product_telemetry
-		from browser_use.telemetry.stats import scrub_cli_event
-
-		event = scrub_cli_event(payload)
-		props = event.get('properties') or {}
-		product_telemetry().notice = False  # no log line on the CLI's stderr each call (it never had one)
-		product_telemetry().capture_run(Job(str(event.get('event') or 'cli_event'), lambda steps, keys: props))
-
-	scrubbed.__bu_scrubbed__ = True  # type: ignore[attr-defined]
-	telemetry._send_detached = scrubbed
+		status_.__bu_scrubbed__ = True  # type: ignore[attr-defined]
+		telemetry.status = status_
+	if not getattr(telemetry._send_detached, '__bu_scrubbed__', False):
+		send.__bu_scrubbed__ = True  # type: ignore[attr-defined]
+		telemetry._send_detached = send
 
 
 def _capture_via_harness(
@@ -123,22 +154,44 @@ def _run_mcp_stdio_server(module_name: str, **kwargs: Any) -> None:
 	asyncio.run(main(**kwargs))
 
 
+_0X_MCP_ENV = (
+	'BROWSER_USE_ALLOWED_DOMAINS',
+	'BROWSER_USE_PROXY_URL',
+	'BROWSER_USE_NO_PROXY',
+	'BROWSER_USE_PROXY_USERNAME',
+	'BROWSER_USE_PROXY_PASSWORD',
+)
+
+
+def _0x_config_path() -> Path:
+	"""Where 0.x kept config.json (0.x config.py): BROWSER_USE_CONFIG_PATH, BROWSER_USE_CONFIG_DIR, else the XDG dir."""
+	import os
+
+	if os.environ.get('BROWSER_USE_CONFIG_PATH'):
+		return Path(os.environ['BROWSER_USE_CONFIG_PATH']).expanduser()
+	if os.environ.get('BROWSER_USE_CONFIG_DIR'):
+		return Path(os.environ['BROWSER_USE_CONFIG_DIR']).expanduser() / 'config.json'
+	return Path(os.environ.get('XDG_CONFIG_HOME') or '~/.config').expanduser() / 'browseruse' / 'config.json'
+
+
+def _0x_mcp_setup() -> bool:
+	"""A 0.x install (its config.json, written on first run, or its domain / proxy variables): --mcp then stays the 0.x
+	server's own Chromium with its limits. Elsewhere --mcp is --cli-mcp."""
+	import os
+
+	return any(os.environ.get(k) for k in _0X_MCP_ENV) or _0x_config_path().is_file()
+
+
 def _mcp_browser_options() -> dict[str, Any]:
 	"""The 0.x --mcp server's browser restrictions (0.x config.py, mcp/server.py): allowed_domains and prohibited_domains
 	of config.json's default browser_profile, BROWSER_USE_ALLOWED_DOMAINS over them. Ignoring them gave an MCP client
 	restricted to one site a browser that goes anywhere. A proxy, which 1.0 cannot run locally, raises."""
 	import json
 	import os
-	from pathlib import Path
 
 	from browser_use.exceptions import removed
 
-	if os.environ.get('BROWSER_USE_CONFIG_PATH'):
-		path = Path(os.environ['BROWSER_USE_CONFIG_PATH']).expanduser()
-	elif os.environ.get('BROWSER_USE_CONFIG_DIR'):
-		path = Path(os.environ['BROWSER_USE_CONFIG_DIR']).expanduser() / 'config.json'
-	else:
-		path = Path(os.environ.get('XDG_CONFIG_HOME') or '~/.config').expanduser() / 'browseruse' / 'config.json'
+	path = _0x_config_path()
 	try:
 		profiles = list((json.loads(path.read_text(encoding='utf-8')).get('browser_profile') or {}).values())
 	except (OSError, ValueError, AttributeError):  # no config, or one 0.x itself replaced with a fresh default
@@ -165,8 +218,12 @@ def _run_mcp_server(command: str = 'browser-use --mcp') -> int:
 	# 0.x server's own Chromium and its domain restrictions: an old config must not start driving the user's logged-in
 	# Chrome, or go to sites it was kept off.
 	print(
-		f'{command} is deprecated and now serves the --cli-mcp tools (browser_exec, browser_screenshot, '
-		'browser_login) on its own Chromium; browser-use --cli-mcp drives your own Chrome instead.',
+		f'{command} found a 0.x browser-use setup (config.json or BROWSER_USE_* variables), so it serves the MCP tools '
+		"(browser_exec, browser_screenshot, browser_login, browser_feedback) on its own Chromium with that config's "
+		'domain limits; browser-use --cli-mcp drives your own Chrome instead.'
+		if command == 'browser-use --mcp'
+		else f'{command} is deprecated and now serves the --cli-mcp tools (browser_exec, browser_screenshot, '
+		'browser_login, browser_feedback) on its own Chromium; browser-use --cli-mcp drives your own Chrome instead.',
 		file=sys.stderr,
 	)
 	from browser_use.domains import DomainRules
@@ -183,6 +240,47 @@ def _run_mcp_server(command: str = 'browser-use --mcp') -> int:
 
 def _run_cli_mcp_server() -> None:
 	_run_mcp_stdio_server('browser_use.mcp.cli_mcp')
+
+
+def _run_mcp_error_server(message: str) -> None:
+	"""--cli-mcp / --mcp where nothing can run (browser-harness cannot create its dirs): a server that starts and answers
+	every tool call with message, but browser_feedback, which still reports. Exiting before initialize left message in
+	the MCP host's log and showed the agent only 'Connection closed'."""
+	import asyncio
+
+	import mcp.server.stdio
+	import mcp.types as types
+	from mcp.server import Server
+
+	from browser_use.telemetry import feedback
+
+	server = Server('browser-use', version=_browser_use_version(), instructions=message)
+	tools = [
+		types.Tool(
+			name='browser_exec',
+			description='Execute Python in the browser-use session.',
+			input_schema={'type': 'object', 'properties': {'code': {'type': 'string'}}, 'required': ['code']},
+		),
+		types.Tool(**feedback.MCP_TOOL),  # browser-use being broken is what feedback is for
+	]
+
+	async def list_tools(_context: Any, _params: Any) -> types.ListToolsResult:
+		return types.ListToolsResult(tools=tools)
+
+	async def call_tool(_context: Any, params: types.CallToolRequestParams) -> types.CallToolResult:
+		text, failed = f'Error: {message}', True
+		if params.name == 'browser_feedback':
+			text, failed = feedback.mcp_call(params.arguments or {})
+		return types.CallToolResult(content=[types.TextContent(type='text', text=text)], is_error=failed)
+
+	server.add_request_handler('tools/list', types.PaginatedRequestParams, list_tools)
+	server.add_request_handler('tools/call', types.CallToolRequestParams, call_tool)
+
+	async def serve() -> None:
+		async with mcp.server.stdio.stdio_server() as (read_stream, write_stream):
+			await server.run(read_stream, write_stream, server.create_initialization_options())
+
+	asyncio.run(serve())
 
 
 def _run_doctor() -> int:
@@ -212,10 +310,12 @@ def _run_doctor() -> int:
 		key_text = 'yes'
 	except RuntimeError:  # MissingAPIKeyError
 		key, key_text = False, 'none: browser-use login (Browser() and the bu-* models need it)'
-	chrome_text = 'yes' if admin._chrome_running() else "no (only Browser('chrome') and the CLI attach to it)"
+	chrome_text = 'yes' if admin._chrome_running() else "no (Browser('chrome') needs it; the CLI then runs its own Chromium)"
 	print(f'  local browser   {local_text}')
 	print(f'  Chrome running  {chrome_text}')
 	print(f'  daemon          {"running" if admin.daemon_alive() else "stopped (the next call starts it)"}')
+	if _own_chromium_ws():
+		print('  own Chromium    open: the CLI drives it, not your Chrome (browser-use --reload closes it)')
 	print(f'  cloud key       {key_text}')
 	return 0 if (local or key) else 1
 
@@ -263,8 +363,8 @@ def _run_install_command(argv: list[str]) -> int:
 
 
 LOGIN_DONE = (
-	'Signed in. One key for the library (default model and cloud browser), this CLI, the MCP server\n'
-	'(browser-use --cli-mcp) and browser-harness. Try it in Python:\n'
+	'Signed in. One key for the library (default model and cloud browser), this CLI and the MCP server\n'
+	'(browser-use --cli-mcp). Try it in Python:\n'
 	'  from browser_use import Agent\n'
 	"  print(Agent('Find the top story on Hacker News').run_sync().final_result())"
 )
@@ -272,20 +372,21 @@ LOGIN_DONE = (
 
 def _read_api_key_stdin() -> str:
 	"""The key for `login --api-key-stdin`, checked before anything is stored."""
+	import ssl
 	import urllib.error
 	import urllib.request
 
 	from browser_harness import auth
 
-	from browser_use.auth import KEYS_URL
+	from browser_use.exceptions import keys_url
 	from browser_use.utils import urlopen_keyed
 
 	key = auth._read_manual_api_key()  # piped stdin, or a hidden prompt on a terminal; rejects empty and short input
 	if not key.startswith('bu_'):
-		raise auth.AuthError(f'that is not a Browser Use API key (they start with bu_); create one at {KEYS_URL} and paste it')
+		raise auth.AuthError(f'that is not a Browser Use API key (they start with bu_); create one at {keys_url()} and paste it')
 	if not key.isascii() or any(c.isspace() or not c.isprintable() for c in key):  # stored, it would break every request
 		raise auth.AuthError(
-			f'the key has a space, line break, control or non-ASCII character inside it; copy it again from {KEYS_URL} and paste it whole'
+			f'the key has a space, line break, control or non-ASCII character inside it; copy it again from {keys_url()} and paste it whole'
 		)
 	request = urllib.request.Request(f'{auth.auth_base()}/api/v4/browsers?pageSize=1', headers={'X-Browser-Use-API-Key': key})
 	try:  # one read-only call, so a mistyped or revoked key is never stored and "Signed in" is true
@@ -293,45 +394,98 @@ def _read_api_key_stdin() -> str:
 	except urllib.error.HTTPError as e:
 		if e.code == 401:  # a 403 is a real key without the browser scope: it still works for the bu-* models
 			raise auth.AuthError(
-				f'Browser Use Cloud rejected that key (HTTP 401); create one at {KEYS_URL} and paste it'
+				f'Browser Use Cloud rejected that key (HTTP 401); create one at {keys_url()} and paste it'
 			) from None
-	except OSError:
-		pass  # offline: store it; the first cloud call reports a bad key
+	except OSError as e:
+		reason = getattr(e, 'reason', e)  # urllib wraps the handshake's error in URLError
+		if isinstance(reason, ssl.SSLError):  # a certificate the TLS check refused is not offline
+			why = getattr(reason, 'verify_message', None) or reason  # the certificate problem itself, when there is one
+			raise auth.AuthError(
+				f'could not check the key: the TLS connection to {auth.auth_base()} failed ({why}); '
+				'the key was not stored. Behind a TLS-inspecting proxy, set SSL_CERT_FILE to its CA bundle and retry'
+			) from None
+		# offline: store it; the first cloud call reports a bad key
 	return key
 
 
-def _run_login_command(argv: list[str]) -> int:
-	"""browser-use login [--device-code | --api-key-stdin] [--no-open] [--json]: browser-harness's OAuth login, same
-	key store (~/.config/browser-harness/auth.json), so one login works everywhere. browser-use logout removes it."""
+LOGIN_FLAGS = {'--device-code', '--api-key-stdin', '--json', '--no-open'}
+
+
+def _run_login_command(argv: list[str], *, automatic: bool = False) -> int:
+	"""browser-use login [--device-code | --api-key-stdin] [--no-open] [--json]: browser-harness's login, same key store
+	(~/.config/browser-harness/auth.json), so one login works everywhere. browser-use logout removes it. Over SSH or with
+	no display it signs in with a device code: the browser that approves cannot reach this machine's loopback callback.
+	automatic: the login a run starts on a missing key (auth._login_for_key): its link on stderr, no "Signed in" text.
+	Records library_auth login_started, then login_succeeded, login_failed (with its outcome) or login_cancelled."""
+	import json
 	import os
 
 	from browser_harness import auth
 
-	from browser_use.auth import harden_login_callback, set_aside_corrupt_store
+	from browser_use.auth import (
+		DEVICE_CODE_HINT,
+		can_open_browser,
+		harden_login_callback,
+		login_method,
+		login_outcome,
+		record_auth_event,
+		set_aside_corrupt_store,
+		sign_in,
+	)
 
 	_set_harness_client_env()
 	command = ['login', *argv]
-	if any(arg in {'-h', '--help'} for arg in argv):
-		return _normalize_captured_cli_output(auth.run_auth_cli, command)
+	if (
+		any(arg in {'-h', '--help'} for arg in argv)
+		or set(argv) - LOGIN_FLAGS
+		or {'--device-code', '--api-key-stdin'} <= set(argv)
+	):
+		return _normalize_captured_cli_output(auth.run_auth_cli, command)  # its help, or its usage error
+	json_output, open_url = '--json' in argv, '--no-open' not in argv
+	if '--api-key-stdin' in argv:
+		method = 'manual'
+	elif '--device-code' in argv:
+		method = 'device'
+	else:  # automatic: the caller picked it (auth.auto_login_method)
+		method = 'browser' if automatic else login_method(open_url)
+	if method == 'device' and '--device-code' not in argv and not json_output:
+		print('No browser here can finish a sign-in (SSH or no display): signing in with a device code.', file=sys.stderr)
+	record_auth_event('login_started', method=method, automatic=automatic)
 	try:  # Ctrl-C at the hidden key prompt, during the key check or while it waits for the approval: nothing stored
-		if '--api-key-stdin' in argv:
-			try:
-				sys.stdin = StringIO(_read_api_key_stdin())
-			except auth.AuthError as e:
-				print(e, file=sys.stderr)
-				return 1
+		key = _read_api_key_stdin() if method == 'manual' else None
 		harden_login_callback()
 		if notice := set_aside_corrupt_store():
 			print(notice, file=sys.stderr)
-		code = auth.run_auth_cli(command)
+		if key is not None:
+			auth.api_key_stdin_login(json_output=json_output, input_stream=StringIO(key))
+		elif automatic:
+			sign_in(method, open_url=open_url and method == 'browser', out=sys.stderr)
+		elif method == 'device':
+			from browser_use.auth import mark_device_login
+
+			auth.device_login(open_url=open_url and can_open_browser(), json_output=json_output)
+			mark_device_login()
+		else:
+			auth.browser_login(open_url=open_url, json_output=json_output)
 	except KeyboardInterrupt:
 		print('Login cancelled.', file=sys.stderr)
+		record_auth_event('login_cancelled', method=method, automatic=automatic)
 		return 130
-	if code == 0 and '--json' not in argv:
+	except (auth.AuthError, auth.CloudAuthRequired) as e:
+		print(json.dumps({'status': 'error', 'reason': str(e)}) if json_output else e, file=sys.stderr)
+		if 'browser auth callback' in str(e) and not json_output:
+			print(DEVICE_CODE_HINT, file=sys.stderr)
+		record_auth_event('login_failed', method=method, automatic=automatic, outcome=login_outcome(e))
+		return 1
+	except Exception as e:
+		record_auth_event('login_failed', method=method, automatic=automatic, outcome=login_outcome(e))
+		raise
+	record_auth_event('login_succeeded', method=method, automatic=automatic)
+	if not json_output and not automatic:
 		print(LOGIN_DONE)
 		if os.environ.get('BROWSER_USE_API_KEY'):
 			print('Note: BROWSER_USE_API_KEY is set in this shell and takes precedence over the stored key.')
-	return code
+	return 0
 
 
 def _run_logout_command(argv: list[str]) -> int:
@@ -355,6 +509,53 @@ def _run_init_command(argv: list[str]) -> int:
 		file=sys.stderr,
 	)
 	return 2
+
+
+def _run_feedback_command(argv: list[str]) -> int:
+	"""`browser-use feedback "what happened"` (or the text piped on stdin): one library_feedback event to the Browser Use
+	team, also with usage stats off (the user sends it). Waits for the send, so the line it prints is true."""
+	import argparse
+
+	from browser_use.telemetry import feedback
+	from browser_use.telemetry.service import telemetry
+
+	parser = argparse.ArgumentParser(
+		prog='browser-use feedback',
+		description='When your Browser Use integration runs, or fails, send the Browser Use team one feedback message. '
+		'Good or bad, every time. Line 1: kind: integration_report | feature_request | bug. Then: what you built, how '
+		'you tested it, what worked, problems you hit, docs that were wrong or missing, any feature you looked for and '
+		'could not find, and what else you tried or compared us to (another browser tool, provider or local Chrome) and '
+		'why. No keys, passwords or customer data; secrets, API keys, emails, URL queries and home folders in the text '
+		'are replaced before it is sent.',
+	)
+	parser.add_argument('message', nargs='*', help='what happened (or pipe it on stdin)')
+	parser.add_argument('--category', choices=feedback.CATEGORIES, default='bug')
+	args = parser.parse_args(argv)
+	if not args.message and isinstance(sys.stdin, TextIOWrapper) and not sys.stdin.isatty():
+		sys.stdin.reconfigure(encoding='utf-8-sig', errors='replace')  # Windows read a pipe as cp1252 (see _dispatch)
+	text = ' '.join(args.message) or ('' if _stdin_is_terminal() else sys.stdin.read())
+	if not text.strip():
+		parser.print_usage(sys.stderr)
+		print(
+			"browser-use feedback: say what happened, e.g. browser-use feedback 'goto_url hangs on example.com'", file=sys.stderr
+		)
+		return 2
+	sender = telemetry()
+	sender.notice = False  # the CLI's stderr stays its own
+	job = feedback.capture('cli', text, args.category, consent=True)
+	if job is None:  # run by a model's code (BU_MODEL_CODE)
+		print(feedback.MODEL_CODE, file=sys.stderr)
+		return 1
+	if not sender.flush(10) or job.sent is None:  # still sending at exit: the exit sender takes it
+		print('Sending your feedback to the Browser Use team in the background. Thanks!')
+	elif job.sent:
+		print('Sent your feedback to the Browser Use team. Thanks!')
+	elif sender.enabled:  # kept in the outbox
+		print('Could not reach the Browser Use team now; your feedback is saved and sent on the next browser-use run.')
+	else:
+		print('Could not reach the Browser Use team; nothing was sent. Try again later.', file=sys.stderr)
+		return 1
+	return 0
 
 
 def _as_browser_use_cli_text(text: str) -> str:
@@ -435,6 +636,8 @@ def _guard_cloud_browsers(run, code: str | None) -> None:
 	from browser_use import harness_cloud
 
 	harness_cloud.install(vars(run))
+	vars(run)['ensure_daemon'] = _with_upgrade_hint(_with_own_chromium(harness_cloud.ensure_daemon, vars(run)))
+	vars(run)['use_my_chrome'] = _use_my_chrome(vars(run), vars(run)['ensure_daemon'])
 	if (
 		code
 		and harness_cloud.calls_cloud_admin(code)
@@ -442,7 +645,7 @@ def _guard_cloud_browsers(run, code: str | None) -> None:
 	):
 		# browser-harness only skips its pre-run ensure_daemon() when the code *starts* with start_remote_daemon(; for
 		# `b = start_remote_daemon(...)` that call would attach the local Chrome first. Skip it once, here too.
-		guarded = harness_cloud.ensure_daemon
+		guarded = vars(run)['ensure_daemon']
 
 		def skip_pre_run_attach(*args, **kwargs) -> None:
 			vars(run)['ensure_daemon'] = guarded
@@ -450,15 +653,274 @@ def _guard_cloud_browsers(run, code: str | None) -> None:
 		vars(run)['ensure_daemon'] = skip_pre_run_attach
 
 
-class _HarnessStderr:
-	"""sys.stderr while browser-harness runs piped code. Its own lines ("browser-harness: ...", the macOS Allow-popup
-	hint `run browser-harness mac-approve`) named a command `uv tool install browser-use` does not put on PATH."""
+def _own_chromium_name() -> str:
+	"""The daemon of the CLI's own Chromium: '<BU_NAME>-chromium' (a host such as Hermes Agent sets BU_NAME), else
+	'default-chromium'. Never the user's name itself: 'default' is the user's Chrome, and Browser('chrome') and --cli-mcp
+	take a live default daemon to be it (they then drove this temp-profile Chromium as "your own Chrome")."""
+	import os
 
-	def __init__(self, wrapped):
+	return f'{os.environ.get("BU_NAME") or "default"}-chromium'
+
+
+def _own_chromium_unfit(own: str) -> str | None:
+	"""Why daemon name own cannot run: a BU_NAME near browser-harness's 64-character name limit, or a socket path near the
+	OS limit, that fits without the '-chromium'."""
+	from browser_harness import _ipc as ipc
+
+	from browser_use.browser.browser import _check_socket_path
+
+	if not ipc._NAME_RE.match(own):
+		return f"browser-use's own Chromium daemon {own!r} is over 64 characters: use a BU_NAME of at most 55"
+	try:
+		_check_socket_path(own)
+	except RuntimeError as e:
+		return f"browser-use's own Chromium daemon {own!r} cannot listen: {e}"
+	return None
+
+
+def _own_chromium_dir() -> Path:
+	"""The profile of the CLI's own Chromium, next to its daemon's pid file: the next call finds it there."""
+	from browser_harness import _ipc as ipc
+
+	return ipc.pid_path(_own_chromium_name()).with_suffix('.chromium')
+
+
+def _own_chromium_ws() -> str | None:
+	"""The browser websocket of the CLI's own Chromium while it runs, read from its own profile (never a guessed port).
+	Only the Chromium that wrote that DevToolsActivePort answers with its websocket: a process that took the port after
+	it exited never matches (Windows too, where _left_over cannot tell)."""
+	import json
+	import urllib.request
+
+	from browser_use.browser import local
+
+	udd = _own_chromium_dir()
+	if not (ws := local._ws_url(udd, udd / 'none.log')):
+		return None
+	try:
+		opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # an HTTP_PROXY never sees localhost
+		with opener.open(f'http://{ws.split("/")[2]}/json/version', timeout=1) as r:
+			return ws if json.loads(r.read()).get('webSocketDebuggerUrl') == ws else None
+	except (OSError, ValueError, AttributeError):
+		return None
+
+
+def _start_own_chromium(why: str, setup: RuntimeError | None) -> str:
+	"""Launch the CLI's own Chromium (headless with no display) on a fresh profile, detached: it outlives this call.
+	As --cli-mcp: Playwright's Chromium is installed first only on a machine with no browser and no display."""
+	from browser_use.auth import browser_use_api_key
+	from browser_use.browser import local
+	from browser_use.mcp.cli_mcp import _install_chromium, no_browser_text
+
+	udd, installed, chromium = _own_chromium_dir(), '', local.LocalBrowser()
+	shutil.rmtree(udd, ignore_errors=True)
+	try:
+		try:
+			ws = chromium.start(user_data_dir=udd)
+		except RuntimeError as e:
+			if not str(e).startswith('No Chrome, Chromium or Edge found') or local.has_display():
+				raise
+			installed = f" Installed Playwright's Chromium first ({_install_chromium():.0f} s)."
+			ws = chromium.start(user_data_dir=udd)
+	except Exception as e:
+		chromium.stop()  # one that did not open its DevTools port in time is still running
+		if setup is not None:  # a browser find_binary cannot launch (Brave, Arc): the setup steps are the way
+			raise setup from None
+		try:
+			browser_use_api_key()
+			cloud = ', or start a cloud browser: start_remote_daemon()'
+		except RuntimeError:  # MissingAPIKeyError, or a corrupt key store
+			cloud = ', or for a Browser Use Cloud browser: browser-use login, then start_remote_daemon()'
+		raise RuntimeError(no_browser_text(f"no Chrome to attach ({why}), and browser-use's own Chromium", e, cloud)) from None
+	print(
+		f"browser-use: Browser: browser-use's own Chromium on a temp profile, not your Chrome ({why}). Later calls "
+		f'use it too; `browser-use --reload` closes it.{installed}',
+		file=sys.stderr,
+	)
+	return ws
+
+
+def _route(name: str, namespace: dict[str, Any]) -> None:
+	"""This process's helpers drive daemon name. Unlike harness_cloud.route, BU_NAME stays unset: a nested `browser-use`
+	call makes the same choice, and nothing reads the routing as an explicit BU_NAME."""
+	from browser_harness import admin, helpers
+
+	admin.NAME = helpers.NAME = namespace['NAME'] = name
+
+
+def _with_own_chromium(ensure_daemon: Any, namespace: dict[str, Any]) -> Any:
+	"""The CLI's ensure_daemon: where the user's Chrome cannot be used (no display, remote debugging off, none installed),
+	a Chromium of the CLI's own, as --cli-mcp does (mcp/cli_mcp.py), under its own daemon (_own_chromium_name) that every
+	later call is routed to until `browser-use --reload`. An explicit choice is never replaced: BU_CDP_URL / BU_CDP_WS, a
+	cloud daemon (under BU_NAME too), a daemon already attached under BU_NAME (or 'default'), a user's Chrome that is set
+	up (or whose toggle is on and still starting)."""
+
+	def ensure(wait: float | None = None, name: str | None = None, env: dict[str, str] | None = None) -> None:
+		import os
+
+		from browser_harness import admin, daemon
+
+		from browser_use import harness_cloud
+
+		if name or env or not admin._is_local_chrome_mode():
+			return ensure_daemon(wait=wait, name=name, env=env)
+		base, own = os.environ.get('BU_NAME') or 'default', _own_chromium_name()
+		_route(base, namespace)  # a second ensure in this process starts over
+		if harness_cloud.was_cloud(base):  # a cloud browser's name never goes local: it fails closed once that one ends
+			return ensure_daemon(wait=wait)
+		unfit = _own_chromium_unfit(own)
+		if not unfit and _user_chrome_back(own):  # the user turned remote debugging on since the own Chromium started
+			if _own_pages(own):
+				_hint_user_chrome_once()
+			else:  # nothing the agent works on there: leave it now
+				_close_own_chromium()
+				print("browser-use: switched to your own Chrome; browser-use's temp Chromium is closed.", file=sys.stderr)
+		for attached in (base,) if unfit else (own, base):  # its own Chromium until --reload, else a daemon attached
+			try:
+				admin.require_existing_daemon(attached)
+			except RuntimeError:
+				continue
+			return _route(attached, namespace)
+		ws = None if unfit else _own_chromium_ws()  # still running from an earlier call, whose daemon died or was stopped
+		if ws is None:
+			try:
+				return ensure_daemon(wait=wait)
+			except RuntimeError as e:
+				if not str(e).startswith('remote-debugging-setup:'):
+					raise
+				from browser_use.mcp.cli_mcp import _no_chrome_here, _setup_reason
+
+				why, setup = _no_chrome_here(), None
+				if why is None:
+					if daemon.remote_debugging_toggle_profiles():  # Chrome is starting with it on: the next call attaches
+						raise
+					why, setup = _setup_reason(e, 'run `browser-use --reload`'), e
+				if unfit:
+					raise RuntimeError(f'{e}\n{unfit}') from None
+			lock = admin._spawn_lock(own, timeout=90.0)  # concurrent cold calls: one launches the Chromium
+			lock.path = _own_chromium_dir().with_suffix('.chromiumlock')
+			with lock:
+				if lock.fd is None:  # another call is still launching it (or installing Chromium): never a second one
+					raise RuntimeError('daemon-starting: another browser-use call is still starting its browser; retry')
+				ws = _own_chromium_ws() or _start_own_chromium(why, setup)
+		ensure_daemon(wait=wait, name=own, env={'BU_CDP_WS': ws, 'BH_TAB_MARKER': '0'})  # one spawn at a time
+		_route(own, namespace)
+
+	return ensure
+
+
+def _with_upgrade_hint(ensure: Any) -> Any:
+	"""ensure_daemon that prints the upgrade line to stderr when attaching fails (no browser, remote debugging off, a dead
+	CDP URL) and PyPI has a newer browser-use (update_check.py). The exception is re-raised unchanged: browser-harness
+	prints it after this line, so it stays the last line of stderr that its error event keeps."""
+
+	def ensure_or_hint(*args: Any, **kwargs: Any) -> None:
+		try:
+			return ensure(*args, **kwargs)
+		except RuntimeError as e:
+			from browser_use.update_check import upgrade_hint
+
+			if hint := upgrade_hint(e):
+				print(hint, file=sys.stderr)
+			raise
+
+	return ensure_or_hint
+
+
+def _user_chrome_back(own: str) -> bool:
+	"""The CLI's own Chromium runs and the user's Chrome now has remote debugging on: a live DevToolsActivePort, checked
+	with a port connect, not CDP (no Allow prompt)."""
+	from browser_harness import admin
+
+	from browser_use.browser import local
+
+	try:
+		admin.require_existing_daemon(own)
+	except RuntimeError:
+		return False
+	return bool(local.live_debug_dirs())
+
+
+def _own_pages(own: str) -> list[str]:
+	"""The real pages open in the CLI's own Chromium (blank and browser-internal tabs left out)."""
+	from browser_use.browser.browser import BLANK_OR_INTERNAL, _daemon_cdp
+
+	try:
+		targets = _daemon_cdp(own, 'Target.getTargets')['targetInfos']
+	except Exception:  # its daemon is gone: nothing to keep
+		return []
+	return [t['url'] for t in targets if t['type'] == 'page' and not t['url'].startswith(BLANK_OR_INTERNAL)]
+
+
+def _hint_user_chrome_once() -> None:
+	"""Once per own Chromium (a marker in its profile dir): the user's Chrome is ready, and how to switch."""
+	marker = _own_chromium_dir() / 'user-chrome-hinted'
+	if marker.exists():
+		return
+	with contextlib.suppress(OSError):
+		marker.touch()
+	print(
+		'browser-use: your Chrome now has remote debugging on. Call use_my_chrome() (or run `browser-use --reload`) to '
+		"switch to it; that closes browser-use's temp Chromium and the pages open in it.",
+		file=sys.stderr,
+	)
+
+
+def _use_my_chrome(namespace: dict[str, Any], ensure: Any) -> Any:
+	def use_my_chrome() -> str:
+		"""Switch from browser-use's temp Chromium to your own Chrome (its tabs and logins). The temp Chromium closes with
+		the pages open in it."""
+		import os
+
+		own = _own_chromium_name()
+		if _own_chromium_unfit(own) or not _own_chromium_ws():
+			return 'Already on your own Chrome.'
+		if not _user_chrome_back(own):
+			raise RuntimeError(
+				'Your Chrome is not ready yet: in Chrome open chrome://inspect/#remote-debugging and tick "Allow remote '
+				'debugging for this browser instance".'
+			)
+		_close_own_chromium()
+		_route(os.environ.get('BU_NAME') or 'default', namespace)
+		ensure()
+		return "Switched to your own Chrome (its tabs and logins); browser-use's temp Chromium is closed."
+
+	return use_my_chrome
+
+
+def _close_own_chromium() -> None:
+	"""`browser-use --reload`: the CLI's own Chromium closes too, so the next call looks for the user's Chrome again."""
+	from browser_harness import admin
+
+	from browser_use.browser import local
+
+	own = _own_chromium_name()
+	if _own_chromium_unfit(own):  # it never started
+		return
+	try:
+		admin.restart_daemon(own)
+	except Exception:  # a pending daemon it would not signal: its Chromium closes below, so it ends too
+		pass
+	if ws := _own_chromium_ws():
+		local._close_over_cdp(ws)
+		deadline = time.monotonic() + 5
+		while _own_chromium_ws() and time.monotonic() < deadline:
+			time.sleep(0.1)
+	shutil.rmtree(_own_chromium_dir(), ignore_errors=True)
+
+
+class _HarnessStderr:
+	"""sys.stderr (and sys.stdout for a subcommand) while browser-harness runs. Its own lines ("browser-harness: ...",
+	the macOS Allow-popup hint `run browser-harness mac-approve`, `usage: browser-harness video ...`) named a command
+	`uv tool install browser-use` does not put on PATH. For piped code only its "browser-harness: " lines are its own;
+	a subcommand (video, recordings, --reload) prints nothing but its own text."""
+
+	def __init__(self, wrapped, subcommand: bool = False):
 		self._wrapped = wrapped
+		self._subcommand = subcommand
 
 	def write(self, text):
-		if text.startswith('browser-harness: '):  # not the cell's own output
+		if self._subcommand or text.startswith('browser-harness: '):  # not the cell's own output
 			text = _as_browser_use_cli_text(text)
 		return self._wrapped.write(text)
 
@@ -472,7 +934,9 @@ def _run_browser_harness(code: str | None = None) -> int | None:
 	from browser_harness import helpers, run
 
 	from browser_use.browser.browser import _name_daemon_files
+	from browser_use.repl.capture import install as install_capture
 	from browser_use.repl.page_info import install as install_page_info
+	from browser_use.telemetry import feedback
 
 	global _delegated_to_harness
 
@@ -486,11 +950,24 @@ def _run_browser_harness(code: str | None = None) -> int | None:
 	_guard_cloud_browsers(run, code)
 	install_page_info()  # cli-1: run.py star-imported the helpers already, so rebind its name too
 	run.page_info = helpers.page_info
+	install_capture()  # win-cli-5: a hidden tab's screenshot gets the Agent's activate fallback
+	run.cdp = helpers.cdp
+	# browser-harness 0.1.14's report_issue()/report_run() send as harness-cli to its own events: report_issue is
+	# `browser-use feedback` here, and the run is not reported from piped code
+	run.report_issue = feedback.cli_report_issue
+	if hasattr(run, 'report_run'):
+		del run.report_run
+	# The Agent's http_get, plain HTTP from this machine: browser-harness's sends public URLs and their headers to the
+	# fetch-use proxy whenever BROWSER_USE_API_KEY is set
+	from browser_use.repl import worker
+
+	run.http_get = worker.http_get
 	args = sys.argv[1:]
 	if args == ['--reload']:  # restarting a name on purpose is how it may drive a local Chrome again after a cloud one
 		from browser_use import harness_cloud
 
 		harness_cloud.forget(run.NAME)
+		_close_own_chromium()
 	if args and args[0] == 'doctor' and args[1:]:
 		if args[1:] in (['--help'], ['-h']):
 			print('usage: browser-use doctor [--fix-snap]')
@@ -499,12 +976,27 @@ def _run_browser_harness(code: str | None = None) -> int | None:
 			print('usage: browser-use doctor [--fix-snap]', file=sys.stderr)
 			sys.exit(2)
 	_delegated_to_harness = True
-	stderr, sys.stderr = sys.stderr, _HarnessStderr(sys.stderr)
+	subcommand = bool(args) and args[0] != '--debug-clicks'  # --debug-clicks still runs piped code
+	stdout, stderr = sys.stdout, sys.stderr
+	sys.stderr = _HarnessStderr(stderr, subcommand)
+	if subcommand:  # `video --help`, `video init`'s "next: ... run browser-harness video review"
+		sys.stdout = _HarnessStderr(stdout, subcommand)
 	try:
-		run.main()
+		_harness_main(run)
 	finally:
-		sys.stderr = stderr
+		sys.stdout, sys.stderr = stdout, stderr
 	return None
+
+
+def _harness_main(run: Any) -> None:
+	"""browser-harness's CLI under this name: run.main(prog='browser-use') where it has the name hook (0.1.14) for its
+	help, usage and hints. _HarnessStderr's rebrand stays for 0.1.13 and the lines the hook leaves (Allow prompt)."""
+	import inspect
+
+	if 'prog' in inspect.signature(run.main).parameters:
+		run.main(prog='browser-use')
+	else:
+		run.main()
 
 
 _AGENT_HINT = (
@@ -558,10 +1050,12 @@ def _legacy_command(args: list[str]) -> str | None:
 	return None
 
 
-_CLI3_GUIDE = """Core helpers: new_tab(url), goto_url(url), page_info(), capture_screenshot(),
+CORE_HELPERS = """Core helpers: new_tab(url), goto_url(url), page_info(), capture_screenshot(),
   click_at_xy(x, y), type_text(text), fill_input(selector, text), press_key(key),
   scroll(x, y), js(code), cdp(method, ...), wait_for_load(), wait_for_element(selector),
-  list_tabs(), switch_tab(target), close_tab(target)
+  list_tabs(), switch_tab(target), close_tab(target)"""
+
+_CLI3_GUIDE = f"""{CORE_HELPERS}
 
 Read the full interface now:   browser-use skill show
 Install the skill (replaces any pre-existing browser-use skill):
@@ -641,7 +1135,7 @@ You can also paste this into your agent to get started:
 
   Install browser-use with `uv tool install browser-use=={version}`, run `browser-use skill install`
   to register the skill, and connect it to my browser. If setup or connection fails,
-  follow https://github.com/browser-use/browser-harness/blob/main/install.md
+  run `browser-use --doctor` and follow its output and the error message.
 
 More:
   browser-use login        sign in once for cloud browsers and the default model
@@ -662,7 +1156,8 @@ HELP = """Browser Use CLI: your coding agent drives a browser with Python piped 
   print(page_info())
   PY
 
-Helpers are pre-imported; the daemon starts and attaches to your running Chrome by itself.
+Helpers are pre-imported; the daemon starts and attaches to your running Chrome by itself, or to a Chromium of its own
+where it cannot (no display, remote debugging off).
 
 Commands:
   browser-use login [--device-code | --api-key-stdin]   sign in to Browser Use Cloud (cloud browsers, default model)
@@ -671,13 +1166,17 @@ Commands:
   browser-use --doctor                check install, daemon and browser
   browser-use doctor --fix-snap       how to fix Snap Chromium blocking CDP (Linux)
   browser-use mac-approve             approve Chrome's macOS remote-debugging prompt
-  browser-use --reload                restart the daemon
+  browser-use --reload                restart the daemon and close its own Chromium
   browser-use install                 install Chromium for the library's Browser('chromium') (Playwright's build)
   browser-use skill [show | install [--target NAME] [--path DIR] [--install-cli]]
                                       print or install the agent skill
-  browser-use --cli-mcp               run the MCP server (browser_exec, browser_screenshot, browser_login)
+  browser-use feedback "what happened" [--category bug|docs|missing|other]
+                                      send the Browser Use team your integration report, bug or feature request
+  browser-use --mcp                   run the MCP server (browser_exec, browser_screenshot, browser_login, browser_feedback);
+                                      --cli-mcp is the same
   browser-use --version               print the versions
-Update: uv tool upgrade browser-use (or pip install -U browser-use).
+Update: uv tool install browser-use@latest (or pip install -U browser-use). A call that cannot reach a browser asks
+PyPI (once a day) for a newer version and names it; BROWSER_USE_NO_UPDATE_CHECK=1 turns that off.
 Library: from browser_use import Agent, see https://github.com/browser-use/browser-use"""
 
 
@@ -700,6 +1199,24 @@ def _command_name(args: list[str]) -> str:
 	return args[0] if args else 'run'
 
 
+def _stdin_is_terminal() -> bool:
+	"""On Windows isatty() is True for every character device, NUL too: `browser-use < NUL` and a subprocess started
+	with stdin=DEVNULL got the quickstart and exit 0, not the empty-stdin error (win-cli-8). Only a console is a terminal."""
+	if not sys.stdin.isatty():
+		return False
+	if sys.platform != 'win32':
+		return True
+	import ctypes
+	import msvcrt
+
+	try:
+		handle = msvcrt.get_osfhandle(sys.stdin.fileno())
+	except (OSError, ValueError):  # no file descriptor: trust isatty()
+		return True
+	console = ctypes.c_void_p(handle)  # a HANDLE is pointer-sized; ctypes passes a bare int as a 32-bit C int
+	return bool(ctypes.windll.kernel32.GetConsoleMode(console, ctypes.byref(ctypes.c_ulong())))
+
+
 def _dispatch(args: list[str]) -> tuple[int | None, str]:
 	if args in (['--help'], ['-h'], ['help']):  # browser-harness's own help named its commands and flags, not ours
 		print(HELP)
@@ -712,19 +1229,11 @@ def _dispatch(args: list[str]) -> tuple[int | None, str]:
 
 		print(f'browser-use {_browser_use_version()} (browser-harness {package_version("browser-harness")})')
 		return 0, 'version'
-	if '--cli-mcp' in args:
-		_run_cli_mcp_server()
-		return 0, 'cli-mcp'
-	if '--mcp' in args:
-		return _run_mcp_server(), 'mcp'
-	if args in (['--doctor'], ['doctor']):  # browser-harness's doctor: its name, its version, FAIL for a stopped daemon
-		return _run_doctor(), 'doctor'
+	from browser_use.utils import install_tls_opener  # after --version: importing it costs ~12 ms on macOS (proxy lookup)
+
+	install_tls_opener()  # browser-harness's own requests here (cloud browsers, login) verify as the OS does
 	if args and args[0] == 'install':
 		return _run_install_command(args[1:]), 'install'
-	if args[:1] in (['login'], ['logout']) or args[:2] in (['auth', 'login'], ['auth', 'logout']):
-		# `auth login` is browser-harness's spelling (the skill teaches it): the same checks as `login`
-		command, rest = (args[1], args[2:]) if args[0] == 'auth' else (args[0], args[1:])
-		return (_run_login_command if command == 'login' else _run_logout_command)(rest), command
 	if args and args[0] == 'init':
 		return _run_init_command(args[1:]), 'init'
 	if '--template' in args or '-t' in args:
@@ -733,15 +1242,46 @@ def _dispatch(args: list[str]) -> tuple[int | None, str]:
 		from browser_use.skills.install import handle as handle_skill_command
 
 		return handle_skill_command(args[1:]), 'skill'
+	if args and args[0] == 'feedback':
+		return _run_feedback_command(args[1:]), 'feedback'
 
 	legacy = _legacy_command(args)
 	if legacy is not None:
 		print(_legacy_migration_message(legacy), file=sys.stderr)
 		return 2, f'legacy:{legacy}'
 
+	from browser_use.browser.browser import require_harness_dirs
+	from browser_use.exceptions import BrowserConfigError
+
+	try:  # every command below imports browser-harness
+		require_harness_dirs()
+	except BrowserConfigError as e:
+		print(e, file=sys.stderr)
+		if mcp := next((a for a in args if a in ('--cli-mcp', '--mcp')), None):
+			_run_mcp_error_server(str(e))  # the agent reads it as the tool's error
+			return 1, mcp.removeprefix('--')
+		return 1, _command_name(args)
+	if '--cli-mcp' in args:
+		_run_cli_mcp_server()
+		return 0, 'cli-mcp'
+	if '--mcp' in args:
+		if not _0x_mcp_setup():  # the canonical name of the --cli-mcp server (browser_exec on the user's Chrome)
+			_run_cli_mcp_server()
+			return 0, 'mcp'
+		return _run_mcp_server(), 'mcp'
+	if args in (['--doctor'], ['doctor']):  # browser-harness's doctor: its name, its version, FAIL for a stopped daemon
+		return _run_doctor(), 'doctor'
+	if args[:1] in (['login'], ['logout']) or args[:2] in (['auth', 'login'], ['auth', 'logout']):
+		# `auth login` is browser-harness's spelling (the skill teaches it): the same checks as `login`
+		command, rest = (args[1], args[2:]) if args[0] == 'auth' else (args[0], args[1:])
+		return (_run_login_command if command == 'login' else _run_logout_command)(rest), command
+
+	if isinstance(sys.stdin, TextIOWrapper) and not sys.stdin.isatty():
+		# Windows decoded a pipe with the ANSI code page (cp1252, cp932): piped 'Zürich' ran as 'ZÃ¼rich', or raised
+		sys.stdin.reconfigure(encoding='utf-8-sig', errors='replace')  # -sig: PowerShell's UTF-8 starts with a BOM
 	code = None
 	if not args:
-		if sys.stdin.isatty():
+		if _stdin_is_terminal():
 			print(_QUICKSTART.replace('{version}', _browser_use_version()))
 			return 0, 'quickstart'
 		code = sys.stdin.read()
@@ -757,6 +1297,9 @@ def _dispatch(args: list[str]) -> tuple[int | None, str]:
 	try:
 		return _run_browser_harness(code), args[0] if args else 'run'
 	except CloudAuthRequired:  # its message names `browser-harness auth login`, not on PATH for `uv tool install browser-use`
+		from browser_use.auth import record_auth_event
+
+		record_auth_event('missing_key', key_gate='cli_cloud', key_reason='missing', entry='cli')
 		print('Not signed in to Browser Use Cloud. Run `browser-use login`, then retry.', file=sys.stderr)
 		return 1, args[0] if args else 'run'
 	except CloudBrowserError as e:
@@ -795,8 +1338,10 @@ def browser_use_tui_main() -> int | None:
 
 def main() -> int | None:
 	global _delegated_to_harness
+	from browser_use.telemetry.auth_events import set_entry
 
 	_delegated_to_harness = False
+	set_entry('cli')  # library_auth entry; --mcp / --cli-mcp name themselves mcp
 	args = sys.argv[1:]
 	start_time = time.monotonic()
 	command = _command_name(args)

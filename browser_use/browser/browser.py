@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+import base64
 import concurrent.futures
 import contextlib
 import functools
@@ -34,14 +35,15 @@ import webbrowser
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
-from browser_use.auth import browser_use_api_key, cloud_error_text
+from browser_use.auth import browser_use_api_key, cloud_error_text, harness_dir_setting, record_auth_event
 from browser_use.browser import local as _local
 from browser_use.config import load_env
 from browser_use.domains import DomainRules, Guard, disallowed_tabs, sweep
 from browser_use.exceptions import BrowserConfigError, removed
-from browser_use.utils import file_names, name_download, urlopen_keyed
+from browser_use.utils import file_names, name_download, tls_context, urlopen_keyed
 
 logger = logging.getLogger(__name__)
+BLANK_OR_INTERNAL = ('about:', 'chrome:', 'chrome-', 'devtools:', 'edge:', 'brave:')  # not a page the caller prepared
 load_env()  # 0.x read .env on import; credentials below resolve from it
 
 CLOUD_API = 'https://api.browser-use.com/api/v4'
@@ -198,6 +200,7 @@ REMOVED_METHODS = {  # 0.x BrowserSession methods and attributes -> the 1.0 alte
 CREATE_TIMEOUT_S = 120  # total for the cloud create; start() fails past it, and a browser that lands later is stopped
 LOCAL_START_WAIT_S = 120  # Browser('chrome'): Chrome start plus the user clicking Allow on its remote-debugging prompt
 DOWNLOADS_TIMEOUT_S = 300  # all download passes before a stop (and one after); a slow download never holds the billing longer
+CANCEL_DOWNLOADS_TIMEOUT_S = 10  # cancelled: all copy passes of a stop (or of a keep_alive run) share it, so it stays prompt
 _LIVE: set[Browser] = set()  # browsers this process owns that still need stopping
 _POOL = concurrent.futures.ThreadPoolExecutor(thread_name_prefix='browser-use-cloud')  # joined at exit
 _atexit_installed = _signals_installed = False
@@ -208,14 +211,33 @@ class _Default(str):
 
 
 US = _Default('us')
+PROXY_WAIT_S = 10.0  # rotate_proxy(): how long to wait for the new exit IP to show up
+# Our cloud browsers serve BrowserUse.setProxy over CDP (authorized by the CDP session, no API key), so a cdp_url cloud
+# browser gets rotate_proxy() without a key: CDP first, then the API when a key is set.
+CDP_ROTATE_SHIPPED = True
 
 
-def _cloud(path: str, method: str = 'GET', body: dict | None = None) -> dict:
+def is_cloud_cdp(cdp_url: str | None) -> bool:
+	"""cdp_url points at a Browser Use cloud browser: its host is browser-use.com or a subdomain of it."""
+	host = (urllib.parse.urlparse(cdp_url or '').hostname or '').lower()
+	return host == 'browser-use.com' or host.endswith('.browser-use.com')
+
+
+def cloud_browser_id(cdp_url: str | None) -> str | None:
+	"""The cloud browser's id for the API fallback: the first label of a Browser Use cdp_url's host
+	(https://<id>.cdp.browser-use.com, https://<id>.<zone>.cdp.browser-use.com or their wss:// endpoint), else None."""
+	if not is_cloud_cdp(cdp_url):
+		return None
+	host = (urllib.parse.urlparse(cdp_url or '').hostname or '').lower()
+	return host.split('.')[0] if host.endswith('.cdp.browser-use.com') else None
+
+
+def _cloud(path: str, method: str = 'GET', body: dict | None = None, key: str | None = None) -> dict:
 	req = urllib.request.Request(
 		f'{CLOUD_API}{path}',
 		method=method,
 		data=json.dumps(body).encode() if body is not None else None,
-		headers={'X-Browser-Use-API-Key': browser_use_api_key(), 'Content-Type': 'application/json'},
+		headers={'X-Browser-Use-API-Key': key or browser_use_api_key(gate='cloud_browser'), 'Content-Type': 'application/json'},
 	)
 	try:
 		with urlopen_keyed(req, 60) as r:
@@ -235,7 +257,7 @@ def _download(url: str, dest: Path, name: str, deadline: float) -> Path:
 	A transfer that fails or runs out of time leaves no file."""
 	if (left := deadline - time.monotonic()) <= 0:
 		raise TimeoutError('download deadline passed')
-	with urllib.request.urlopen(url, timeout=min(30.0, left)) as r:  # the timeout bounds each read
+	with urllib.request.urlopen(url, timeout=min(30.0, left), context=tls_context()) as r:  # the timeout bounds each read
 		dest.mkdir(parents=True, exist_ok=True)
 		for path in file_names(dest, name):
 			try:
@@ -253,6 +275,8 @@ def _download(url: str, dest: Path, name: str, deadline: float) -> Path:
 					size += len(chunk)
 					if time.monotonic() > deadline:
 						raise TimeoutError(f'download did not finish within its deadline ({name})')
+				if time.monotonic() > deadline:  # EOF came after it: the caller already gave up and never records the file
+					raise TimeoutError(f'download did not finish within its deadline ({name})')
 				expected = (getattr(r, 'headers', None) or {}).get('Content-Length')
 				if expected is not None and expected.isdigit() and size != int(expected):  # EOF before the end: truncated
 					raise ConnectionError(f'download of {name} ended after {size} of {expected} bytes')
@@ -309,11 +333,12 @@ def _no_query(url: str) -> str:
 	return urllib.parse.urlsplit(url)._replace(query='', fragment='').geturl()
 
 
-def _profile_id(profile: str) -> str:
+def _profile_id(profile: str, key: str | None = None) -> str:
 	"""A cloud profile id, or the id of the one profile with exactly this name."""
 	if re.fullmatch(r'[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}', profile, re.IGNORECASE):
 		return profile.lower()
-	items = _cloud(f'/profiles?pageSize=100&query={urllib.parse.quote(profile)}').get('items', [])
+	path = f'/profiles?pageSize=100&query={urllib.parse.quote(profile)}'
+	items = (_cloud(path, 'GET', None, key) if key else _cloud(path)).get('items', [])
 	ids = [p['id'] for p in items if p.get('name') == profile]
 	if len(ids) != 1:
 		raise BrowserConfigError(f'{len(ids)} cloud profiles are named {profile!r}; pass the profile id')
@@ -324,7 +349,9 @@ def _ws_url(cdp_url: str) -> str:
 	if not cdp_url.startswith('http'):
 		return cdp_url
 	u = urllib.parse.urlsplit(cdp_url)  # a token in the query stays after /json/version
-	with urllib.request.urlopen(u._replace(path=u.path.rstrip('/') + '/json/version').geturl(), timeout=30) as r:
+	with urllib.request.urlopen(
+		u._replace(path=u.path.rstrip('/') + '/json/version').geturl(), timeout=30, context=tls_context()
+	) as r:
 		return json.load(r)['webSocketDebuggerUrl']
 
 
@@ -339,13 +366,23 @@ def _unreachable(cdp_url: str, cause: object) -> RuntimeError:
 	)
 
 
+def _owner() -> str:
+	"""The browser-harness owner (the tabs a caller drives) of this process's daemon requests and of the REPL worker:
+	browser-harness's own rule (BH_OWNER, else the host agent's session id, else 'default'). The worker gets it as
+	BH_OWNER (Browser._start_locked), since that session id is not passed to it: two owners, and the parent's sweep,
+	screenshots and remember_tab() saw another tab than the agent's."""
+	from browser_harness import _ipc as ipc
+
+	return ipc.owner()
+
+
 def _daemon_request(name: str, request: dict, timeout: float = 30) -> dict:
 	from browser_harness import _ipc as ipc
 
 	c, token = ipc.connect(name, timeout=5.0)
 	try:
 		c.settimeout(timeout)
-		return ipc.request(c, token, request)
+		return ipc.request(c, token, {'owner': _owner(), **request})
 	finally:
 		c.close()
 
@@ -406,7 +443,24 @@ def _name_daemon_files() -> None:
 
 	if os.environ.get('BH_RUNTIME_DIR') or os.environ.get('BH_TMP_DIR'):
 		os.environ['BH_RUNTIME_DIR_SHARED'] = os.environ['BH_TMP_DIR_SHARED'] = '1'
-		ipc.BH_RUNTIME_DIR_SHARED = ipc.BH_TMP_DIR_SHARED = True
+		# browser-harness 0.1.14 always uses per-name files and has no such flags; 0.1.13 reads them at import
+		for flag in ('BH_RUNTIME_DIR_SHARED', 'BH_TMP_DIR_SHARED'):
+			if hasattr(ipc, flag):
+				setattr(ipc, flag, True)
+
+
+def require_harness_dirs() -> None:
+	"""browser-harness creates its dirs (~/.config/browser-harness: config, runtime, tmp, agent-workspace) when imported.
+	With HOME unwritable (read-only container fs, `docker run -u` without a home, Lambda) that raised a bare
+	PermissionError naming neither browser-use nor the fix. BH_RUNTIME_DIR and BH_TMP_DIR alone are not one: admin
+	creates the config dir too."""
+	try:
+		from browser_harness import admin  # noqa: F401
+	except OSError as e:
+		raise BrowserConfigError(
+			f'browser-use cannot create its browser-harness dir {e.filename or ""} ({e.strerror or e}). Set '
+			f'{harness_dir_setting(e.filename)} to a writable dir only this user can write to.'
+		) from None
 
 
 def _check_runtime_dir() -> None:
@@ -546,25 +600,14 @@ class Browser:
 		cloud_profile_id: str | None = None,
 		cloud_proxy_country_code: str | None = US,
 		cloud_timeout: int | None = None,
-		live_view: bool = False,
+		live_view: bool | None = None,
 		captcha_solver: bool = True,
 		allowed_domains: list[str] | None = None,
 		prohibited_domains: list[str] | None = None,
 		block_ip_addresses: bool = False,
 		**kwargs,
 	):
-		"""kind: 'cloud' (default), 'chromium' (a fresh local browser; local=True is the same) or 'chrome' (the Chrome
-		you have open; with profile='Work', a new Chrome on a temporary copy of that profile).
-		headless (launched browsers; default: only without a display), executable_path (default: Chrome, Chromium or
-		Edge, whichever is installed), user_data_dir ('chromium': a dedicated profile dir kept between runs instead of a
-		temp one). keep_alive: Agent.run() leaves the browser running (stop it with `await browser.stop()`).
-		cloud_profile_id: a cloud profile id or name (logins persist in it). cloud_proxy_country_code=None turns the
-		proxy off. cloud_timeout: minutes (1-240, default 60). live_view: print and open the interactive live view URL
-		(anyone with that link can drive the browser). captcha_solver=False: the cloud browser's automatic captcha solver
-		is off from the start. The cloud_* options, live_view and captcha_solver=False raise on a local browser.
-		allowed_domains / prohibited_domains (0.x patterns: 'example.com', '*.example.com', 'https://example.com') and
-		block_ip_addresses limit where the browser navigates, in every mode (browser_use/domains.py; MIGRATING.md "Domain
-		restrictions" says what is and is not blocked)."""
+		"""Configure a browser; live_view=None prints the link, True also opens it, and False hides it."""
 		if kwargs:
 			name = next(iter(kwargs))
 			if name in REMOVED:
@@ -646,6 +689,10 @@ class Browser:
 		self.id: str | None = None  # cloud browser id
 		self.live_url: str | None = None  # interactive; anyone with the link can drive the browser
 		self.cloud_cdp_url: str | None = None
+		self._llm_key: str | None = None  # the key of the gateway model an Agent runs here (Agent._build): used without another
+		# (the model's key,) the cloud browser was created with, else (): its stop uses that key, whatever Agent runs here
+		# later (a keep_alive Browser's next Agent on ChatOpenAI sets _llm_key None; a stop without a key never ends billing)
+		self._cloud_key: tuple[str, ...] = ()
 		self.stopped = False  # the cloud browser is stopped (reset on every start)
 		self._env: dict[str, str] | None = None  # set while started; what the REPL worker needs
 		self._daemon_env: dict[str, str] = {}  # what our daemon was started with, to start it again if it dies
@@ -704,6 +751,7 @@ class Browser:
 						fd, self._tabs_file = tempfile.mkstemp(prefix='browser-use-tabs-')
 						os.close(fd)
 					env['BU_TABS_FILE'] = self._tabs_file
+			env['BH_OWNER'] = _owner()
 			self._env = env
 		elif self._local is not None and self._local.proc is not None and self._local.proc.poll() is not None:
 			await self._stop()  # the Chrome this Browser launched died (crash, OOM, kill): launch a new one
@@ -795,6 +843,48 @@ class Browser:
 			with contextlib.suppress(Exception):  # the daemon is gone: the last tab known stays
 				self._agent_tab = _daemon_request(self.name, {'meta': 'current_tab'}, timeout=5)['targetId']
 
+	def _screenshot(self, timeout: float) -> bytes | None:
+		"""The agent's tab as JPEG, taken from this process through our daemon: the judge's final page when there is no live
+		REPL worker (Agent._final_screenshot; with one, Repl.screenshot). None when there is no daemon, the capture fails, or the tab is hidden: a
+		hidden tab's capture can hang (Linux headless, cloud), and activating it would switch the user's visible tab."""
+
+		def cdp(method: str, **params) -> dict:
+			return _daemon_request(
+				self._daemon_name(), {'method': method, 'params': params, 'session_id': None}, timeout=timeout
+			)['result']
+
+		try:
+			if (
+				cdp('Runtime.evaluate', expression='document.visibilityState', returnByValue=True)['result'].get('value')
+				== 'hidden'
+			):
+				return None
+			with contextlib.suppress(Exception):  # an action highlight a killed REPL worker drew has no timer left to hide it
+				cdp('Overlay.hideHighlight')
+			return base64.b64decode(cdp('Page.captureScreenshot', format='jpeg', quality=70)['data'])
+		except Exception:  # - no daemon, a gone browser or tab, a timeout: the judge goes without
+			return None
+
+	def _attach_open_page(self) -> None:
+		"""Browser(cdp_url=): the daemon attaches a new blank tab of its own, so an agent sent to work on the page its
+		caller prepared (Playwright, another tool) saw about:blank and gave up.
+		Exactly one open page: attach it and close the blank tab. Several: the agent picks with list_tabs()."""
+		if not self.name:
+			return
+		try:
+			own = _daemon_request(self.name, {'meta': 'current_tab'}, timeout=5).get('targetId')
+			pages = [
+				t['targetId']
+				for t in _daemon_cdp(self.name, 'Target.getTargets')['targetInfos']
+				if t['type'] == 'page' and t['targetId'] != own and not t['url'].startswith(BLANK_OR_INTERNAL)
+			]
+		except Exception as e:  # - the tab list could not be read: the run starts on the daemon's tab, as before
+			logger.debug('Could not list the open pages: %s', e)
+			return
+		if len(pages) == 1:
+			self._agent_tab = pages[0]  # a daemon started again attaches it too
+			self._attach_agent_tab()
+
 	def _attach_agent_tab(self) -> None:
 		"""A daemon started again attaches a new blank tab of its own, so the next run saw about:blank, the agent's page
 		and form state out of reach. Attach the agent's tab instead and close that blank one."""
@@ -804,8 +894,9 @@ class Browser:
 			own = _daemon_request(self.name, {'meta': 'current_tab'}, timeout=5)
 			if own.get('targetId') in (None, self._agent_tab):
 				return
-			sid = _daemon_cdp(self.name, 'Target.attachToTarget', targetId=self._agent_tab, flatten=True)['sessionId']
-			_daemon_request(self.name, {'meta': 'set_session', 'session_id': sid, 'target_id': self._agent_tab})
+			r = _daemon_request(self.name, {'meta': 'switch_tab', 'target_id': self._agent_tab}, timeout=10)
+			if 'error' in r:  # tab-closed, tab-taken: the run starts in the daemon's own tab
+				raise RuntimeError(r['error'])
 			if own.get('url') == 'about:blank':
 				_daemon_cdp(self.name, 'Target.closeTarget', targetId=own['targetId'])
 				# Chrome closes it after it answers: the run's first list_tabs() still showed it (busy machine)
@@ -842,6 +933,7 @@ class Browser:
 			self._stopping = None
 
 	async def _start(self) -> dict[str, str]:
+		require_harness_dirs()
 		from browser_harness import admin
 
 		if self.kind == 'chrome' and self.chrome_profile is None:
@@ -861,14 +953,17 @@ class Browser:
 					) from None
 				raise RuntimeError(
 					f"Browser('chrome'): Chrome did not allow remote debugging within {LOCAL_START_WAIT_S:g}s. Click "
-					'Allow on its "Allow remote debugging?" prompt (macOS: or run `browser-harness mac-approve` in another '
+					'Allow on its "Allow remote debugging?" prompt (macOS: or run `browser-use mac-approve` in another '
 					f'shell), then run again. Detail: {e}'
 				) from None
 			# A daemon that was already running (started by `browser-use`, the MCP server, browser-harness itself or an
 			# older browser-use) keeps its own BH_TAB_MARKER: the worker strips the horse it adds to the agent's tabs.
 			return {'BU_SHARED_DAEMON': '1'}
 		if self.use_cloud:
-			browser_use_api_key('Browser() (a Browser Use Cloud browser)')  # fail before anything starts
+			# fail (or sign in) before anything starts; on the loop's thread, not a worker thread: only the main thread
+			# gets Ctrl-C, which must end a login this starts (auth._ctrl_c_interrupts). It signs in only when this run is
+			# the loop's one task (auth._login_can_block): a server's or gather's other tasks would stall for the wait
+			self._key(auto_login=True)
 			if ((self.id and not self.stopped) or self._creating is not None) and not await asyncio.to_thread(self._stop_now):
 				raise RuntimeError(
 					f'Cloud browser {self.id or "(still being created)"} is still running and could not be stopped; retry '
@@ -912,6 +1007,8 @@ class Browser:
 				self._local.watch(self.name, daemon_pid)
 				await asyncio.to_thread(self._close_launch_tab)
 			else:
+				if self.cdp_url:
+					await asyncio.to_thread(self._attach_open_page)
 				self._watchdog = _local.start_watchdog(0, '', self.name, daemon_pid, (self.id or '') if self.use_cloud else '')
 			if self.domains:
 				self._guard = Guard(ws, self.domains)
@@ -921,9 +1018,15 @@ class Browser:
 		except BaseException:
 			await self._stop()
 			raise
-		if self.live_view and self.live_url:
-			print(f'Live view: {self.live_url}')
-			webbrowser.open(self.live_url, new=2)
+		if self.use_cloud:
+			record_auth_event('cloud_browser_started')
+		if self.live_view is not False and self.live_url:
+			with contextlib.suppress(OSError, ValueError):
+				print(f'Live view: {self.live_url}', file=sys.stderr)
+				record_auth_event('live_view_printed')
+			if self.live_view:
+				with contextlib.suppress(Exception):
+					webbrowser.open(self.live_url, new=2)
 		# BU_OWN_BROWSER: not the user's Chrome, so the agent's tab may be the visible one (repl/worker.py)
 		env = {'BU_NAME': self.name, 'BU_OWN_BROWSER': '1', **({'BU_REMOTE_BROWSER': '1'} if self.use_cloud else {})}
 		if self.use_cloud and not self.captcha_solver:
@@ -933,7 +1036,7 @@ class Browser:
 	async def _start_cloud(self) -> str:
 		body = {'proxyCountryCode': self.proxy, 'timeout': self.timeout, 'browserScreenWidth': 1440, 'browserScreenHeight': 900}
 		if self.profile:
-			body['profileId'] = await asyncio.to_thread(_profile_id, self.profile)
+			body['profileId'] = await asyncio.to_thread(_profile_id, self.profile, *self._model_key())
 		# The POST records the id from its own thread: a start cancelled mid-request still knows which browser to stop.
 		self._creating = _POOL.submit(self._create, body)
 		self._create_deadline = time.monotonic() + CREATE_TIMEOUT_S
@@ -945,13 +1048,26 @@ class Browser:
 		return await asyncio.to_thread(_ws_url, self.cloud_cdp_url)
 
 	def _create(self, body: dict) -> None:
-		info = _cloud('/browsers', 'POST', body)
+		self._cloud_key = self._model_key()  # before the POST: a create that outlives stop() is stopped with it (_stop_late)
+		info = _cloud('/browsers', 'POST', body, *self._cloud_key)
 		self.id, self.live_url, self.cloud_cdp_url, self.stopped = info['id'], info.get('liveUrl'), info['cdpUrl'], False
 		# Never log live_url or the whole id: each grants control of the browser (the id is its CDP hostname)
 		proxy = f'{self.proxy} proxy' if self.proxy else 'no proxy'
 		logger.info(
 			f"Browser Use cloud browser {info['id'][:8]} ({proxy}, billed until it stops). Browser('chromium') runs a local one."
 		)
+
+	def _key(self, auto_login: bool = False) -> str:
+		"""BROWSER_USE_API_KEY or the stored key, else the key of the gateway model an Agent runs on this browser
+		(ChatBrowserUse(api_key=...)): one key runs model and browser."""
+		name = 'Browser() (a Browser Use Cloud browser)'
+		return browser_use_api_key(name, 'cloud_browser', self._llm_key, auto_login=auto_login)
+
+	def _model_key(self) -> tuple[str, ...]:
+		"""(the gateway model's key,) for a cloud call when it is the key to use (no BROWSER_USE_API_KEY or stored key),
+		else (): _cloud finds the env or stored key itself."""
+		key = self._key()
+		return (key,) if self._llm_key and key == self._llm_key else ()
 
 	def _daemon_name(self) -> str:
 		return self.name or os.environ.get('BU_NAME') or 'default'  # Browser('chrome'): the shared daemon
@@ -1028,7 +1144,7 @@ class Browser:
 				error: Exception | None = None
 				for attempt in range(3):
 					try:
-						_cloud(f'/browsers/{self.id}', 'PATCH', {'action': 'stop'})
+						_cloud(f'/browsers/{self.id}', 'PATCH', {'action': 'stop'}, *self._cloud_key)
 						self.stopped = True
 						break
 					except Exception as e:
@@ -1037,7 +1153,7 @@ class Browser:
 				else:
 					logger.warning('Could not stop cloud browser %s (it stays registered for retry): %s', self.id, error)
 					return False
-			self._creating = None
+			self._creating, self._cloud_key = None, ()
 			self.live_url = self.cloud_cdp_url = None  # dead now, and either one drove the browser
 			_LIVE.discard(self)
 			return True
@@ -1052,7 +1168,7 @@ class Browser:
 		"""Stop the daemon this Browser started, and the cloud browser or local Chrome it started. Never touches the
 		Chrome you have open.
 		downloads_dir: copy what the cloud browser downloaded there (default: the workspace/downloads of the last Agent
-		that ran on this Browser). Returns the local paths."""
+		that ran on this Browser); a cancelled stop copies within CANCEL_DOWNLOADS_TIMEOUT_S. Returns the local paths."""
 		async with self._lock:
 			await self._stopped()
 			return await self._stop(downloads_dir or self._downloads_dir)
@@ -1073,13 +1189,16 @@ class Browser:
 			# no wait when cancelled (task.cancel(), Ctrl-C: the stop must be prompt, a cloud browser bills) or when the
 			# Chrome this Browser launched died (its downloads never send progress again)
 			cancelled = (task := asyncio.current_task()) is not None and task.cancelling() > 0
+			# cancelled: every copy pass, before and after the stop, shares one CANCEL_DOWNLOADS_TIMEOUT_S (each could hold
+			# the stop, and the billing, up to DOWNLOADS_TIMEOUT_S); a pass that runs out of time is logged
+			cancel_deadline = time.monotonic() + CANCEL_DOWNLOADS_TIMEOUT_S if cancelled else None
 			dead = self._local is not None and self._local.proc is not None and self._local.proc.poll() is not None
 			completed = await self._finish_downloads() if ending and not cancelled and not dead else 0
 			# before the stop too: the API may not list a stopped session's files. The cloud lists a download about a
 			# second after it completes: retry until it lists them all, within one DOWNLOADS_TIMEOUT_S for all passes (a
 			# copy that kept failing, each pass with a deadline of its own, held the stop and the billing ~15 min)
 			if downloads_dir and self.use_cloud:
-				deadline = time.monotonic() + DOWNLOADS_TIMEOUT_S
+				deadline = cancel_deadline or time.monotonic() + DOWNLOADS_TIMEOUT_S
 				for _ in range(30):
 					await self._fetch_downloads(downloads_dir, fetched, files, browser_id, deadline)
 					if len(fetched) >= completed or time.monotonic() >= deadline:
@@ -1089,8 +1208,9 @@ class Browser:
 			self._stopping = asyncio.ensure_future(asyncio.to_thread(self._stop_now))
 			stopped = await asyncio.shield(self._stopping)
 			self._stopping = None
-		if downloads_dir and self.use_cloud:  # and after: files that finished while the browser stopped
-			await self._fetch_downloads(downloads_dir, fetched, files, browser_id)
+		# and after: files that finished while the browser stopped (the cloud lists a download ~1 s after it completes)
+		if downloads_dir and self.use_cloud and (cancel_deadline is None or time.monotonic() < cancel_deadline):
+			await self._fetch_downloads(downloads_dir, fetched, files, browser_id, cancel_deadline)
 		if stopped and self.id == browser_id:
 			self.id = None
 			self._download_records, self.json_page_copies, self._fetched = [], set(), set()  # the next session starts anew
@@ -1098,17 +1218,31 @@ class Browser:
 
 	async def _finish_downloads(self) -> int:
 		"""Wait, up to DOWNLOADS_TIMEOUT_S, for downloads still running, which the stop would lose (cloud: never listed;
-		local: a .crdownload). Their state: the REPL workers' logs, then the daemon's download progress events
-		since. Returns how many downloads of the session completed."""
-		for log in list(self._download_lines):  # what a worker logged after its run's note_downloads, before it closed
-			self.note_downloads(log)
-		state: dict[str, str | None] = {r['guid']: 'inProgress' for r in self._download_records if r.get('guid')}
-		state |= {r['done']: r.get('state') for r in self._download_records if r.get('done')}
-		names = {r['guid']: r.get('name') for r in self._download_records if r.get('guid')}
-		deadline, waiting = time.monotonic() + DOWNLOADS_TIMEOUT_S, False
+		local: a .crdownload). Their state: the REPL workers' logs and the daemon's download progress events, both
+		read on every poll. Returns how many downloads of the session completed."""
+		state: dict[str, str | None] = {}
+		names: dict[str, str | None] = {}
+		logged: set[str] = set()  # downloads a worker announced: it knows their names and renames them itself
+		read, deadline, waiting = 0, time.monotonic() + DOWNLOADS_TIMEOUT_S, False
 		try:
 			while True:
 				r = await asyncio.to_thread(_daemon_request, self._daemon_name(), {'meta': 'drain_events'})
+				# then the workers' logs: what they logged after their run's note_downloads. A keep_alive Agent's worker
+				# still runs and drains the daemon's events, so it, not the read above, may take a download's events (read
+				# after it: an event the worker took before that read is in its log by now)
+				for log in list(self._download_lines):
+					self.note_downloads(log)
+				finished = []  # downloads a worker saw complete
+				for rec in self._download_records[read:]:
+					if rec.get('guid'):
+						logged.add(rec['guid'])
+						names.setdefault(rec['guid'], rec.get('name'))
+						state.setdefault(rec['guid'], 'inProgress')
+					if rec.get('done'):
+						state[rec['done']] = rec.get('state')
+						if rec.get('state') == 'completed':
+							finished.append(rec['done'])
+				read = len(self._download_records)
 				for e in r.get('events', []):
 					method, p = e.get('method'), e.get('params') or {}
 					if not p.get('guid'):
@@ -1125,6 +1259,9 @@ class Browser:
 						path = Path(p['filePath']) if p.get('filePath') else (self._downloads_dir or Path()) / p['guid']
 						if self._local is not None and path.name == p['guid']:  # a cloud browser's files are remote
 							name_download(path, names.get(p['guid']))
+				for guid in finished:  # a worker that never saw its downloadWillBegin (this read took it) cannot name it
+					if guid not in logged and self._local is not None:
+						name_download((self._downloads_dir or Path()) / guid, names.get(guid))
 				if not (running := sum(s == 'inProgress' for s in state.values())):
 					break
 				if time.monotonic() > deadline:
@@ -1143,11 +1280,82 @@ class Browser:
 		json_page_copies. Agents use a Browser one at a time, so appending keeps the session's order."""
 		try:  # complete lines only: downloads() reads it while the worker may be writing one
 			lines = log.read_text(encoding='utf-8').split('\n')[:-1]
-		except OSError:
+		except OSError:  # none yet: _finish_downloads still reads what the worker of a keep_alive run logs later
+			self._download_lines.setdefault(log, 0)
 			return
 		seen, self._download_lines[log] = self._download_lines.get(log, 0), len(lines)
 		self._download_records += download_records(lines[seen:])
 		self.json_page_copies |= json_page_copies(self._download_records)
+
+	@property
+	def cloud_id(self) -> str | None:
+		"""The Browser Use cloud browser this Browser drives: the one it created, or the one its cdp_url points at."""
+		return self.id if self.use_cloud else cloud_browser_id(self.cdp_url)
+
+	def can_rotate_proxy(self) -> bool:
+		"""rotate_proxy() works here: a Browser Use cloud browser (BrowserUse.setProxy over CDP needs no key; without
+		CDP_ROTATE_SHIPPED it needs an API key). Browser() (cloud) qualifies before it starts: the Agent builds its prompt
+		before the browser has an id."""
+		if self.use_cloud:
+			return True
+		if not is_cloud_cdp(self.cdp_url):
+			return False
+		return CDP_ROTATE_SHIPPED or (self.has_rotate_key() and bool(self.cloud_id))
+
+	def has_rotate_key(self) -> bool:
+		"""An API key for the REST path of rotate_proxy() (Browser() always has one)."""
+		if self.use_cloud:
+			return True
+		return self._own_key() or bool(self._llm_key)
+
+	def _own_key(self) -> bool:
+		"""BROWSER_USE_API_KEY or a stored login key, looked up without recording a missing-key auth event (a cdp_url
+		cloud browser rotates over CDP without any key)."""
+		from browser_use.auth import _stored_api_key
+
+		if (os.environ.get('BROWSER_USE_API_KEY') or '').strip():
+			return True
+		try:
+			return bool(_stored_api_key('Browser Use Cloud', 'cloud_browser'))
+		except Exception:  # - no stored key
+			return False
+
+	async def rotate_proxy(self, country: str | None = None) -> dict:
+		"""Give the same live cloud browser a new proxy exit IP (in country, an ISO code like 'de', if given). Tabs,
+		cookies and logins stay. Waits until the cloud reports the new IP, then returns {'mode', 'country', 'exitIp'}.
+		Calls PATCH /browsers/{id}/proxy (docs.browser-use.com/cloud/api-v4/browsers/update-browser-proxy)."""
+		browser_id = self.cloud_id
+		if not browser_id:
+			raise RuntimeError(
+				'rotate_proxy() over the API needs the cloud browser id: a Browser(), or a cdp_url like '
+				'https://<id>.cdp.browser-use.com (the CDP path needs neither)'
+			)
+		if country is not None and not (isinstance(country, str) and re.fullmatch(r'[A-Za-z]{2}', country.strip())):
+			raise ValueError(f'country must be a 2-letter code like "us" or "de", not {country!r}')
+		# the key this Browser's own calls use; a cdp_url browser falls back to the model's gateway key when it has no other
+		key = self._cloud_key if self.use_cloud else ((self._llm_key,) if self._llm_key and not self._own_key() else ())
+		path = f'/browsers/{browser_id}/proxy'
+		before = await asyncio.to_thread(_cloud, path, 'GET', None, *key)
+		body: dict = {'rotate': True, **({'country': country.strip().lower()} if country else {})}
+		try:
+			after = await asyncio.to_thread(_cloud, path, 'PATCH', body, *key)
+		except RuntimeError as e:
+			if ' 409' in str(e):
+				raise RuntimeError(
+					"rotate_proxy(): this browser's proxy cannot be changed here (409). A browser that a Browser Use Cloud "
+					'agent session runs rotates its own proxy, and a stopped browser has none. '
+					f'Cloud said: {e}'
+				) from None
+			raise
+		deadline = time.monotonic() + PROXY_WAIT_S
+		while not after.get('exitIp') or after.get('exitIp') == before.get('exitIp'):
+			if time.monotonic() > deadline:
+				raise RuntimeError(
+					f'rotate_proxy(): the cloud reported no new exit IP within {PROXY_WAIT_S:g}s; the old one may still be in use'
+				)
+			await asyncio.sleep(0.5)
+			after = await asyncio.to_thread(_cloud, path, 'GET', None, *key)
+		return {k: after.get(k) for k in ('mode', 'country', 'exitIp')}
 
 	async def list_downloads(self) -> list[dict]:
 		"""The files the browser finished downloading so far, [{'name', 'size'}]: the REPL's downloads(). A cloud browser:
@@ -1177,7 +1385,7 @@ class Browser:
 			async with asyncio.timeout(max(deadline - time.monotonic(), 0)):
 				await self.download_files(dest, skip, out=out, browser_id=browser_id, deadline=deadline)
 		except Exception as e:  # - the result is already delivered
-			logger.warning('Could not fetch cloud browser downloads: %s', e or type(e).__name__)
+			logger.warning('Could not fetch cloud browser downloads: %s', str(e) or type(e).__name__)
 
 	async def download_files(
 		self,

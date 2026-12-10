@@ -157,7 +157,9 @@ async def test_browser_chromium_runs_its_own_daemon_and_stop_ends_the_browser(fa
 	env = await browser.start()
 	pid, tmp = int((tmp_path / 'pid').read_text()), browser._local.tmp
 	# never the shared default daemon; BU_OWN_BROWSER: the agent's tab is the visible one (C09)
-	assert env == {'BU_NAME': browser.name, 'BU_OWN_BROWSER': '1'} and env['BU_NAME'].startswith('bu')
+	# BH_OWNER: the worker drives the tabs of the same owner as this process's daemon requests
+	assert env == {'BU_NAME': browser.name, 'BU_OWN_BROWSER': '1', 'BH_OWNER': browser_mod._owner()}
+	assert env['BU_NAME'].startswith('bu')
 	assert no_daemon == [
 		('start', browser.name, {'BU_CDP_WS': 'ws://127.0.0.1:4321/devtools/browser/fake', 'BH_TAB_MARKER': '0'})
 	]
@@ -523,6 +525,7 @@ def attaches(debug_dirs, monkeypatch):
 	monkeypatch.setattr(daemon, 'supported_browser_running', lambda: True)
 	monkeypatch.setattr(admin, '_open_chrome_inspect_once', lambda: opened.append(True))
 	monkeypatch.setattr(admin, '_launch_browser', lambda: pytest.fail('launched a browser'))
+	monkeypatch.setattr(_local, 'has_display', lambda: True)  # a desktop: chrome://inspect can be ticked
 	yield calls, opened
 
 
@@ -538,6 +541,18 @@ async def test_attach_never_lets_browser_harness_guess_port_9222(attaches):
 	with pytest.raises(RuntimeError, match=r'(?s)remote-debugging-setup.*chrome://inspect.*BU_CDP_URL'):
 		harness_cloud.ensure_daemon(name=f'butestattach{os.getpid()}')  # the CLI's and --cli-mcp's attach
 	assert calls == [] and opened == [True, True]
+
+
+async def test_attach_on_a_box_with_no_display_names_what_works_there(attaches, monkeypatch):
+	"""e2e 1.0.1: `echo 'print(1)' | browser-use` on a fresh python:3.12-slim (no display, no Chrome) said to tick a
+	box in chrome://inspect, which nobody can open there."""
+	from browser_use import harness_cloud
+
+	calls, opened = attaches
+	monkeypatch.setattr(_local, 'has_display', lambda: False)
+	with pytest.raises(RuntimeError, match=r'remote-debugging-setup: .*no display.*BU_CDP_URL.*start_remote_daemon\(\)') as e:
+		harness_cloud.ensure_daemon(name=f'butestheadless{os.getpid()}')  # the CLI's attach
+	assert 'chrome://inspect' not in str(e.value) and calls == [] and opened == []
 
 
 @posix_only
@@ -802,6 +817,57 @@ async def test_a_download_that_finishes_after_the_run_is_named_at_the_stop(chrom
 	assert [(p.name, p.stat().st_size) for p in result.downloads] == [('slow.bin', 30000)]
 
 
+async def test_a_keep_alive_download_that_finishes_after_the_run_never_holds_the_stop(chrome_binary, tmp_path, monkeypatch):
+	"""rc5 local-download-keepalive-1: with Browser(keep_alive=True) the run's REPL worker keeps running and drains the
+	daemon's events, so it took the 'completed' event of a download still running as run() returned. browser.stop()
+	waited DOWNLOADS_TIMEOUT_S (300 s) and warned the finished slow.bin was lost."""
+	import http.server
+
+	class Slow(http.server.BaseHTTPRequestHandler):
+		def do_GET(self):
+			if self.path == '/f':
+				self.send_response(200)
+				self.send_header('Content-Disposition', 'attachment; filename="slow.bin"')
+				self.send_header('Content-Length', '30000')
+				self.end_headers()
+				for _ in range(15):
+					self.wfile.write(b'x' * 2000)
+					self.wfile.flush()
+					time.sleep(0.2)
+			else:
+				self.send_response(200)
+				self.send_header('Content-Type', 'text/html')
+				self.end_headers()
+				self.wfile.write(b'<a id=a href="/f">slow</a>')
+
+		def log_message(self, *args):
+			pass
+
+	monkeypatch.setattr(browser_mod, 'DOWNLOADS_TIMEOUT_S', 30)  # a failure waits 30 s, not 300 s
+	server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Slow)
+	threading.Thread(target=server.serve_forever, daemon=True).start()
+	code = (
+		f"new_tab('http://127.0.0.1:{server.server_address[1]}/'); wait_for_load(); js('document.getElementById(\"a\").click()'); "
+		"import glob, time; [time.sleep(0.1) for _ in range(50) if not glob.glob('downloads/*')]"  # begun, as by a next step
+	)
+	model, _ = script(('python', {'code': code}), ('finish', {'success': True, 'result': 'ok'}))
+	browser = Browser('chromium', headless=True, executable_path=chrome_binary, keep_alive=True)
+	agent = Agent('t', model, browser=browser, workspace=tmp_path)
+	try:
+		result = await agent.run()
+		assert result.final_result() == 'ok', result.error
+		assert not (tmp_path / 'downloads' / 'slow.bin').exists()  # still running: it finishes during the stop
+		started = time.monotonic()
+		await browser.stop()
+		stop_s = time.monotonic() - started
+	finally:
+		server.shutdown()
+		await agent.close()
+		await browser.stop()
+	assert stop_s < 10, stop_s
+	assert [(p.name, p.stat().st_size) for p in (tmp_path / 'downloads').iterdir()] == [('slow.bin', 30000)]
+
+
 def test_name_download_never_overwrites_and_keeps_the_file_in_its_dir(tmp_path):
 	from browser_use.utils import name_download
 
@@ -902,8 +968,7 @@ async def test_a_download_in_the_agents_second_tab_reports_its_progress(chrome_b
 	try:
 		assert browser.name
 		target = browser_mod._daemon_cdp(browser.name, 'Target.createTarget', url=link)['targetId']
-		session = browser_mod._daemon_cdp(browser.name, 'Target.attachToTarget', targetId=target, flatten=True)['sessionId']
-		browser_mod._daemon_request(browser.name, {'meta': 'set_session', 'session_id': session, 'target_id': target})
+		assert 'error' not in browser_mod._daemon_request(browser.name, {'meta': 'switch_tab', 'target_id': target})
 		await asyncio.sleep(1)  # as new_tab() then wait_for_load()
 		browser_mod._daemon_cdp(browser.name, 'Runtime.evaluate', expression='document.getElementById("a").click()')
 		events, deadline = [], time.monotonic() + 10

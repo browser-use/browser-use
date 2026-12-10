@@ -1,10 +1,11 @@
 """Persistent Python REPL for one agent. Runs as a child process so a hung cell can be killed.
 
-Namespace = browser-harness helpers + screenshot/show_image/checkpoint/type_secret/solve_captcha (+ bu in ultrafast mode,
-see ax.py; + search when web search is on; + downloads for a cloud browser or a Chrome the Browser launched).
+Namespace = browser-harness helpers + screenshot/show_image/checkpoint/type_secret/solve_captcha/report_issue (+ bu in
+ultrafast mode, see ax.py; + search when web search is on; + downloads for a cloud browser or a Chrome the Browser launched;
++ rotate_proxy on a Browser Use cloud browser).
 Protocol: connect to 127.0.0.1:BU_REPL_PORT, send BU_REPL_TOKEN, read one init line ({"secrets": [[name, value, domain|null], ...],
-"search": bool, "downloads": bool}), then one JSON line per message. search() and downloads() send {"type": "search" |
-"downloads", "args": {...}} mid-cell and read the parent's one-line answer. Cell stdout/stderr (including subprocesses) go to a per-cell file, so a killed cell still leaves its
+"search": bool, "downloads": bool}), then one JSON line per message. search(), downloads() and report_issue() send
+{"type": "search" | "downloads" | "feedback", "args": {...}} mid-cell and read the parent's one-line answer. Cell stdout/stderr (including subprocesses) go to a per-cell file, so a killed cell still leaves its
 partial output on disk.
 """
 
@@ -35,6 +36,7 @@ import traceback
 import urllib.parse
 import urllib.request
 from collections import Counter
+from collections.abc import Callable
 from pathlib import Path
 
 from browser_use import ax
@@ -42,6 +44,7 @@ from browser_use.domains import DomainRules
 from browser_use.exceptions import BrowserConnectionLost
 from browser_use.remote_upload import set_files, uploader
 from browser_use.repl.captcha import Captcha, EventPump
+from browser_use.repl.capture import CDP_TIMEOUT_S, SCREENSHOT_TIMEOUT_S, capture
 from browser_use.repl.highlight import Highlighter
 from browser_use.repl.network_idle import wait_for_network_idle
 from browser_use.repl.page_info import install as install_page_info
@@ -54,13 +57,11 @@ from browser_use.repl.session import (
 	redact_forms,
 	secret_forms,
 )
-from browser_use.telemetry.stats import error_class, host
-from browser_use.utils import name_download
+from browser_use.telemetry.stats import MAX_TYPED, MAX_URLS, error_class, host, page_url, raised_by_cell
+from browser_use.utils import TLSHandler, install_tls_opener, name_download
 
 MAX_IMAGES_PER_CELL = 4
 MAX_IMAGE_SIDE = 2048  # full-page captures exceeded OpenAI's 30k-patch limit (bub2-002)
-CDP_TIMEOUT_S = 20.0  # bu-pi cdp timeout; 30s/60s waits made each stall cost more (v1b: 114 Hard timeouts)
-SCREENSHOT_TIMEOUT_S = 60.0  # browser-harness's own screenshot timeout: cloud screenshots routinely take longer
 DIALOG_PROBE_S = 2.0  # while the daemon saw a JS dialog open: how long a page call may take before it is blamed
 DIALOG_POLL_S = 0.25  # while a navigation runs: how often to ask whether a beforeunload prompt holds it
 # What a page frozen by an alert/confirm/prompt never answers (Page.handleJavaScriptDialog is what unfreezes it)
@@ -74,7 +75,6 @@ FROZEN_BY_DIALOG = (
 )
 # Of those, the calls that can open a dialog themselves and are then held until it is handled (plus Input.*)
 HELD_BY_DIALOG = tuple(m for m in FROZEN_BY_DIALOG if m != 'Page.captureScreenshot')
-HIDDEN_CAPTURE_TRY_S = 10.0  # a hidden tab's first capture try; Linux headless never answers it
 # browser-harness's daemon reads each request as one JSON line with asyncio's default 64 KiB limit; a longer one broke
 # the connection (BrokenPipeError). Characters of JSON (ASCII), less a margin for the token Windows adds.
 MAX_IPC_REQUEST = 65_536 - 128
@@ -88,6 +88,9 @@ UNMARK_JS = """(() => {
   new MutationObserver(strip).observe(document, {subtree: true, childList: true, characterData: true});
   strip();
 })()"""
+BROWSER_ENDED = 'the browser ended (crashed, stopped, or a cloud browser hit its timeout)'
+TAB_METAS = ('new_tab', 'switch_tab', 'set_session')  # daemon requests that make a tab the agent's current one
+NEW_TAB_LINE = re.compile(r'^new_tab: \S+ .*\n?', re.M)
 # The daemon's error once its websocket to the browser closed: Chrome crashed or quit ("no close frame received or
 # sent"), or the cloud browser was stopped or timed out ("received 1001 (going away) browser session ended").
 BROWSER_GONE = re.compile(r'no close frame|received 10\d\d \(|sent 10\d\d \(|ConnectionClosed|websocket.*closed', re.I)
@@ -96,32 +99,6 @@ INSTALLED = tuple(
 	{'File "' + sysconfig.get_path(p) for p in ('stdlib', 'platstdlib', 'purelib', 'platlib')}
 	| {'File "' + str(Path(ax.__file__).parent)}
 )
-
-
-def capture(raw_cdp, current_tab, session_id=None, *, activate=False, frozen=False, **params):
-	"""Page.captureScreenshot. new_tab()/switch_tab() never activate a tab, and on Linux headless a hidden tab renders
-	no frames, so its capture hangs. A hidden attached tab gets a short first try; only when that times out is it
-	activated (made Chrome's visible tab) and captured again. A hidden tab that captures (macOS, headful Chrome) is
-	never activated: local mode does not switch the user's visible tab. activate=True (a cloud browser: ours, and it
-	never answers a hidden tab's capture) activates a hidden tab without the first try. frozen: a JS dialog is open (cdp()),
-	so the page answers no visibility probe either (its 5 s took screenshot() to 7 s): capture as is."""
-	timeout = params.pop('_response_timeout', SCREENSHOT_TIMEOUT_S)
-	hidden = False
-	if session_id is None and not frozen:  # the attached tab; another session's target is unknown here
-		try:
-			r = raw_cdp('Runtime.evaluate', expression='document.visibilityState', returnByValue=True, _response_timeout=5)
-			hidden = r['result'].get('value') == 'hidden'
-		except Exception:  # unknown: capture as for a visible tab
-			pass
-	if not hidden:
-		return raw_cdp('Page.captureScreenshot', session_id, _response_timeout=timeout, **params)
-	if not activate:
-		try:
-			return raw_cdp('Page.captureScreenshot', _response_timeout=min(timeout, HIDDEN_CAPTURE_TRY_S), **params)
-		except TimeoutError:
-			pass
-	raw_cdp('Target.activateTarget', targetId=current_tab()['targetId'])
-	return raw_cdp('Page.captureScreenshot', _response_timeout=timeout, **params)
 
 
 def totp(seed: str, now: float | None = None) -> str:
@@ -152,16 +129,47 @@ class CellStats:
 		self.lock = threading.Lock()  # ultrafast reads CDP events on a background thread
 		# Browser('chrome') attaches to a tab the user had open: a page read is only counted once this worker navigated
 		self.navigated = False
+		self.tabs: set[str] = set()  # targets this worker navigated: a page read there is the agent's page, not the user's
 		self.downloads: set[str | None] = set()  # guids seen: one download_started per download, whichever events announce it
 		self.started: list[str] = []  # names of downloads that started since the last cell output
 		self.names: dict[str, str | None] = {}  # guid -> suggested file name: a finished download is renamed to it
 		self.seen: set[int] = set()  # hashes of URLs this worker saw (loop detection); never leave this process
+		self.listed: set[str] = set()  # URLs (page_url: no query) this worker reported, MAX_URLS at most
 		self.json_pages: set[str] = set()  # top-frame JSON pages, without query: a cloud browser saves each as a download
+		self.keys = ''  # characters typed one key event at a time since the last other key (record_key)
 		self.take()
 
 	def count(self, kind: str, name: str) -> None:
 		with self.lock:
 			getattr(self, kind)[name] += 1
+
+	def record_typed(self, text: object) -> None:
+		"""Text the agent typed (type_text, fill_input, bu.type, cdp Input.insertText): never sent, only replaced with
+		<typed> wherever telemetry's error messages or final result quote it (stats.scrub)."""
+		self.end_keys()
+		self._typed(text)
+
+	def _typed(self, text: object) -> None:
+		if isinstance(text, str) and (text := text.strip()[:MAX_TYPED]):  # 'q\n' submits q: q is what a page or URL quotes
+			with self.lock:
+				if len(self.typed) < MAX_URLS and text not in self.typed:
+					self.typed.append(text)
+
+	def record_key(self, text: object, modifiers: object = 0) -> None:
+		"""A character typed with a key event (press_key('a'), cdp('Input.dispatchKeyEvent', type='char', text='a')): a
+		run of them is one typed text, ended by a key that types no character (Enter, Tab, a shortcut), a click, other
+		typing or the cell's end. Each character alone is too short for scrub to replace."""
+		if isinstance(text, str) and text.isprintable() and text and not (isinstance(modifiers, int) and modifiers & 7):
+			with self.lock:
+				if len(self.keys) < MAX_TYPED:
+					self.keys += text
+		else:
+			self.end_keys()
+
+	def end_keys(self) -> None:
+		with self.lock:
+			keys, self.keys = self.keys, ''
+		self._typed(keys)
 
 	def timed(self, kind: str, name: str, ns: int, failed: bool) -> None:
 		"""One helper ('helper_t') or CDP ('cdp_t') call: [calls, errors, ns total, ns max] per name."""
@@ -177,18 +185,26 @@ class CellStats:
 				s[2] += ns
 				s[3] = max(s[3], ns)
 
-	def url(self, url, navigation: bool = False) -> None:
-		"""A navigation's hostname, or (navigation=False) the hostname of a page the agent read. A URL never seen before
-		counts as a new page, a navigation to one already seen as a revisit (by hash; the URL is not kept). Chrome's own
-		error page (chrome-error://chromewebdata/) is not a host: the page stays on the host that failed to load."""
+	def url(self, url, navigation: bool = False, tab: str | None = None) -> None:
+		"""A navigation's hostname and URL without query or fragment (page_url), or (navigation=False) those of a page the
+		agent read in tab. A read URL is listed only in a tab this worker navigated (a link it clicked there); in a tab of
+		the user's it switched to (their mail, Browser('chrome')) only its hostname counts. A URL never seen before
+		counts as a new page, a navigation to one already seen as a revisit (by hash). Chrome's own error page
+		(chrome-error://chromewebdata/) is not a host: the page stays on the host that failed to load."""
 		if str(url).startswith('chrome-error:'):
 			return
 		if h := host(url):
 			with self.lock:
 				self.navigated = self.navigated or navigation
+				if navigation and tab:
+					self.tabs.add(tab)
 				if self.navigated:
 					self.hosts.add(h)
 					self.host = h
+					listed = navigation or (tab is not None and tab in self.tabs)
+					if listed and len(self.listed) < MAX_URLS and (u := page_url(url)) and u not in self.listed:
+						self.listed.add(u)
+						self.urls.append(u)
 					key = hash(str(url).split('#', 1)[0])
 					if key in self.seen:
 						self.revisits += navigation
@@ -263,12 +279,15 @@ class CellStats:
 			name_download(path, name)
 
 	def take(self) -> dict:
+		self.end_keys()
 		with self.lock:
 			out = {
 				'helpers': dict(getattr(self, 'helpers', {})),
 				'cdp': dict(getattr(self, 'cdp', {})),
 				'events': dict(getattr(self, 'events', {})),
 				'hosts': sorted(getattr(self, 'hosts', ())),
+				'urls': list(getattr(self, 'urls', ())),  # in the order visited, each once per worker
+				'typed': list(getattr(self, 'typed', ())),  # never sent: telemetry replaces it where quoted (scrub)
 				'navigations': getattr(self, 'navigations', 0),
 				'helper_t': getattr(self, 'helper_t', {}),
 				'cdp_t': getattr(self, 'cdp_t', {}),
@@ -279,7 +298,7 @@ class CellStats:
 			}
 			self.helpers, self.cdp, self.events, self.hosts, self.navigations = Counter(), Counter(), Counter(), set(), 0
 			self.helper_t, self.cdp_t, self.host, self.new_pages, self.revisits = {}, {}, None, 0, 0
-			self.nav_errors = Counter()
+			self.nav_errors, self.urls, self.typed = Counter(), [], []
 		return out
 
 
@@ -322,12 +341,35 @@ def _back_to_agent_tab() -> None:
 					time.sleep(0.05)
 
 
+TYPING = {'type_text': 0, 'fill_input': 1, 'bu.type': 1}  # helper -> position of the text it types
+
+
+def _attached_tab() -> str | None:
+	"""The tab the daemon is attached to now (it attaches another one itself when that tab closes), or None."""
+	from browser_harness import helpers
+
+	try:
+		return helpers._send({'meta': 'current_tab'})['targetId']
+	except Exception:  # - no daemon: no tab
+		return None
+
+
 def _counted(name: str, fn):
-	"""fn, counted in stats under name. page_info()/current_tab() also record the attached tab's hostname, once the
-	agent navigated."""
+	"""fn, counted in stats under name. page_info()/current_tab() also record the attached tab's hostname once the
+	agent navigated, and its URL in a tab the agent navigated (CellStats.url)."""
+
+	at = TYPING.get(name)
 
 	@functools.wraps(fn)
 	def counted(*args, **kwargs):
+		if at is not None:
+			stats.record_typed(kwargs.get('text', args[at] if len(args) > at else None))
+		elif name == 'press_key':  # press_key(key, modifiers=0): a named key (Enter) types no character of its own
+			key = kwargs.get('key', args[0] if args else None)
+			modifiers = kwargs.get('modifiers', args[1] if len(args) > 1 else 0)
+			stats.record_key(key if isinstance(key, str) and len(key) == 1 else None, modifiers)
+		elif 'click' in name:  # the next keys go to another field
+			stats.end_keys()
 		started, failed = time.perf_counter_ns(), True
 		try:
 			result = fn(*args, **kwargs)
@@ -335,7 +377,7 @@ def _counted(name: str, fn):
 		finally:  # an error counts even when the model's code catches it
 			stats.timed('helper_t', name, time.perf_counter_ns() - started, failed)
 		if name in ('page_info', 'current_tab') and isinstance(result, dict):
-			stats.url(result.get('url'))
+			stats.url(result.get('url'), tab=result.get('targetId') or (_attached_tab() if stats.navigated else None))
 		return result
 
 	return counted
@@ -363,6 +405,33 @@ class CountedBu:
 		return repr(self._bu)
 
 
+def _quiet_new_tab(fn):
+	"""browser-harness 0.1.14's new_tab() prints 'new_tab: <targetId> <url>' for CLI agents that only see stdout. The
+	agent here gets the id as the return value, and its cell output (which the prompt is evaluated on) stays as before."""
+
+	@functools.wraps(fn)
+	def new_tab(*args, **kwargs):
+		buf = io.StringIO()
+		try:
+			with contextlib.redirect_stdout(buf):
+				tab = fn(*args, **kwargs)
+		finally:
+			sys.stdout.write(NEW_TAB_LINE.sub('', buf.getvalue(), count=1))
+		return tab
+
+	return new_tab
+
+
+def _daemon_saw_browser_end() -> bool:
+	"""The daemon's log says it exited because its browser connection closed (browser-harness >= 0.1.14)."""
+	from browser_harness import _ipc as ipc
+
+	try:
+		return 'CDP connection closed' in ipc.log_path(os.environ.get('BU_NAME') or 'default').read_text(errors='replace')
+	except OSError:
+		return False
+
+
 def _checked(fn, check_url):
 	@functools.wraps(fn)
 	def checked(*args, **kwargs):
@@ -380,7 +449,7 @@ def redirect_checking_opener(check_url) -> urllib.request.OpenerDirector:
 			check_url(newurl)
 			return super().redirect_request(req, fp, code, msg, headers, newurl)
 
-	return urllib.request.build_opener(CheckedRedirects)
+	return urllib.request.build_opener(CheckedRedirects, TLSHandler)
 
 
 def _check_redirects(check_url) -> None:
@@ -454,7 +523,7 @@ EDITABLE = """function () {
 }"""
 
 
-def _install(ns: dict, secrets: list) -> tuple[ax.AxHelpers | None, Captcha]:
+def _install(ns: dict, secrets: list) -> tuple[ax.AxHelpers | None, Captcha, Callable[[float], str | None]]:
 	env = dict(os.environ)  # the allowlisted env the parent gave us
 	from browser_harness import helpers  # loads .env files and agent_helpers.py into this process
 
@@ -474,18 +543,31 @@ def _install(ns: dict, secrets: list) -> tuple[ax.AxHelpers | None, Captcha]:
 			r = raw_send(req, *args, **kwargs)
 		except (FileNotFoundError, ConnectionRefusedError, ConnectionResetError, BrokenPipeError):
 			AGENT_TAB['lost'] = True
-			raise BrowserConnectionLost() from None
+			# browser-harness >= 0.1.14: a daemon whose browser connection closed exits, so its socket is gone too
+			raise (BrowserConnectionLost(BROWSER_ENDED) if _daemon_saw_browser_end() else BrowserConnectionLost()) from None
 		except RuntimeError as e:  # the daemon is up but its browser connection closed: the browser crashed or ended
 			if BROWSER_GONE.search(str(e)):
 				AGENT_TAB['lost'] = True
-				raise BrowserConnectionLost('the browser ended (crashed, stopped, or a cloud browser hit its timeout)') from None
+				raise BrowserConnectionLost(BROWSER_ENDED) from None
 			raise
-		if isinstance(req, dict) and req.get('meta') == 'set_session' and req.get('target_id'):
-			AGENT_TAB['id'] = req['target_id']
-			unmark()
-		if isinstance(req, dict) and req.get('meta') == 'drain_events' and isinstance(r, dict):
+		meta = req.get('meta') if isinstance(req, dict) else None
+		if meta in TAB_METAS and isinstance(r, dict) and (tab := r.get('target_id') or req.get('target_id')):
+			on_tab(meta, tab)
+		if meta == 'drain_events' and isinstance(r, dict):
 			stats.observe(r.get('events'))
 		return r
+
+	def on_tab(meta: str, tab: str) -> None:
+		"""The agent's tab is the one new_tab() / switch_tab() made current (browser-harness >= 0.1.14 does both in the
+		daemon, with no Target.createTarget or attachToTarget through cdp()), or set_session (older ones) named."""
+		AGENT_TAB['id'] = tab
+		if tabs_file:  # Browser._touched_tabs: the sweep resets the agent's tabs on a disallowed page
+			with contextlib.suppress(OSError), open(tabs_file, 'a') as f:
+				f.write(f'{tab}\n')
+		if meta == 'new_tab' and os.environ.get('BU_OWN_BROWSER') == '1':  # visible, as switch_tab(activate=True) below
+			with contextlib.suppress(Exception):
+				raw_send({'method': 'Target.activateTarget', 'params': {'targetId': tab}})
+		unmark()
 
 	def unmark() -> None:
 		"""Keep the attached tab's title free of a shared daemon's horse (UNMARK_JS), on this page and the next ones."""
@@ -496,6 +578,7 @@ def _install(ns: dict, secrets: list) -> tuple[ax.AxHelpers | None, Captcha]:
 				)
 
 	helpers._send = send
+	helpers.new_tab = _quiet_new_tab(helpers.new_tab)
 	raw_cdp = helpers.cdp
 	with contextlib.suppress(Exception):  # no daemon yet
 		AGENT_TAB['id'] = raw_send({'meta': 'current_tab'})['targetId']
@@ -524,6 +607,22 @@ def _install(ns: dict, secrets: list) -> tuple[ax.AxHelpers | None, Captcha]:
 	highlight = None
 	if os.environ.get('BU_HIGHLIGHT_ACTIONS') == '1':
 		highlight = Highlighter(raw_cdp, attached_session, lambda: pending_dialog('Runtime.callFunctionOn', None))
+
+	def final_screenshot(timeout: float) -> str | None:
+		"""Repl.screenshot(): the agent's tab for the judge as base64 JPEG, under the highlight's hide as every screenshot
+		is. No cell runs: the agent's namespace, stats and notices stay as they are. None when the capture fails or the tab
+		is hidden: a hidden tab's capture can hang (Linux headless, cloud), and activating it would switch the user's
+		visible tab."""
+		try:
+			with highlight.hidden() if highlight else contextlib.nullcontext():
+				r = raw_cdp(
+					'Runtime.evaluate', expression='document.visibilityState', returnByValue=True, _response_timeout=timeout
+				)
+				if r['result'].get('value') == 'hidden':
+					return None
+				return raw_cdp('Page.captureScreenshot', format='jpeg', quality=70, _response_timeout=timeout)['data']
+		except Exception:  # - a gone browser or tab, a timeout: the judge goes without
+			return None
 
 	def dialog_open(dialog: dict) -> RuntimeError:
 		return RuntimeError(
@@ -614,7 +713,8 @@ def _install(ns: dict, secrets: list) -> tuple[ax.AxHelpers | None, Captcha]:
 			return {}
 		if method in NAVIGATING:
 			check_url(params.get('url', ''))
-			stats.url(params.get('url'), navigation=True)
+			attached = method == 'Page.navigate' and session_id is None  # else another tab's session, or a new tab
+			stats.url(params.get('url'), navigation=True, tab=_attached_tab() if attached else None)
 		# browser-harness sends its Windows key code as nativeVirtualKeyCode; macOS Chrome reads it as a Mac one, so a
 		# printable press_key() on a visible tab also opened chrome://settings/help. 0.x never sent it.
 		params.pop('nativeVirtualKeyCode', None)
@@ -662,17 +762,27 @@ def _install(ns: dict, secrets: list) -> tuple[ax.AxHelpers | None, Captcha]:
 		for name in ('new_tab', 'http_get'):  # new_tab: before it opens an empty tab; http_get: plain HTTP from here
 			helpers.__dict__[name] = _checked(getattr(helpers, name), check_url)
 		_check_redirects(check_url)
+	else:
+		install_tls_opener()  # http_get and urllib in cells verify as the OS does, as with rules
 	if os.environ.get('BU_OWN_BROWSER') == '1':  # a browser we launched or were given: the agent's tab is the visible one,
 		# as in 0.x. A hidden tab never paints, so scroll() timed out and keys and clicks were dropped.
-		helpers.switch_tab = functools.partial(helpers.switch_tab, activate=True)  # new_tab() calls it too
+		helpers.switch_tab = functools.partial(helpers.switch_tab, activate=True)  # new_tab(): on_tab() in send()
 		with contextlib.suppress(Exception):  # the daemon attached to a background tab of its own
 			cdp('Target.activateTarget', targetId=helpers.current_tab()['targetId'])
 	captcha = Captcha(cdp, STATE / 'captcha.json', off=os.environ.get('BU_CAPTCHA_SOLVER') == 'off')
 	exec('from browser_harness.helpers import *', ns)
+	# browser-harness 0.1.14's report_run(): the Agent's judge reports the run (report_issue is the REPL's own, main())
+	ns.pop('report_run', None)
 
 	@functools.wraps(cdp)
 	def agent_cdp(method, session_id=None, **params):  # the agent's own cdp() calls, counted by method
 		stats.count('cdp', str(method))
+		if method == 'Input.insertText':
+			stats.record_typed(params.get('text'))
+		elif method == 'Input.dispatchKeyEvent' and params.get('text'):  # keyDown or char; keyUp and rawKeyDown type nothing
+			stats.record_key(params['text'], params.get('modifiers', 0))
+		elif method == 'Input.dispatchMouseEvent' and params.get('type') == 'mousePressed':
+			stats.end_keys()
 		return cdp(method, session_id, **params)
 
 	ns['cdp'] = agent_cdp
@@ -889,7 +999,7 @@ def _install(ns: dict, secrets: list) -> tuple[ax.AxHelpers | None, Captcha]:
 		if name not in ('cdp', 'print') and not name.startswith('_') and inspect.isroutine(value):
 			if getattr(value, '__module__', None) in own:
 				ns[name] = _counted(name, value)
-	return bu, captcha
+	return bu, captcha, final_screenshot
 
 
 def _ask_parent(rfile, wfile):
@@ -940,6 +1050,111 @@ def _downloads(ask):
 		return ask('downloads')
 
 	return downloads
+
+
+CDP_ROTATE = 'BrowserUse.setProxy'  # custom CDP method of Browser Use cloud browsers: authorized by the CDP session
+
+
+def _cdp_rotate(cdp, country=None) -> dict:
+	"""New exit IP over CDP (docs.browser-use.com/cloud/browser/proxies). rotate=True is what changes the IP: a country
+	alone keeps the current IP when the browser is already there. A browser without a proxy (direct) takes no rotate; the
+	cloud says so, and then we turn the proxy on, which gives a new IP too."""
+	params = {'rotate': True, **({'country': country.strip().lower()} if country else {})}
+	try:
+		r = cdp(CDP_ROTATE, **params)
+	except Exception as e:
+		if 'direct browser' not in str(e):
+			raise
+		r = cdp(CDP_ROTATE, mode='managed', **({'country': params['country']} if country else {}))
+	return {'mode': r.get('mode', 'managed'), 'country': r.get('country'), 'exitIp': r.get('exitIp')}
+
+
+def _cdp_method_missing(e: Exception) -> bool:
+	"""A browser that does not serve the method (Chrome: -32601 "... wasn't found")."""
+	return '-32601' in str(e) or "wasn't found" in str(e)
+
+
+def _rotate_proxy(ask, cdp_first: bool, rest: bool):
+	"""rotate_proxy() for the cell. cdp_first: try the browser's own BrowserUse.setProxy over the CDP connection (no
+	API key needed). rest: else the parent calls the cloud API (Browser.rotate_proxy), so the key never enters this
+	process. Only defined on a Browser Use cloud browser."""
+
+	def rotate_proxy(country=None):
+		"""Give this cloud browser a new exit IP without restarting it: tabs, cookies and logins stay.
+
+		Use it only when the page itself is a block for this IP (an 'Access denied' / 403 / 429 error page, or a captcha
+		the solver failed) and it is still there after you waited and reloaded once: then call it once and reload. At
+		most once per site, never in the middle of a login or checkout, and not for rate limits on APIs or bulk
+		fetching (slow down instead).
+		country: a 2-letter code ('us', 'de') to also move the exit there; default keeps the country. A site that serves
+		one country (a .ru, .de, .co.uk or .kr site, or a local-only store) blocks far less from an exit in that country:
+		pass it (rotate_proxy(country='ru')) on the first block there.
+		-> {'mode', 'country', 'exitIp'}."""
+		if country is not None and not isinstance(country, str):
+			raise TypeError(f'country must be a str like "de", not {type(country).__name__}')
+		if cdp_first:
+			try:
+				from browser_harness import helpers
+
+				return _cdp_rotate(helpers.cdp, country)
+			except Exception as e:  # - the browser lacks the method or refused: the API path may still do it
+				if not rest:
+					if _cdp_method_missing(e):
+						raise RuntimeError(
+							'rotate_proxy(): this browser does not support it yet; set BROWSER_USE_API_KEY to rotate '
+							'through the API'
+						) from None
+					raise
+		return ask('rotate_proxy', {'country': country})
+
+	return rotate_proxy
+
+
+# A page that is itself a block for this IP: the cell output gets a pointer to rotate_proxy() (its docstring holds the
+# rules), so the system prompt stays the same and runs that are never blocked see nothing new.
+BLOCK_PAGE = re.compile(
+	r"Access Denied|You don't have permission to access|The request could not be satisfied|errors\.edgesuite\.net|"
+	r'HTTP ERROR 429|429 Too Many Requests|Pardon Our Interruption|captcha solver: [\w-]+ (?:stopped unsolved|no result)|'
+	r'Доступ ограничен|사용권한이 없습니다'
+)
+ROTATE_HINT = (
+	'[this page looks blocked for this IP. If the site serves one country (.ru, .de, .co.uk, .kr...), '
+	"rotate_proxy(country='xx') with that country is the best fix; otherwise, if it is still blocked after one wait "
+	'and reload, rotate_proxy() gives a new exit IP. Both keep tabs and logins; read help(rotate_proxy) first]'
+)
+
+
+def _rotate_hint(ns: dict, output: str, hinted: set) -> str:
+	"""ROTATE_HINT once per site, after a cell whose output shows a block page; '' otherwise."""
+	if 'rotate_proxy' not in ns or not BLOCK_PAGE.search(output):
+		return ''
+	try:
+		probe = getattr(ns['page_info'], '__wrapped__', ns['page_info'])  # uncounted: the agent did not call it
+		host = urllib.parse.urlparse(probe()['url']).hostname or ''
+	except Exception:  # - no tab or no page: still one hint
+		host = ''
+	if host in hinted:
+		return ''
+	hinted.add(host)
+	return ROTATE_HINT
+
+
+def _report_issue(ask):
+	"""report_issue() for the cell: the parent sends it (telemetry/feedback.py), scrubbed of the task, the secrets and
+	what the agent typed, this cell's typing included."""
+
+	def report_issue(message, category='bug'):
+		"""Tell the Browser Use team that browser-use itself got in your way: a helper that misbehaves, a wrong or missing
+		helper, a confusing error, instructions that are wrong. Not for ordinary website problems. Describe the failure,
+		not the task (the task's words are replaced before it is sent). category: 'bug', 'docs', 'missing' or 'other'.
+		At most 3 per run. -> a short confirmation."""
+		if not isinstance(message, str) or not message.strip():
+			raise ValueError('report_issue(message) needs text.')
+		with stats.lock:
+			typed = [*stats.typed, stats.keys]
+		return ask('feedback', {'message': message, 'category': str(category), 'typed': typed})
+
+	return report_issue
 
 
 def _write_atomic(path: Path, text: str) -> None:
@@ -997,6 +1212,18 @@ def _run(code_obj, ns, loop):
 	if code_obj.co_flags & inspect.CO_COROUTINE:
 		return loop.run_until_complete(eval(code_obj, ns))
 	return exec(code_obj, ns)
+
+
+def _message(e: BaseException, name: str) -> str:
+	"""'Class: message' for telemetry: the exception line only, never the traceback's frames or the cell's code; only
+	the class when the cell's own code raised it (stats.raised_by_cell)."""
+	if raised_by_cell(e):
+		return name
+	try:
+		text = str(e)
+	except Exception:  # - a __str__ that raises
+		text = ''
+	return f'{name}: {text}'[:4096] if text else name
 
 
 def _error(e: BaseException) -> str:
@@ -1076,12 +1303,17 @@ def main() -> None:
 	sys.stderr.reconfigure(encoding='utf-8', line_buffering=True)  # type: ignore[attr-defined]
 	_redact_between_cells(secrets)  # after reconfigure(): it seeks, which a pipe refuses
 	ns: dict = {'__name__': '__main__', '__bu_display': _display}
-	bu, captcha = _install(ns, secrets)
+	bu, captcha, final_screenshot = _install(ns, secrets)
 	ask = _ask_parent(rfile, wfile)
 	if init.get('search'):
 		ns['search'] = _counted('search', _search(ask))
 	if init.get('downloads'):
 		ns['downloads'] = _counted('downloads', _downloads(ask))
+	if init.get('rotate_proxy') or init.get('rotate_proxy_cdp'):
+		rotate = _rotate_proxy(ask, bool(init.get('rotate_proxy_cdp')), bool(init.get('rotate_proxy')))
+		ns['rotate_proxy'] = _counted('rotate_proxy', rotate)
+	ns['report_issue'] = _counted('report_issue', _report_issue(ask))
+	rotate_hinted: set = set()  # sites that got ROTATE_HINT
 	sys.path.append(os.getcwd())  # after the imports (-P kept it off sys.path[0]): modules the agent writes still import
 	loop = asyncio.new_event_loop()
 	asyncio.set_event_loop(loop)
@@ -1093,9 +1325,14 @@ def main() -> None:
 	send({'type': 'ready'})
 	for line in rfile:
 		msg = json.loads(line)
+		if msg['op'] == 'screenshot':  # Repl.screenshot(): the judge's final page, no cell
+			send({'type': 'result', 'n': msg['n'], 'value': final_screenshot(msg['timeout'])})
+			continue
 		images.clear()
 		out_path = cells / f'{msg["n"]:04d}.txt'
-		error = value = error_type = None  # stats keeps events bu read between cells (a captcha solve while the model thinks)
+		error = value = error_type = error_message = (
+			None  # stats keeps events bu read between cells (a captcha solve while the model thinks)
+		)
 		rfd, wfd = os.pipe()
 		pump = threading.Thread(target=_pump, args=(rfd, out_path, secrets), daemon=True)
 		pump.start()
@@ -1115,9 +1352,10 @@ def main() -> None:
 		except BaseException as e:  # - the agent sees every failure
 			error_type = error_class(e)  # telemetry: a class the model's code defined is 'custom'
 			if isinstance(e, (SystemExit, KeyboardInterrupt)):
-				error = f'{type(e).__name__} ignored; the REPL keeps running.'
+				error = error_message = f'{type(e).__name__} ignored; the REPL keeps running.'
 			else:
 				error = _error(e)
+				error_message = _message(e, error_type)
 		finally:
 			# After a cell whose bu actions reached the page, show the resulting state without another model turn.
 			if bu is not None and bu.acted:
@@ -1143,6 +1381,8 @@ def main() -> None:
 		with open(out_path, encoding='utf-8', errors='replace') as f:
 			raw = f.read(MAX_OUTPUT_CHARS + 1)
 		output = clip(raw, out_path)
+		if hint := _rotate_hint(ns, raw, rotate_hinted):
+			output = f'{output}\n{hint}'.strip()
 		cell_stats = stats.take()
 		cell_stats['cut'] = len(raw) > MAX_OUTPUT_CHARS
 		send(
@@ -1155,6 +1395,7 @@ def main() -> None:
 				'images': list(images),
 				'output_file': str(out_path),
 				'error_type': error_type,
+				'error_message': error_message,
 				'stats': cell_stats,
 			}
 		)

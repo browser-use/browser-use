@@ -16,6 +16,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
+from conftest import SERVER_BIND_WITHOUT_FQDN
 
 ROOT = Path(__file__).resolve().parents[2]
 FAKE_KEY = 'bu_' + 'f' * 40  # shaped like a real key, so the redaction rule would catch a leak
@@ -107,8 +108,14 @@ def _cli(*args: str, stdin: str | None = None) -> subprocess.CompletedProcess[st
 	env = os.environ.copy()
 	env['PYTHONPATH'] = os.pathsep.join(part for part in (str(ROOT), env.get('PYTHONPATH', '')) if part)
 	env.pop('BH_DEVICE_NAME', None)
+	# a desktop session: without one (SSH, a Linux server) `login` signs in with a device code (test_missing_key.py)
+	env.update(DISPLAY=':0')
+	for var in ('SSH_CONNECTION', 'SSH_TTY'):
+		env.pop(var, None)
+	# `python -m browser_use`, with conftest's HTTPServer bind that skips the 35 s macOS reverse lookup
+	run = SERVER_BIND_WITHOUT_FQDN + "import runpy; runpy.run_module('browser_use', run_name='__main__', alter_sys=True)"
 	return subprocess.run(
-		[sys.executable, '-m', 'browser_use', *args], cwd=ROOT, env=env, input=stdin, capture_output=True, text=True, timeout=60
+		[sys.executable, '-c', run, *args], cwd=ROOT, env=env, input=stdin, capture_output=True, text=True, timeout=60
 	)
 
 
@@ -184,7 +191,10 @@ def test_ctrl_c_during_device_login_cancels_without_a_traceback(store, auth_serv
 def test_ctrl_c_at_the_api_key_prompt_cancels_without_a_traceback(store, monkeypatch, capsys):
 	"""Ctrl-C at `login --api-key-stdin`'s hidden key prompt, or during its key check, printed a KeyboardInterrupt
 	traceback: only the approval wait was covered."""
-	from browser_use import cli
+	from browser_use import auth, cli
+
+	events = []
+	monkeypatch.setattr(auth, 'record_auth_event', lambda stage, **fields: events.append(stage))
 
 	for var in ('BH_CLIENT', 'BH_CLIENT_VERSION', 'BH_DEVICE_NAME'):
 		monkeypatch.delenv(var, raising=False)  # restored after the test; the command sets them
@@ -200,6 +210,7 @@ def test_ctrl_c_at_the_api_key_prompt_cancels_without_a_traceback(store, monkeyp
 	assert code == 130
 	assert capsys.readouterr().err.strip() == 'Login cancelled.'
 	assert not store.exists()
+	assert events == ['login_started', 'login_cancelled']
 
 
 def test_login_help_names_browser_use(store):
@@ -218,6 +229,118 @@ def test_missing_key_names_the_one_command(store):
 	result = _cli(stdin='start_remote_daemon("browser-use-tests-login")\n')
 	assert result.returncode == 1
 	assert 'Run `browser-use login`' in result.stderr and 'Traceback' not in result.stderr
+
+
+@pytest.mark.parametrize('automatic', [False, True])
+def test_login_records_success_after_the_key_is_stored(store, monkeypatch, auth_server, automatic):
+	from browser_use import auth, cli
+
+	server = auth_server(auto_approve=True)
+	events = []
+	monkeypatch.setattr(auth, 'record_auth_event', lambda stage, **fields: events.append((stage, store.exists(), fields)))
+	assert cli._run_login_command(['--no-open'], automatic=automatic) == 0
+	assert [(stage, exists) for stage, exists, fields in events] == [('login_started', False), ('login_succeeded', True)]
+	assert all(fields == {'method': 'browser', 'automatic': automatic} for stage, exists, fields in events)
+	assert len(server.tokens) == 1
+
+
+def test_interactive_missing_key_opens_login_and_reuses_the_saved_key(store, monkeypatch, auth_server, capsys):
+	from browser_harness import auth as harness_auth
+
+	from browser_use import auth
+	from browser_use.llm import ChatBrowserUse
+
+	server = auth_server(auto_approve=True)
+	opened, events = [], []
+	monkeypatch.setattr(auth, '_can_open_login', lambda: True)
+	monkeypatch.setattr(auth, '_login_attempted', False)
+	monkeypatch.setattr(auth, '_reported_key_sources', set())
+	monkeypatch.setattr(auth, 'record_auth_event', lambda stage, **fields: events.append(stage))
+	monkeypatch.setattr(harness_auth.webbrowser, 'open', lambda url: opened.append(url) or True)
+	assert ChatBrowserUse().pydantic_model().client.api_key == FAKE_KEY
+	assert ChatBrowserUse().pydantic_model().client.api_key == FAKE_KEY
+	assert len(opened) == len(server.starts) == 1
+	assert events == ['missing_key', 'login_started', 'login_succeeded', 'key_available']
+	output = capsys.readouterr()
+	assert output.out == '' and opened[0] in output.err and FAKE_KEY not in output.err
+
+
+@pytest.mark.parametrize(
+	'terminal, ci, setting, display, allowed',
+	[
+		(True, '', '', True, True),
+		(False, '', '', True, False),
+		(True, '1', '', True, False),
+		(True, '', 'false', True, False),
+		(True, '', '', False, False),
+	],
+)
+def test_automatic_login_requires_an_interactive_desktop(monkeypatch, terminal, ci, setting, display, allowed):
+	from browser_use import auth
+
+	monkeypatch.setattr(auth.sys, 'platform', 'linux')
+	monkeypatch.setattr(auth.sys.stdin, 'isatty', lambda: terminal)
+	for name in ('CI', 'GITHUB_ACTIONS', 'BROWSER_USE_AUTO_LOGIN', 'DISPLAY', 'WAYLAND_DISPLAY'):
+		monkeypatch.delenv(name, raising=False)
+	if ci:
+		monkeypatch.setenv('CI', ci)
+	if setting:
+		monkeypatch.setenv('BROWSER_USE_AUTO_LOGIN', setting)
+	if display:
+		monkeypatch.setenv('DISPLAY', ':1')
+		monkeypatch.setenv('XDG_CURRENT_DESKTOP', 'GNOME')
+		monkeypatch.setenv('XDG_SESSION_TYPE', 'x11')
+	assert auth._can_open_login() is allowed
+
+
+def test_virtual_display_alone_does_not_start_login(monkeypatch):
+	from browser_use import auth
+
+	monkeypatch.setattr(auth.sys, 'platform', 'linux')
+	monkeypatch.setattr(auth.sys.stdin, 'isatty', lambda: True)
+	for name in ('CI', 'GITHUB_ACTIONS', 'XDG_CURRENT_DESKTOP', 'XDG_SESSION_TYPE', 'BROWSER_USE_AUTO_LOGIN'):
+		monkeypatch.delenv(name, raising=False)
+	monkeypatch.setenv('DISPLAY', ':99')
+	assert not auth._can_open_login()
+
+
+def test_web_search_uses_the_same_login_flow_for_a_custom_model(store, monkeypatch, auth_server):
+	from conftest import script
+
+	from browser_use import Agent, Browser, auth
+
+	auth_server(auto_approve=True)
+	monkeypatch.setattr(auth, '_can_open_login', lambda: True)
+	monkeypatch.setattr(auth, '_login_attempted', False)
+	monkeypatch.setattr('browser_harness.auth.webbrowser.open', lambda url: True)
+	agent = Agent('Search the web', script()[0], browser=Browser('chromium'), web_search=True)
+	agent._build()
+	assert agent._search is not None
+	assert json.loads(store.read_text())['browser_use']['api_key'] == FAKE_KEY
+
+
+def test_failed_automatic_login_does_not_reopen_on_each_key_request(store, monkeypatch):
+	from browser_use import auth, cli
+	from browser_use.exceptions import MissingAPIKeyError
+
+	starts = []
+	monkeypatch.setattr(auth, '_can_open_login', lambda: True)
+	monkeypatch.setattr(auth, '_login_attempted', False)
+	monkeypatch.setattr(cli, '_run_login_command', lambda *args, **kwargs: starts.append(True) or 1)
+	for _ in range(2):
+		with pytest.raises(MissingAPIKeyError):
+			auth.browser_use_api_key(auto_login=True)
+	assert starts == [True] and not store.exists()
+
+
+def test_failed_login_records_failure_without_claiming_a_stored_key(store, monkeypatch):
+	from browser_use import auth, cli
+
+	events = []
+	monkeypatch.setenv('BROWSER_USE_CLOUD_API_URL', 'http://127.0.0.1:9')
+	monkeypatch.setattr(auth, 'record_auth_event', lambda stage, **fields: events.append(stage))
+	assert cli._run_login_command(['--no-open']) == 1
+	assert events == ['login_started', 'login_failed'] and not store.exists()
 
 
 def test_a_stored_key_goes_to_the_server_whatever_its_scopes_and_a_scope_403_asks_for_a_new_login(store, monkeypatch):
@@ -262,21 +385,21 @@ def test_mcp_browser_login_finishes_across_calls_and_never_returns_the_key(store
 	output = mcp._execute('start_remote_daemon("browser-use-tests-login")')[0]
 	assert cli_mcp.LOGIN_HINT in output
 
-	first = mcp._sign_in(force=False, wait=0.2)
+	first = mcp._sign_in(force=False, wait=0.2)[0]
 	assert 'Waiting for the user to approve' in first and 'call browser_login again' in first.lower()
 	assert opened == [f'{server.url}/device/authorize?state={server.starts[0]["state"]}'] and opened[0] in first
 	assert server.starts[0]['device_name'] == 'browser-use-mcp'
 
-	assert mcp._sign_in(force=False, wait=0.2) == first  # still pending: no second login is started
+	assert mcp._sign_in(force=False, wait=0.2)[0] == first  # still pending: no second login is started
 	assert len(server.starts) == 1
 
 	server.approve()
-	done = mcp._sign_in(force=False, wait=10)
+	done = mcp._sign_in(force=False, wait=10)[0]
 	assert done.startswith('Signed in to Browser Use Cloud')
 	assert json.loads(store.read_text())['browser_use']['api_key'] == FAKE_KEY
 	assert FAKE_KEY not in first + done
 
-	again = mcp._sign_in(force=False, wait=0.2)  # already signed in: no new login
+	again = mcp._sign_in(force=False, wait=0.2)[0]  # already signed in: no new login
 	assert again.startswith('Signed in') and str(store) in again and len(server.starts) == 1
 
 
@@ -286,11 +409,11 @@ def test_mcp_browser_login_reports_a_denied_approval(store, monkeypatch, auth_se
 	server = auth_server(auto_approve=False)
 	monkeypatch.setattr(cli_mcp, '_open_url', lambda url: False)
 	mcp = cli_mcp.CLIMCPServer()
-	pending = mcp._sign_in(force=False, wait=0.2)
+	pending = mcp._sign_in(force=False, wait=0.2)[0]
 	assert 'by opening this URL in a browser' in pending
 	start = server.starts[0]
 	urllib.request.urlopen(f'{start["redirect_uri"]}?error=access_denied&state={start["state"]}', timeout=10).read()
-	result = mcp._sign_in(force=False, wait=10)
+	result = mcp._sign_in(force=False, wait=10)[0]
 	assert result.startswith('Browser Use Cloud login failed: auth failed: access_denied')
 	assert not store.exists()
 
@@ -300,15 +423,15 @@ def test_mcp_browser_login_with_an_env_key(store, monkeypatch):
 
 	monkeypatch.setenv('BROWSER_USE_API_KEY', 'fake-env-key')
 	mcp = cli_mcp.CLIMCPServer()
-	assert 'key from BROWSER_USE_API_KEY' in mcp._sign_in(force=False, wait=0)
-	assert 'BROWSER_USE_API_KEY is set' in mcp._sign_in(force=True, wait=0)  # a new stored key would not be used
+	assert 'key from BROWSER_USE_API_KEY' in mcp._sign_in(force=False, wait=0)[0]
+	assert 'BROWSER_USE_API_KEY is set' in mcp._sign_in(force=True, wait=0)[0]  # a new stored key would not be used
 
 
 async def test_mcp_lists_browser_login():
 	from browser_use.mcp import cli_mcp
 
 	names = [tool.name for tool in cli_mcp.CLIMCPServer()._tool_definitions()]
-	assert names == ['browser_exec', 'browser_screenshot', 'browser_login']
+	assert names == ['browser_exec', 'browser_screenshot', 'browser_login', 'browser_feedback']
 
 
 def test_logout_prints_the_real_store_path_and_version_names_both_packages(store):
@@ -454,12 +577,81 @@ def test_a_callback_with_the_wrong_state_neither_completes_nor_aborts_the_login(
 	server = auth_server(auto_approve=False)
 	monkeypatch.setattr(cli_mcp, '_open_url', lambda url: True)
 	mcp = cli_mcp.CLIMCPServer()
-	assert 'Waiting for the user to approve' in mcp._sign_in(force=False, wait=0.2)
+	assert 'Waiting for the user to approve' in mcp._sign_in(force=False, wait=0.2)[0]
 	start = server.starts[0]
 	with pytest.raises(urllib.error.HTTPError) as raised:
 		urllib.request.urlopen(f'{start["redirect_uri"]}?code=stolen&state=wrong', timeout=10)
 	assert raised.value.code == 400 and b'login complete' not in raised.value.read()
 
 	server.approve()  # the real approval still finishes the same login
-	assert mcp._sign_in(force=False, wait=10).startswith('Signed in to Browser Use Cloud')
+	assert mcp._sign_in(force=False, wait=10)[0].startswith('Signed in to Browser Use Cloud')
 	assert json.loads(store.read_text())['browser_use']['api_key'] == FAKE_KEY
+
+
+def test_the_missing_key_error_puts_login_first_then_a_tagged_link_then_the_no_key_way(monkeypatch):
+	monkeypatch.setenv('ANONYMIZED_TELEMETRY', 'true')  # tagged only with telemetry on
+	from browser_use.exceptions import MissingAPIKeyError, missing_key_text
+	from browser_use.utils import get_browser_use_version
+
+	text = str(MissingAPIKeyError('The default model (bu-fast)', gate='default_model'))
+	lines = text.splitlines()
+	assert len(lines) <= 4 and lines[0].startswith('The default model (bu-fast) needs a Browser Use API key.')
+	assert text.index('browser-use login') < text.index('BROWSER_USE_API_KEY') < text.index('No key')
+	assert '--device-code' in lines[0]
+	url = f'https://cloud.browser-use.com/new-api-key?ref=bu-lib&gate=default_model&v={get_browser_use_version()}'
+	assert url in text and "Browser('chromium')" in lines[-1]
+	web = str(MissingAPIKeyError('Agent(web_search=True)', gate='web_search'))
+	assert 'ChatOpenAI' not in web and 'web_search off' in web  # they already run their own model and browser
+
+	notebook = missing_key_text('Browser()', 'cloud_browser', notebook=True).splitlines()
+	assert notebook[0].startswith('Run `import browser_use; browser_use.login()` in a cell') and len(notebook) <= 4
+
+
+async def test_the_cloud_browser_uses_the_key_the_gateway_model_was_given(store, monkeypatch, tmp_path):
+	"""ChatBrowserUse(api_key=...) with the default Browser() and no env or stored key: the browser asked for a key the
+	user had already passed."""
+	import io
+	import urllib.error
+
+	from browser_use import Agent, ChatBrowserUse
+	from browser_use.browser import browser as browser_mod
+
+	sent: list[str | None] = []
+
+	def refuse(req, timeout=None):
+		sent.append(req.get_header('X-browser-use-api-key'))
+		raise urllib.error.HTTPError(req.full_url, 402, 'Payment Required', {}, io.BytesIO(b'{"detail": "no credits"}'))  # type: ignore[arg-type]
+
+	monkeypatch.setattr(browser_mod, 'urlopen_keyed', refuse)
+	agent = Agent('t', ChatBrowserUse(api_key=FAKE_KEY), workspace=tmp_path)
+	agent._build()
+	with pytest.raises(RuntimeError, match='HTTP 402'):  # past the key check: the create call carried the model's key
+		await agent.browser.start()
+	assert sent == [FAKE_KEY]
+
+
+def test_a_cloud_browser_is_stopped_with_the_key_it_was_created_with(store, monkeypatch, tmp_path):
+	"""keep_alive Browser: Agent 1 on ChatBrowserUse(api_key=k) creates the cloud browser with k, Agent 2 on its own model
+	sets the browser's model key to None. The stop looked the key up again, raised, and the browser billed on."""
+	import contextlib
+	import io
+
+	from conftest import script
+
+	from browser_use import Agent, Browser, ChatBrowserUse
+	from browser_use.browser import browser as browser_mod
+
+	sent: list[tuple[str, str | None]] = []
+
+	def answer(req, timeout=None):
+		sent.append((req.get_method(), req.get_header('X-browser-use-api-key')))
+		return contextlib.nullcontext(io.BytesIO(json.dumps({'id': 'b1', 'cdpUrl': 'http://cdp'}).encode()))
+
+	monkeypatch.setattr(browser_mod, 'urlopen_keyed', answer)
+	browser = Browser(keep_alive=True)
+	Agent('t', ChatBrowserUse(api_key=FAKE_KEY), browser=browser, workspace=tmp_path)._build()
+	browser._create({})
+	Agent('t', script()[0], browser=browser, workspace=tmp_path)._build()
+	assert browser._llm_key is None
+	assert browser._stop_now() and browser.stopped
+	assert sent == [('POST', FAKE_KEY), ('PATCH', FAKE_KEY)]

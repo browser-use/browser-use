@@ -116,15 +116,13 @@ PROBE_JS = r"""() => {
       w.__buLast = performance.now();
       w.__buN++;
     }
-    // The action highlight's own overlay is not the page reacting. A style change counts only as the first
-    // on its element in 200 ms: a menu shown via style.display is a change, an animation loop goes quiet.
-    const own = (n) => n.hasAttribute?.('data-browser-use-interaction-highlight');
+    // A style change counts only as the first on its element in 200 ms: a menu shown via style.display is a
+    // change, an animation loop goes quiet.
     const styled = new WeakMap();
     new MutationObserver((records) => {
       const now = performance.now();
       let real = false;
       for (const r of records) {
-        if (own(r.target) || Array.from(r.addedNodes).concat(Array.from(r.removedNodes)).some(own)) continue;
         // Writing an attribute's current value changes nothing (Google Flights rewrites a class every frame).
         if (r.attributeName && r.oldValue === r.target.getAttributeNS(r.attributeNamespace, r.attributeName)) continue;
         if (r.attributeName !== 'style') real = true;
@@ -851,10 +849,13 @@ class AxHelpers:
 				actual = None
 			if enter:
 				self._key('Enter', 13, '\r')
+			# A password field's value never goes into the action line: it lands in the trace, logs and the judge's prompt
+			secret = kind['tag'] == 'INPUT' and kind['type'] == 'password'
+			shown = (lambda v: f'<{len(v)} characters, hidden>') if secret else (lambda v: quote(clip(v, 60)))
 			return (
-				f' = {quote(clip(text, 60))}'
+				f' = {shown(text)}'
 				+ (' (into the focused overlay input)' if moved else '')
-				+ (f' (field now shows {quote(clip(actual, 60))})' if actual is not None and actual != text else '')
+				+ (f' (field now shows {shown(actual)})' if actual is not None and actual != text else '')
 				+ (' +Enter' if enter else '')
 			)
 
