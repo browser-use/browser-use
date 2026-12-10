@@ -316,3 +316,17 @@ async def test_missing_search_endpoint_fails_before_the_browser_starts(endpoint,
 		agent._preflighted = False
 		assert (await agent.run()).error == 'browser started'
 	assert len(started) == 3
+
+
+def test_search_wraps_http_exception_as_search_error(monkeypatch):
+	import http.client
+
+	import browser_use.search as search_mod
+
+	def boom(*_args, **_kwargs):
+		raise http.client.IncompleteRead(b'partial')
+
+	monkeypatch.setattr(search_mod, 'urlopen_keyed', boom)
+	search = search_mod.WebSearch('bu_secret_key', 'https://api.browser-use.com/api/v4/search')
+	with pytest.raises(search_mod.SearchError, match='Search failed:'):
+		search('test query')
