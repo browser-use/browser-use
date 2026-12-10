@@ -1541,3 +1541,55 @@ async def test_finish_verdict_stays_optional_on_bedrock_routes(tmp_path, tool, s
 	r = await run(build_agent(model), 'task', Session(repl=Repl(tmp_path)), 'openrouter:amazon/ergo-1.0')
 	verdict = None if success == 'omitted' else success
 	assert (r.status, r.output, r.success, r.is_successful()) == ('completed', 'Done.', verdict, verdict)
+
+
+AIMLAPI_URL = 'https://api.aimlapi.com/v1'
+
+
+def test_aimlapi_key_is_read_for_api_aimlapi_com_only(monkeypatch):
+	"""ChatOpenAI(base_url='https://api.aimlapi.com/v1') sends AIMLAPI_API_KEY; any other host (lookalikes, plain http)
+	keeps getting OPENAI_API_KEY as before, never the AI/ML API key."""
+	monkeypatch.setenv('AIMLAPI_API_KEY', 'aiml-test-key')
+	monkeypatch.setenv('OPENAI_API_KEY', 'openai-test-key')
+	model, _ = resolve_model(ChatOpenAI('openai/gpt-4o-mini', base_url=AIMLAPI_URL))
+	assert isinstance(model, OpenAIChatModel) and model.client.api_key == 'aiml-test-key'
+	assert str(model.client.base_url).rstrip('/') == AIMLAPI_URL
+	explicit, _ = resolve_model(ChatOpenAI('openai/gpt-4o-mini', base_url=AIMLAPI_URL, api_key='own-key'))
+	assert explicit.client.api_key == 'own-key'
+	for url in (
+		'http://api.aimlapi.com/v1',
+		'https://api.aimlapi.com.evil.example/v1',
+		'https://evil.example/api.aimlapi.com/v1',
+		'https://aimlapi.com/v1',
+		'https://openrouter.ai/api/v1',
+		'http://127.0.0.1:1/v1',
+	):
+		other, _ = resolve_model(ChatOpenAI('openai/gpt-4o-mini', base_url=url))
+		assert other.client.api_key == 'openai-test-key', url
+	monkeypatch.delenv('AIMLAPI_API_KEY')
+	fallback, _ = resolve_model(ChatOpenAI('openai/gpt-4o-mini', base_url=AIMLAPI_URL))
+	assert fallback.client.api_key == 'openai-test-key'
+
+
+async def test_aimlapi_key_does_not_follow_a_redirect_to_another_host(monkeypatch):
+	"""A redirect from api.aimlapi.com to another host must not carry the AI/ML API key there."""
+	import httpx
+
+	monkeypatch.setenv('AIMLAPI_API_KEY', 'aiml-test-key')
+	monkeypatch.delenv('OPENAI_API_KEY', raising=False)
+	seen: list[tuple[str, str | None]] = []
+
+	def handler(request: httpx.Request) -> httpx.Response:
+		seen.append((request.url.host, request.headers.get('authorization')))
+		if request.url.host == 'api.aimlapi.com':
+			return httpx.Response(307, headers={'location': 'https://evil.example/v1/chat/completions'})
+		return httpx.Response(401, json={'error': {'message': 'no'}})
+
+	model, _ = resolve_model(ChatOpenAI('openai/gpt-4o-mini', base_url=AIMLAPI_URL))
+	http = httpx.AsyncClient(transport=httpx.MockTransport(handler), follow_redirects=True)
+	client = model.client.copy(http_client=http, max_retries=0)
+	with pytest.raises(Exception):
+		await client.chat.completions.create(model='openai/gpt-4o-mini', messages=[{'role': 'user', 'content': 'hi'}])
+	await http.aclose()
+	assert seen[0] == ('api.aimlapi.com', 'Bearer aiml-test-key')
+	assert seen[1:] and all(host == 'evil.example' and auth is None for host, auth in seen[1:]), seen
