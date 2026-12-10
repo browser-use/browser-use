@@ -159,7 +159,7 @@ from browser_use import Agent, Browser, ChatOpenAI
 
 agent = Agent(
     'Find the number of stars of the browser-use repo',
-    llm=ChatOpenAI('gpt-6-luna'),        # OPENAI_API_KEY; or ChatOpenAI(model, base_url=...) for any compatible server
+    llm=ChatOpenAI('gpt-6-luna'),        # OPENAI_API_KEY, 'vercel:anthropic/claude-sonnet-4-6' (AI_GATEWAY_API_KEY), or ChatOpenAI(model, base_url=...)
     browser=Browser('chromium'),         # a fresh local Chrome with its own temp profile
 )
 print(agent.run_sync().final_result())  # in async code: result = await agent.run()
