@@ -353,6 +353,31 @@ def test_skill_install_writes_only_installed_agents_and_reports_write_errors(tmp
 		assert codex.read_text(encoding='utf-8') == skill_text()
 
 
+def test_skill_install_continues_after_invalid_destination(tmp_path):
+	from browser_use.skills.browser_use import skill_text
+
+	home = tmp_path / 'home'
+	blocked = home / '.agents' / 'skills' / 'browser-use' / 'SKILL.md'
+	blocked.mkdir(parents=True)
+	(home / '.codex').mkdir()
+	env = _isolated_env(tmp_path, _fake_browser_harness_tools(tmp_path, ''), home)
+	env['ANONYMIZED_TELEMETRY'] = 'false'
+
+	result = subprocess.run(
+		[sys.executable, '-m', 'browser_use.cli', 'skill', 'install'],
+		cwd=ROOT,
+		env=env,
+		capture_output=True,
+		text=True,
+		timeout=10,
+	)
+
+	assert result.returncode == 1
+	assert f'{blocked} is a directory' in result.stderr
+	assert blocked.is_dir()
+	assert (home / '.codex' / 'skills' / 'browser-use' / 'SKILL.md').read_text(encoding='utf-8') == skill_text()
+
+
 def test_readme_links_are_absolute_so_they_work_on_pypi():
 	"""README.md is the PyPI long_description, where a relative link (MIGRATING.md, LICENSE, static/ images) is dead."""
 	text = (ROOT / 'README.md').read_text(encoding='utf-8')
