@@ -10,6 +10,9 @@ on:
   pull_request_review:
     types: [submitted]
 
+permissions:
+  contents: read
+
 jobs:
   claude:
     # Pre-filter: owners, org members and collaborators (MEMBER and COLLABORATOR can be read-only). The write-access gate is
