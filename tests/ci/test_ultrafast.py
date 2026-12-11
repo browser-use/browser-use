@@ -77,6 +77,10 @@ PAGES = {
 	+ ''.join(f'<p>Popup background intro {i}</p>' for i in range(40))
 	+ '<div role="menu"><button role="menuitem">Save Item</button></div>'
 	+ '<div role="listbox"><div role="option">Option Alpha</div></div>'
+	+ '<input role="combobox" aria-label="Search" aria-expanded="true" aria-controls="suggestions">'
+	+ '<div id="suggestions" role="listbox"><div role="option">Popup Suggestion</div></div>'
+	+ '<input role="combobox" aria-label="Closed Search" aria-expanded="false" aria-controls="closed">'
+	+ '<div id="closed" role="listbox"><div role="option">Closed Suggestion</div></div>'
 	+ ''.join(f'<p>Popup background outro {i}</p>' for i in range(40)),
 	'/alert_modal': '<title>Alert Modal</title>'
 	+ ''.join(f'<p>Alert context {i}</p>' for i in range(40))
@@ -287,11 +291,12 @@ async def test_state_prioritizes_dialog_overlays_on_truncation(repl, site):
 	assert 'button "Confirm Modal"' not in out_no_prioritize
 	assert 'lines cut here' in out_no_prioritize
 
-	# Popups (menu, listbox, option) are prioritized over page-background elements
 	out_popup, err = await cell(repl, f"goto_url('{site}/popup_in_long'); bu.state(max=400)")
 	assert err is None, err
 	assert 'menuitem "Save Item"' in out_popup
-	assert 'option "Option Alpha"' in out_popup
+	assert 'option "Popup Suggestion"' in out_popup
+	assert 'option "Option Alpha"' not in out_popup
+	assert 'option "Closed Suggestion"' not in out_popup
 	assert 'lines cut here' in out_popup
 
 	# alertdialog and aria-modal="true" independently trigger overlay prioritization
@@ -342,6 +347,19 @@ async def test_state_prioritizes_dialog_overlays_on_truncation(repl, site):
 	body_blank = out_blank.strip().splitlines()[1:-1]
 	assert len('\n'.join(body_blank)) <= 50
 	assert any('lines cut' in line or '...' in line for line in body_blank)
+
+
+def test_oversized_dialog_keeps_submit_when_cut_markers_need_more_space():
+	title = 'Dialog title'.ljust(38, 'x')
+	dialog = [title, *('x' * size for size in (85, 17, 88, 26, 21, 40, 72)), 'button "Submit"']
+	lines = ['Background', *dialog, *(['Footer'] * 65)]
+	mask = [False, *([True] * len(dialog)), *([False] * 65)]
+
+	body = _fit_overlays(lines, mask, max_budget=400)
+
+	assert title in body
+	assert 'button "Submit"' in body
+	assert sum(len(line) + 1 for line in body) <= 400
 
 
 def test_fit_overlays_budgeting_and_invariants():

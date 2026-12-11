@@ -28,7 +28,7 @@ CONTROLS = set(
 	'button link textbox searchbox combobox listbox option checkbox radio switch slider spinbutton tab menuitem '
 	'menuitemcheckbox menuitemradio treeitem'.split(' ')
 )
-OVERLAYS = {'dialog', 'alertdialog', 'menu', 'listbox', 'option'}
+OVERLAYS = {'dialog', 'alertdialog', 'menu'}
 # Text inside these is one line; text across them is not joined.
 BLOCKS = {'paragraph', 'listitem', 'row', 'LabelText'}
 NATIVE_INPUTS = {'Date', 'DateTime', 'InputTime'}
@@ -76,6 +76,17 @@ def val(o: Any) -> Any:
 
 def prop(n: dict, name: str) -> Any:
 	return next(((p.get('value') or {}).get('value') for p in n.get('properties') or [] if p.get('name') == name), None)
+
+
+def _expanded_popup_ids(nodes: list[dict]) -> set[int]:
+	controls = (
+		p['value']
+		for node in nodes
+		if val(node.get('role')) == 'combobox' and prop(node, 'expanded') is True
+		for p in node.get('properties') or []
+		if p.get('name') == 'controls'
+	)
+	return {target['backendDOMNodeId'] for control in controls for target in control.get('relatedNodes') or []}
 
 
 def is_context_loss(e: BaseException) -> bool:
@@ -437,7 +448,7 @@ def _fit_overlays(lines: list[str], overlay_mask: list[bool], max_budget: int) -
 		per_m = max_budget // cuts if cuts > 0 else max_budget
 		body = make_body(kept, per_m)
 
-		prune_order = list(ov_indices[head_k - 1 : -1 : -1]) + list(ov_indices[len(ov_indices) - tail_k :])
+		prune_order = ov_indices[:head_k][::-1] + ov_indices[len(ov_indices) - tail_k :]
 		while cost_of(body) > max_budget and prune_order:
 			kept.discard(prune_order.pop(0))
 			cuts = count_cuts(kept)
@@ -718,8 +729,8 @@ class AxHelpers:
 				(~55 characters) would exceed the limit, an adaptive shorter cut marker (e.g. "... N lines cut"
 				or "...") is used, guaranteeing that body cost never exceeds max.
 			prioritize_overlays: When True (default) and the snapshot exceeds max budget, dialogs,
-				alertdialogs, menus, listboxes, options, and aria-modal="true" elements (including
-				hidden file uploaders inside them) are prioritized over background page content.
+				alertdialogs, menus, aria-modal="true" elements, and listboxes controlled by expanded
+				comboboxes are prioritized over background content, along with their descendants.
 				Overlay elements are preserved in page order along with their cut markers as long
 				as their total cost fits within max. If overlay elements alone (including cut markers)
 				exceed max, an 80% head / 20% tail truncation is applied to the overlay lines, with
@@ -766,6 +777,7 @@ class AxHelpers:
 		overlay_frame_ids: set[str] = set()
 		for frame in frames:
 			by_id = {n['nodeId']: n for n in frame['nodes']}
+			popup_ids = _expanded_popup_ids(frame['nodes']) if prioritize_overlays else set()
 			start = len(lines)
 
 			def walk(n: dict | None, inside: str, overlay: bool = False) -> None:
@@ -774,7 +786,13 @@ class AxHelpers:
 					return
 				role = val(n.get('role'))
 				role = '' if role is None else str(role)
-				is_overlay = overlay or (role in OVERLAYS) or bool(prop(n, 'modal')) or (n.get('backendDOMNodeId') in aria_modals)
+				is_overlay = prioritize_overlays and (
+					overlay
+					or role in OVERLAYS
+					or bool(prop(n, 'modal'))
+					or n.get('backendDOMNodeId') in aria_modals
+					or (role == 'listbox' and n.get('backendDOMNodeId') in popup_ids)
+				)
 				if is_overlay and 'frame' in role.lower() and n.get('backendDOMNodeId'):
 					try:
 						desc = self.cdp('DOM.describeNode', backendNodeId=n['backendDOMNodeId'])
@@ -901,10 +919,10 @@ class AxHelpers:
 			hidden.append(f'[{f["backendNodeId"]}] file "{name}" (hidden)')
 			is_ov = False
 			try:
-				is_ov = bool(
+				is_ov = prioritize_overlays and bool(
 					self._on_node(
 						f['backendNodeId'],
-						'function() { return !!this.closest(\'dialog, [role~=dialog], [role~=alertdialog], [aria-modal="true"], [role~=menu], [role~=listbox], [role~=option]\'); }',
+						'function() { return !!this.closest(\'dialog, [role~=dialog], [role~=alertdialog], [aria-modal="true"], [role~=menu]\'); }',
 					)
 				)
 			except Exception:
