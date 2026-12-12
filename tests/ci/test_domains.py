@@ -267,6 +267,15 @@ def test_ports_schemes_and_hostless_urls():
 	assert not ok('ftp://example.com/', ['example.com'])  # no scheme in the pattern = http and https
 
 
+def test_a_bare_pattern_takes_a_port_glob_as_a_scheme_pattern_does():
+	"""'localhost:*' matched no port: allowed_domains blocked localhost ("localhost is not in allowed_domains
+	(localhost:*)") and prohibited_domains=['evil.com:*'] let evil.com through on every port."""
+	assert ok('http://localhost:3000/', ['localhost:*']) and ok('https://localhost/', ['localhost:*'])
+	assert ok('http://localhost:8080/', ['localhost:80*']) and not ok('http://localhost:3000/', ['localhost:80*'])
+	assert not ok('http://evil.com:8080/', prohibited=['evil.com:*']) and not ok('https://evil.com/', prohibited=['evil.com:*'])
+	assert not ok('http://a.evil.com:8080/', prohibited=['evil.com:*']) and ok('http://good.com:8080/', prohibited=['evil.com:*'])
+
+
 def test_file_urls_blocked_under_every_rule():
 	# Chrome reads file://localhost/<path> (and file://<any host>/) from the local disk, keeping that URL
 	file_urls = ('file:///etc/passwd', 'file://localhost/etc/hosts', 'FILE://LOCALHOST/proc/self/environ', ' file://h/x')
