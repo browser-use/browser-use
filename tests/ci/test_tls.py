@@ -157,34 +157,62 @@ def test_a_stalled_handshake_in_one_thread_does_not_hold_up_another(server, monk
 	silent.close()
 
 
-def test_the_installed_opener_uses_a_proxy_set_after_it_was_installed(monkeypatch):
-	"""cli.main installs the opener before browser-harness reads its .env: HTTPS_PROXY from there still applies."""
-	from browser_use.utils import install_tls_opener
-
+def _capture_proxy_connect(monkeypatch, open_url) -> list[bytes]:
+	"""Run open_url() with HTTPS_PROXY pointed at a fresh local listener and return the first line of each connection."""
 	proxy = socket.socket()
 	proxy.bind(('127.0.0.1', 0))
 	proxy.listen(1)
 	proxy.settimeout(10)
-	for var in ('https_proxy', 'HTTPS_PROXY', 'no_proxy', 'NO_PROXY'):
+	for var in ('http_proxy', 'HTTP_PROXY', 'https_proxy', 'HTTPS_PROXY', 'all_proxy', 'ALL_PROXY', 'no_proxy', 'NO_PROXY'):
 		monkeypatch.delenv(var, raising=False)
-	monkeypatch.setattr(urllib.request, '_opener', None)
-	install_tls_opener()
 	monkeypatch.setenv('HTTPS_PROXY', f'http://127.0.0.1:{proxy.getsockname()[1]}')
 	seen: list[bytes] = []
 
 	def accept():  # until the CONNECT: another local process may probe the port first
-		while not any(s.startswith(b'CONNECT') for s in seen):
-			conn, _ = proxy.accept()
-			seen.append(conn.recv(100))
-			conn.close()
+		with contextlib.suppress(OSError):
+			while not any(s.startswith(b'CONNECT') for s in seen):
+				conn, _ = proxy.accept()
+				with conn:
+					conn.settimeout(5)
+					buf = b''
+					with contextlib.suppress(OSError):
+						while b'\n' not in buf and len(buf) < 4096:
+							chunk = conn.recv(1024)
+							if not chunk:
+								break
+							buf += chunk
+					seen.append(buf)
 
 	thread = threading.Thread(target=accept, daemon=True)
 	thread.start()
 	with contextlib.suppress(OSError):
-		urllib.request.urlopen('https://api.browser-use.com/', timeout=5)
-	thread.join(5)
+		open_url()
 	proxy.close()
+	thread.join(5)
+	return seen
+
+
+def test_the_installed_opener_uses_a_proxy_set_after_it_was_installed(monkeypatch):
+	"""cli.main installs the opener before browser-harness reads its .env: HTTPS_PROXY from there still applies."""
+	from browser_use.utils import install_tls_opener
+
+	monkeypatch.setattr(urllib.request, '_opener', None)
+	install_tls_opener()
+	seen = _capture_proxy_connect(monkeypatch, lambda: urllib.request.urlopen('https://api.browser-use.com/', timeout=5))
 	assert any(s.startswith(b'CONNECT api.browser-use.com:443') for s in seen), seen
+
+
+def test_urlopen_keyed_uses_a_proxy_set_after_import(monkeypatch):
+	"""browser.py and llm/__init__.py import urlopen_keyed before load_env() reads .env: HTTPS_PROXY set after
+	importing browser_use.utils or changed between calls must still apply."""
+	from browser_use.utils import urlopen_keyed
+
+	for _ in range(2):  # second call switches to a different proxy: no stale opener cached after the first call
+		seen = _capture_proxy_connect(
+			monkeypatch,
+			lambda: urlopen_keyed(urllib.request.Request('https://example.invalid/'), timeout=5),
+		)
+		assert any(s.startswith(b'CONNECT example.invalid:443') for s in seen), seen
 
 
 def test_version_does_not_pay_for_the_tls_setup():

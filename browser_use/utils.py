@@ -67,6 +67,12 @@ def tls_context() -> ssl.SSLContext:
 class TLSHandler(urllib.request.HTTPSHandler):
 	"""HTTPS through tls_context(), made on the first HTTPS request: loading it takes tens of ms, too long for every CLI call."""
 
+	def __init__(self, debuglevel: int | None = None) -> None:
+		# Skip HTTPSHandler.__init__: on Python 3.12+ it builds a default SSLContext (~20 ms) that https_open never uses.
+		if debuglevel is None:
+			debuglevel = http.client.HTTPSConnection.debuglevel
+		urllib.request.AbstractHTTPHandler.__init__(self, debuglevel)
+
 	def https_open(self, req: urllib.request.Request) -> Any:
 		return self.do_open(http.client.HTTPSConnection, req, context=tls_context())
 
@@ -90,13 +96,12 @@ def install_tls_opener() -> None:
 	urllib.request.install_opener(_TLSOpener())  # type: ignore[arg-type]  # urlopen only calls .open
 
 
-_keyed_opener = urllib.request.build_opener(_NoRedirect, TLSHandler)
-
-
 def urlopen_keyed(request: urllib.request.Request, timeout: float) -> Any:
 	"""urlopen for a request that carries an API key. It never follows a redirect: urllib copies every header to the new
-	URL, so a redirect to another origin would hand it the key. A 3xx raises HTTPError, as httpx does for the model calls."""
-	return _keyed_opener.open(request, timeout=timeout)
+	URL, so a redirect to another origin would hand it the key. A 3xx raises HTTPError, as httpx does for the model calls.
+	Builds the opener per call rather than at import time so proxy variables loaded later (e.g. from .env via load_env)
+	or changed at runtime apply, and importing browser_use.utils pays no opener setup."""
+	return urllib.request.build_opener(_NoRedirect, TLSHandler).open(request, timeout=timeout)
 
 
 def raise_fd_limit() -> None:
