@@ -161,7 +161,7 @@ Current prices: https://browser-use.com/pricing.md
 - Set `start_url`
 
 **Login issues?**
-- Cloud profiles (easiest): create a profile via the API/dashboard (`client.profiles.create()`) or `Browser(cloud_profile_id=...)` to reuse logins across runs
+- Cloud profiles (easiest): create a profile with `client.profiles.create()`, log in once in a session using its `profile_id`, and reuse that `profile_id` across runs
 - Secrets (per-domain credentials)
 - 1Password (most secure, auto 2FA)
 
