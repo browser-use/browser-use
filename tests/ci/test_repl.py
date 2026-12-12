@@ -499,6 +499,22 @@ def test_js_and_lowercase_hex_url_encodings_of_a_secret_are_redacted():
 	assert redact('next=/cb?pw=p%40ss%20w%2Frd!', secrets) == 'next=/cb?pw=<secret:pw>'
 	assert redact('next=/cb?pw=p%40ss%20w%2frd%21', secrets) == 'next=/cb?pw=<secret:pw>'
 	assert redact('next=/cb?pw=p%40ss+w%2frd%21', secrets) == 'next=/cb?pw=<secret:pw>'
+	# Hex case is per triplet, not per string: a URL assembled from components encoded by different
+	# libraries mixes %2f and %3F, and neither the all-upper nor the all-lower form matches it.
+	assert redact('next=/cb?pw=p%40ss%20w%2frd!', secrets) == 'next=/cb?pw=<secret:pw>'
+	assert redact('next=a%2fb%3Fc', {'pw': 'a/b?c'}) == 'next=<secret:pw>'
+
+
+def test_html_form_urlencoded_secret_is_redacted():
+	"""HTML form posts and URLSearchParams use the urlencoded serializer, which keeps * literal but
+	escapes ~ and !: 'p*ss~w0rd!' goes out as 'p*ss%7Ew0rd%21', a form none of quote/quote_plus/
+	encodeURIComponent produce (quote_plus gives 'p%2Ass~w0rd%21'). Login forms are the most likely
+	place a secret is reflected."""
+	from browser_use.repl.session import redact
+
+	secrets = {'pw': 'p*ss~w0rd!'}
+	assert redact('pw=p*ss%7Ew0rd%21&next=/home', secrets) == 'pw=<secret:pw>&next=/home'
+	assert redact('pw=p*ss%7ew0rd%21&next=/home', secrets) == 'pw=<secret:pw>&next=/home'
 
 
 async def test_close_kills_cell_processes_after_the_worker_died(tmp_path):

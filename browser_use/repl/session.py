@@ -174,14 +174,16 @@ def secret_forms(values: Secrets) -> list[tuple[str, str]]:
 			b = value.encode()
 			b64 = base64.b64encode(b).decode()
 			# quote(safe='') is not what a page produces: JS encodeURIComponent leaves !~*'() literal, and
-			# servers commonly emit lowercase %xx hex. Both walked the value past redaction.
+			# HTML form posts / URLSearchParams keep * literal but escape ~ and !. Both walked the value
+			# past redaction. Percent-hex case is matched per triplet in redact_forms, so no lowercase
+			# variants are listed here.
 			quoted = (
 				urllib.parse.quote(value, safe=''),
 				urllib.parse.quote_plus(value),
 				urllib.parse.quote(value, safe="!~*'()"),
+				urllib.parse.quote_plus(value, safe='*').replace('~', '%7E'),
 			)
-			lower_hex = tuple(re.sub(r'%[0-9A-F]{2}', lambda m: m.group().lower(), q) for q in quoted)
-			for form in (value[::-1], b64, b64.rstrip('='), base64.urlsafe_b64encode(b).decode(), b.hex(), b.hex().upper(), *quoted, *lower_hex):  # fmt: skip
+			for form in (value[::-1], b64, b64.rstrip('='), base64.urlsafe_b64encode(b).decode(), b.hex(), b.hex().upper(), *quoted):  # fmt: skip
 				forms.setdefault(form, name)
 		if len(value) >= 6:  # shorter values give cores of 4-6 characters, which occur by chance in any base64 blob
 			for text in dict.fromkeys((value, escaped[0])):  # as is, and as it sits in base64 of JSON
@@ -196,6 +198,18 @@ def redact(text: Any, values: Secrets) -> Any:
 	return redact_forms(text, secret_forms(values))
 
 
+def _percent_pattern(form: str) -> str:
+	"""form as a regex in which each %xx triplet's hex letters match either case: a URL assembled from
+	components encoded by different libraries mixes %2f and %3F, and listing every case combination of
+	every triplet is exponential. Everything outside a triplet stays literal."""
+	return ''.join(
+		'%' + ''.join(f'[{c.lower()}{c.upper()}]' if c.isalpha() else c for c in part[1:])
+		if re.fullmatch(r'%[0-9A-Fa-f]{2}', part)
+		else re.escape(part)
+		for part in re.split(r'(%[0-9A-Fa-f]{2})', form)
+	)
+
+
 def redact_forms(text: Any, forms: list[tuple[str, str]]) -> Any:
 	"""redact() with precomputed secret_forms()."""
 	if isinstance(text, list):
@@ -207,6 +221,8 @@ def redact_forms(text: Any, forms: list[tuple[str, str]]) -> Any:
 	for form, name in forms:
 		if len(form) < SHORT_SECRET:  # a 1-3 character value only as a whole word: '9' must not turn 2019 into 201<secret>
 			text = re.sub(rf'(?<![^\W_]){re.escape(form)}(?![^\W_])', f'<secret:{name}>', text)
+		elif '%' in form:  # a URL-encoded form: its %xx hex letters may arrive in any case, triplet by triplet
+			text = re.sub(_percent_pattern(form), f'<secret:{name}>', text)
 		else:
 			text = text.replace(form, f'<secret:{name}>')
 	return text
