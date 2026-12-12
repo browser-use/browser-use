@@ -124,6 +124,42 @@ async def test_a_responses_model_is_judged_streamed_at_low_effort(monkeypatch):
 	assert built['retries'] == {'output': 0}
 
 
+@pytest.mark.parametrize(
+	('run_settings', 'judge_settings'),
+	[
+		({'thinking': 'high'}, {'thinking': 'low'}),
+		({'openai_reasoning_effort': 'high'}, {'openai_reasoning_effort': 'low'}),
+		({'openai_reasoning_effort': 'none'}, {'openai_reasoning_effort': 'none'}),  # reasoning off stays off
+		({'thinking': False}, {'thinking': False}),
+	],
+)
+async def test_the_separate_judge_runs_at_low_effort_and_keeps_reasoning_off(monkeypatch, run_settings, judge_settings):
+	"""On chat completions OpenAI's reasoning models reject function tools unless the effort is 'none'."""
+	from types import SimpleNamespace
+
+	from pydantic_ai.models.openai import OpenAIChatModel
+	from pydantic_ai.providers.openai import OpenAIProvider
+
+	import browser_use.agent.judge as judge
+	from browser_use.agent.judge import judge_run
+
+	built = {}
+
+	class Recorded:
+		def __init__(self, model, **kwargs):
+			built.update(kwargs)
+
+		async def run(self, text):
+			raise RuntimeError('no provider in tests')
+
+	monkeypatch.setattr(judge, 'Agent', Recorded)
+	model = OpenAIChatModel('gpt-6-luna', provider=OpenAIProvider(api_key='k'))
+	loop_agent = SimpleNamespace(model=model, model_settings=dict(run_settings))
+	result = AgentHistoryList('completed', 'done', 'done', 1, 1.0, {}, None, None, None, [], True)
+	assert await judge_run(loop_agent, 't', result, None, {}) == (None, [])
+	assert built['model_settings'] == judge_settings
+
+
 def test_the_schema_rejects_an_incomplete_judgement():
 	with pytest.raises(ValidationError):
 		Judgement.model_validate({'success': True})
@@ -227,6 +263,19 @@ def test_the_judge_gets_the_last_distinct_screenshots_and_the_final_page():
 	assert MAX_SCREENSHOTS == 4 and [s.data[0] for s in screenshots(messages, shot(5))] == [2, 3, 4, 5]  # the final page counts
 	assert [s.data[0] for s in screenshots(messages, shot(4))] == [1, 2, 3, 4]  # the final page as the last screenshot
 	assert screenshots([]) == []
+
+
+def test_the_trace_keeps_numbers_and_booleans():
+	from pydantic_ai.messages import ModelRequest, ModelResponse, ToolCallPart, ToolReturnPart
+
+	from browser_use.agent.judge import trace
+
+	messages = [
+		ModelResponse(parts=[ToolCallPart('click', {'x': 120, 'y': 340, 'double': True}, tool_call_id='c')]),
+		ModelRequest(parts=[ToolReturnPart('click', {'clicked': False, 'status': 200}, tool_call_id='c')]),
+	]
+	text = trace(messages)
+	assert all(value in text for value in ('120', '340', 'true', 'false', '200')), text
 
 
 async def test_the_screenshots_go_to_the_judge_as_images_after_the_text(monkeypatch):
