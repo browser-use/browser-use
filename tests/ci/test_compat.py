@@ -1021,6 +1021,30 @@ def test_close_sync_ends_run_sync_follow_ups(fake_browser, tmp_path):
 	assert repl.proc is None
 
 
+def test_close_sync_inside_a_running_loop_preserves_the_sync_session(fake_browser, tmp_path, recwarn):
+	import asyncio
+
+	model, _ = script(
+		('python', {'code': 'x = 41'}),
+		('finish', {'result': 'one'}),
+		('finish_from_repl', {'expression': 'str(x + 1)'}),
+	)
+	agent = Agent('t', model, browser=Browser(local=True, keep_alive=True), workspace=tmp_path)
+
+	async def attempt_close():
+		with pytest.raises(RuntimeError, match=r'await agent\.close\(\)'):
+			agent.close_sync()
+
+	try:
+		assert agent.run_sync().final_result() == 'one'
+		asyncio.run(attempt_close())
+		agent.add_new_task('again')
+		assert agent.run_sync().final_result() == '42'
+		assert not [w for w in recwarn if 'never awaited' in str(w.message)]
+	finally:
+		agent.close_sync()
+
+
 async def test_failed_follow_up_still_stops_the_browser(fake_browser, monkeypatch, tmp_path):
 	model, _ = script(('finish', {'success': True, 'result': 'one'}))
 	agent = Agent('t', model, browser=Browser(local=True), workspace=tmp_path)
