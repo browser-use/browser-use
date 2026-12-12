@@ -59,6 +59,8 @@ PAGES = {
 	'/nbsp': '<title>Nbsp</title><p>US&nbsp;$12.99 for 5&#x202F;nights</p><button>Pay&nbsp;now</button>'
 	'<table><tr><td>A</td><td>&nbsp;</td><td>B</td></tr></table><a href="#">&nbsp;</a>',
 	# jqueryui.com/datepicker: the calendar lives in a same-origin iframe; each click there changes only the iframe.
+	# Six frames give the new renderer enough execution contexts to reuse the context id of the page before it.
+	'/six-frames': '<title>Six frames</title>' + '<iframe src="/inner"></iframe>' * 6,
 	'/picker': '<title>Picker</title><h1>Demo</h1><iframe src="/month" style="border:0;height:200px"></iframe>',
 	'/month': """<title>Month</title><p id=m>November</p>
 <button onclick="document.getElementById('m').textContent = 'December'">Next month</button><button>Idle</button>""",
@@ -246,6 +248,44 @@ async def test_a_change_inside_a_same_origin_iframe_is_reported(repl, site):
 	assert 'December' in out.split('[state]')[1]
 	out, err = await cell(repl, "bu.click(idof('Idle'))")
 	assert err is None and re.match(r'\[ok\] click \[\d+\] button "Idle" -> no change\n', out), out
+
+
+async def test_the_probe_leaves_nothing_that_page_scripts_can_see(repl, site):
+	"""The probe ran in the page's own world, so `'__buObs' in window` told a site that the agent was there."""
+	seen = """js("JSON.stringify([Object.keys(window).filter(k => k.startsWith('__bu')), document.__buWatched === true,"""
+	seen += """ window.frames[0].document.__buWatched === true])")"""
+	await cell(repl, f"a = new_tab('{site}/picker'); s = bu.state()" + IDOF)
+	out, err = await cell(repl, "bu.click(idof('Next month'))")
+	assert err is None and re.match(r'\[ok\] click \[\d+\] button "Next month" -> page changed\n', out), out
+	out, err = await cell(repl, f'print({seen})')
+	assert err is None and out.strip() == '[[],false,false]', out
+	# A new document gets a new world, and the page still shows nothing.
+	out, err = await cell(repl, f"goto_url('{site}/picker'); bu.click(idof('Idle'))")
+	assert err is None and re.match(r'\[ok\] click \[\d+\] button "Idle" -> no change\n', out), out
+	out, err = await cell(repl, f'print({seen})')
+	assert err is None and out.strip() == '[[],false,false]', out
+	# Each tab has its own world, so after a switch the probe reports the change of the tab that it is on.
+	out, err = await cell(repl, f"new_tab('{site}/picker'); bu.click(idof('Next month'))")
+	assert err is None and re.match(r'\[ok\] click \[\d+\] button "Next month" -> page changed\n', out), out
+	out, err = await cell(repl, f"switch_tab(a); bu.click(idof('Next month')); bu.click(idof('Idle')); print({seen})")
+	assert err is None and '-> page changed\n' in out and '-> no change\n' in out and '[[],false,false]' in out, out
+	# A navigation to another site during the probe setup must not put the probe into a world of the new page.
+	race = f"""real, armed = bu.cdp, [True]
+def racing(method, session_id=None, **params):
+    if armed and method == 'Runtime.evaluate' and 'contextId' in params:
+        armed.clear()
+        goto_url('{site.replace('127.0.0.1', 'localhost')}/six-frames')
+        wait_for_load()
+    return real(method, session_id, **params)
+bu.cdp, bu._probe_fn = racing, None
+try:
+    print('the setup ran the probe', bu._probe()['url'])
+except RuntimeError as e:
+    print('lost context:', ax.is_context_loss(e))
+bu.cdp = real
+print(js("location.pathname + JSON.stringify([window, ...Array.from(frames)].flatMap(w => Object.keys(w)).filter(k => k.startsWith('__bu')))"))"""
+	out, err = await cell(repl, 'from browser_use import ax\n' + race)
+	assert err is None and out.strip() == 'lost context: True\n/six-frames[]', out
 
 
 async def test_a_failed_navigation_names_the_net_error(repl, site):

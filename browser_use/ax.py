@@ -33,9 +33,12 @@ BLOCKS = {'paragraph', 'listitem', 'row', 'LabelText'}
 NATIVE_INPUTS = {'Date', 'DateTime', 'InputTime'}
 CONTEXT_LOSS = re.compile(
 	r'Execution context was destroyed|Cannot find context|Cannot find default execution context|'
+	r'Could not find object with given id|'
 	r'Inspected target navigated|Target closed|No frame'
 )
 CDP_TIMEOUT_MS = 15_000  # Pi page.evaluate bounds execution in Chrome by operationTimeoutMs (default 15 s)
+# Page scripts cannot see the globals or the DOM object properties of this isolated world, where the probe keeps its state.
+PROBE_WORLD = 'browser-use-probe'
 EVENT_BUFFER = 500  # browser-harness daemon's own event buffer size
 SURROGATE = re.compile('[\ud800-\udfff]')  # lone halves of a cut emoji: Python's utf-8 stdout refuses them
 
@@ -294,6 +297,8 @@ class AxHelpers:
 		# When the last action's settle began, 0 after a failed action.
 		self.acted_at = 0.0
 		self.events: deque = deque(maxlen=EVENT_BUFFER)  # what drain_events() returns to the agent
+		# The remote object id of PROBE_JS in the probe world of the current document, None until the first probe.
+		self._probe_fn: str | None = None
 		self._lock = threading.Lock()
 		self._pool = ThreadPoolExecutor(8)  # Pi's Promise.all
 		sys.setrecursionlimit(max(sys.getrecursionlimit(), 20_000))  # state() walks the AX tree recursively
@@ -395,13 +400,44 @@ class AxHelpers:
 			returnByValue=True,
 			userGesture=True,
 		)
+		return self._value(r)
+
+	@staticmethod
+	def _value(r: dict) -> Any:
 		if r.get('exceptionDetails'):
 			d = r['exceptionDetails']
 			raise RuntimeError((d.get('exception') or {}).get('description') or d.get('text'))
 		return (r.get('result') or {}).get('value')
 
 	def _probe(self) -> dict:
-		return self._evaluate(PROBE_JS)
+		"""Runs PROBE_JS in the isolated world of the current document, and sets it up again after a navigation or a tab switch."""
+		if self._probe_fn is not None:
+			try:
+				return self._call_probe()
+			except RuntimeError as e:
+				if not is_context_loss(e):
+					raise
+		frame = self.cdp('Page.getFrameTree')['frameTree']['frame']['id']
+		world = self.cdp('Page.createIsolatedWorld', frameId=frame, worldName=PROBE_WORLD)['executionContextId']
+		fn = self.cdp('Runtime.evaluate', expression=f'({PROBE_JS})', contextId=world)['result']['objectId']
+		# After a navigation the context id can name another world, and Chrome then returns a new id here.
+		if self.cdp('Page.createIsolatedWorld', frameId=frame, worldName=PROBE_WORLD)['executionContextId'] != world:
+			raise RuntimeError('Execution context was destroyed: the page navigated during the probe setup')
+		self._probe_fn = fn
+		return self._call_probe()
+
+	def _call_probe(self) -> dict:
+		"""A stale object id fails, because Chrome resolves it only in the world that made it."""
+		# Runtime.callFunctionOn has no timeout parameter, and the probe is one short synchronous function.
+		return self._value(
+			self.cdp(
+				'Runtime.callFunctionOn',
+				objectId=self._probe_fn,
+				functionDeclaration='function () { return this(); }',
+				returnByValue=True,
+				userGesture=True,
+			)
+		)
 
 	def settle(self, cap_ms: float = 800, quiet_ms: float = 80, since: float = 0) -> dict:
 		"""Event-based wait, never a fixed sleep: document parsed, no fresh in-flight requests
