@@ -170,6 +170,31 @@ def test_install_downloads_playwright_chromium_like_0x(monkeypatch, capsys):
 	assert 'playwright install chromium' in capsys.readouterr().err
 
 
+@pytest.mark.parametrize('argument', ['--dry-run', 'chromium'])
+def test_install_rejects_unexpected_arguments_without_starting_playwright(argument, monkeypatch, capsys):
+	import shutil
+
+	from browser_use import cli
+
+	monkeypatch.setattr(sys, 'argv', ['browser-use', 'install', argument])
+	monkeypatch.setattr(shutil, 'which', lambda name: '/usr/bin/uvx')
+	ran = []
+
+	def fake_run(cmd, **kwargs):
+		ran.append(cmd)
+		return subprocess.CompletedProcess(cmd, 0)
+
+	monkeypatch.setattr(subprocess, 'run', fake_run)
+
+	exit_code = cli.main()
+
+	captured = capsys.readouterr()
+	assert not ran
+	assert exit_code == 2
+	assert 'usage: browser-use install' in captured.err
+	assert captured.out == ''
+
+
 def test_help_is_this_clis_own():
 	"""M34: --help printed browser-harness's help: `doctor --json` (rc 2 here), a --update that updates browser-harness,
 	and no login, logout, install or --cli-mcp."""
