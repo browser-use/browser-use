@@ -517,6 +517,15 @@ def test_html_form_urlencoded_secret_is_redacted():
 	assert redact('pw=p*ss%7ew0rd%21&next=/home', secrets) == 'pw=<secret:pw>&next=/home'
 
 
+def test_a_secret_name_with_backslashes_stays_literal_in_the_placeholder():
+	"""A secret name is user-chosen text: as a re.sub replacement template, 'pw\\g<0>x' would put the
+	matched URL-encoded secret back into the redacted output and 'pin\\1' would abort redaction."""
+	from browser_use.repl.session import redact
+
+	assert redact('next=a%2fb%3Fc', {'pw\\g<0>x': 'a/b?c'}) == 'next=<secret:pw\\g<0>x>'
+	assert redact('pin 9 end', {'pin\\1': '9'}) == 'pin <secret:pin\\1> end'
+
+
 async def test_close_kills_cell_processes_after_the_worker_died(tmp_path):
 	"""Roast r2-4: close() killed the process tree only while the worker was alive; after a worker crash a process a
 	cell started kept running (and could keep driving the browser)."""

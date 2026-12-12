@@ -219,12 +219,15 @@ def redact_forms(text: Any, forms: list[tuple[str, str]]) -> Any:
 	if not isinstance(text, str):
 		return text
 	for form, name in forms:
+		placeholder = f'<secret:{name}>'
+		# A callable replacement, never the placeholder as a template: a secret name holding a backslash
+		# group reference (pw\g<0>) would otherwise put the matched secret back into the output.
 		if len(form) < SHORT_SECRET:  # a 1-3 character value only as a whole word: '9' must not turn 2019 into 201<secret>
-			text = re.sub(rf'(?<![^\W_]){re.escape(form)}(?![^\W_])', f'<secret:{name}>', text)
+			text = re.sub(rf'(?<![^\W_]){re.escape(form)}(?![^\W_])', lambda _m, placeholder=placeholder: placeholder, text)
 		elif '%' in form:  # a URL-encoded form: its %xx hex letters may arrive in any case, triplet by triplet
-			text = re.sub(_percent_pattern(form), f'<secret:{name}>', text)
+			text = re.sub(_percent_pattern(form), lambda _m, placeholder=placeholder: placeholder, text)
 		else:
-			text = text.replace(form, f'<secret:{name}>')
+			text = text.replace(form, placeholder)
 	return text
 
 
