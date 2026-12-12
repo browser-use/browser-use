@@ -832,6 +832,22 @@ async def test_screenshot_is_jpeg(daemon, tmp_path):
 	assert any(getattr(c, 'media_type', '') == 'image/jpeg' for c in out)
 
 
+async def test_screenshot_preserves_later_captures_after_an_earlier_one_is_removed(daemon, tmp_path):
+	repl = Repl(tmp_path, daemon)
+	try:
+		code = (
+			"new_tab('data:text/html,<h1>Hi</h1>'); wait_for_load()\n"
+			'first = screenshot(); kept = screenshot(); os.remove(first)\n'
+			'print(kept); print(screenshot())'
+		)
+		r = await repl.call('exec', code, 90)
+	finally:
+		await repl.close()
+	assert r['error'] is None, r['error']
+	kept, new = map(Path, r['output'].splitlines())
+	assert kept != new and kept.is_file() and new.is_file()
+
+
 async def test_screenshot_of_a_hidden_tab_succeeds(daemon, tmp_path):
 	"""new_tab()/switch_tab() never activate a tab, and Linux headless sometimes renders no frames for a hidden one
 	(CI hung 60s on it). screenshot() and raw cdp('Page.captureScreenshot') of a hidden tab both return an image:
