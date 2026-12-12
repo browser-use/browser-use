@@ -94,10 +94,31 @@ PAGES = {
   <option value=locked selected disabled>Locked</option>
   <option value=open>Open</option>
 </select>
+<label for=optgrp>Grouped</label>
+<select id=optgrp multiple>
+  <optgroup label=Archived disabled>
+    <option value=old selected>Old</option>
+    <option value=older>Older</option>
+  </optgroup>
+</select>
+<div role=listbox aria-label=Aria aria-disabled=true>
+  <div role=option aria-selected=true>AriaYes</div>
+  <div role=option aria-selected=false>AriaNo</div>
+</div>
+<label for=poisoned>Poisoned</label>
+<select id=poisoned multiple disabled>
+  <option value=p1 selected>PoisonA</option>
+  <option value=p2>PoisonB</option>
+</select>
 <label for=single>Status</label>
 <select id=single disabled><option value=active>Active</option></select>
 <div id=shost></div>
 <script>
+const p = document.getElementById('poisoned');
+Object.defineProperty(p, 'selectedOptions', { get() { throw new Error('poisoned'); } });
+Object.defineProperty(p, 'options', { get() { return []; } });
+Object.defineProperty(HTMLSelectElement.prototype, 'options', { get() { return []; } });
+Object.defineProperty(HTMLOptionElement.prototype, 'selected', { get() { return false; } });
 document.getElementById('shost').attachShadow({mode: 'open'}).innerHTML =
   '<label for=sh>Shadow</label><select id=sh multiple disabled><option selected>ShadowA</option><option>ShadowB</option></select>';
 </script>
@@ -423,35 +444,50 @@ async def test_lone_surrogate_prints_like_pi(repl, site):
 
 async def test_state_shows_selected_options_for_disabled_selects(repl, site):
 	"""Issue #5727: Chromium omits AX selected on disabled <option> elements (disabled <select multiple>,
-	size>1, <fieldset disabled>, or disabled <option>), so bu.state() lost their live selection."""
+	size>1, <fieldset disabled>, disabled <optgroup>/<option>), so bu.state() lost their live selection."""
+
+	def option_states(text: str, label: str) -> set[str]:
+		m = re.search(rf'^\[N\] option "{re.escape(label)}"(.*)$', text, re.M)
+		assert m, f'option {label!r} missing from:\n{text}'
+		return set(m.group(1).split())
+
 	out, err = await cell(repl, f"new_tab('{site}/disabled-select'); bu.state()" + IDOF)
 	assert err is None, err
 	body = ids(out)
 	assert '[N] listbox "Selected items" disabled' in body, body
-	assert '[N] option "Alpha" selected\n' in body, body
-	assert '[N] option "Beta"\n' in body, body
-	assert '[N] option "Gamma" selected\n' in body, body
+	assert 'selected' in option_states(body, 'Alpha'), body
+	assert 'selected' not in option_states(body, 'Beta'), body
+	assert 'selected' in option_states(body, 'Gamma'), body
 	assert '[N] listbox "Priority" disabled' in body, body
-	assert '[N] option "Low"\n' in body and '[N] option "Medium" selected\n' in body and '[N] option "High"\n' in body, body
+	assert 'selected' not in option_states(body, 'Low') and 'selected' in option_states(body, 'Medium'), body
+	assert 'selected' not in option_states(body, 'High'), body
 	assert '[N] listbox "Region" disabled' in body, body
-	assert '[N] option "Europe" selected\n' in body and '[N] option "US"\n' in body, body
+	assert 'selected' in option_states(body, 'Europe') and 'selected' not in option_states(body, 'US'), body
 	assert '[N] listbox "Mixed"\n' in body, body
-	assert '[N] option "Locked" selected disabled\n' in body and '[N] option "Open"\n' in body, body
+	assert {'selected', 'disabled'} <= option_states(body, 'Locked'), body
+	assert 'selected' not in option_states(body, 'Open'), body
+	assert {'selected', 'disabled'} <= option_states(body, 'Old'), body
+	assert 'selected' not in option_states(body, 'Older') and 'disabled' in option_states(body, 'Older'), body
+	assert 'selected' in option_states(body, 'AriaYes') and 'selected' not in option_states(body, 'AriaNo'), body
+	assert 'selected' in option_states(body, 'PoisonA') and 'selected' not in option_states(body, 'PoisonB'), body
 	assert '[N] select "Status" = "Active" collapsed disabled  options: Active\n' in body, body
-	assert '[N] option "ShadowA" selected\n' in body and '[N] option "ShadowB"\n' in body, body
-	assert '[N] option "FrameA"\n' in body and '[N] option "FrameB" selected\n' in body, body
+	assert 'selected' in option_states(body, 'ShadowA') and 'selected' not in option_states(body, 'ShadowB'), body
+	assert 'selected' not in option_states(body, 'FrameA') and 'selected' in option_states(body, 'FrameB'), body
 
 	# Live DOM mutations on a disabled select must update bu.state() instead of sticking to initial attributes.
+	# Use native descriptors in JS since the page script poisoned HTMLSelectElement/HTMLOptionElement prototypes.
 	out, err = await cell(
 		repl,
-		'js("const s = document.getElementById(\'items\'); s.options[0].selected = false; s.options[1].selected = true;")\n'
+		"js(\"const s = document.getElementById('items'); "
+		"const o = s.querySelectorAll('option'); "
+		'o[0].selected = false; o[1].selected = true;")\n'
 		'bu.state()',
 	)
 	assert err is None, err
 	updated = ids(out)
-	assert '[N] option "Alpha"\n' in updated, updated
-	assert '[N] option "Beta" selected\n' in updated, updated
-	assert '[N] option "Gamma" selected\n' in updated, updated
+	assert 'selected' not in option_states(updated, 'Alpha'), updated
+	assert 'selected' in option_states(updated, 'Beta'), updated
+	assert 'selected' in option_states(updated, 'Gamma'), updated
 
 	# Disabled controls stay non-actionable.
 	_, err = await cell(repl, "bu.type(idof('Selected items'), 'Alpha')")
@@ -461,8 +497,10 @@ async def test_state_shows_selected_options_for_disabled_selects(repl, site):
 
 
 def test_disabled_selected_options_unit(monkeypatch):
-	"""No-Chrome unit check for disabled listbox selection fallback: zero extra CDP calls when unneeded,
-	explicit AX selected=False preserved, objectGroup always released, and CDP failures degrade cleanly."""
+	"""No-Chrome unit check: O(1) CDP calls even with 1,000 selected options, zero calls when unneeded,
+	non-<select> ARIA listboxes skip JS, explicit AX selected=False preserved, objectGroup always released
+	after resolve (including timeouts and missing nodes), and consecutive timeouts honor the wall-time budget."""
+	import browser_use.ax as ax_mod
 	from browser_use.ax import AxHelpers
 
 	monkeypatch.setattr(AxHelpers, '_watch', lambda self: None)
@@ -480,9 +518,27 @@ def test_disabled_selected_options_unit(monkeypatch):
 			n['backendDOMNodeId'] = bid
 		return n
 
-	def run_state(nodes, *, selected_bids=(), resolve_error=False, eval_exception=False):
+	def select_dom(option_bids, *, tag='SELECT'):
+		return {
+			'nodeName': tag,
+			'nodeType': 1,
+			'children': [{'nodeName': 'OPTION', 'nodeType': 1, 'backendNodeId': bid} for bid in option_bids],
+		}
+
+	def run_state(
+		nodes,
+		*,
+		dom_by_lb=None,
+		sel_by_lb=None,
+		resolve_exc=None,
+		eval_exception=False,
+		describe_hook=None,
+		max_chars=3000,
+	):
 		calls = []
 		released = []
+		dom_by_lb = dom_by_lb or {}
+		sel_by_lb = sel_by_lb or {}
 
 		def fake_cdp(method, session_id=None, **params):
 			calls.append(method)
@@ -490,22 +546,23 @@ def test_disabled_selected_options_unit(monkeypatch):
 				return {'nodes': nodes}
 			if method == 'Page.getFrameTree':
 				return {'frameTree': {'frame': {'id': 'f1'}}}
+			if method == 'Page.createIsolatedWorld':
+				return {'executionContextId': 77}
+			if method == 'DOM.describeNode':
+				lb = params['backendNodeId']
+				if describe_hook:
+					describe_hook(lb)
+				return {'node': dom_by_lb[lb]}
 			if method == 'DOM.resolveNode':
-				if resolve_error:
-					raise RuntimeError('node detached')
+				if resolve_exc is not None:
+					raise resolve_exc
+				assert params.get('executionContextId') == 77
 				return {'object': {'objectId': f'lb-{params["backendNodeId"]}'}}
 			if method == 'Runtime.callFunctionOn':
 				if eval_exception:
 					return {'exceptionDetails': {'text': 'Uncaught'}}
-				return {'result': {'objectId': 'arr-1'}}
-			if method == 'Runtime.getProperties':
-				return {
-					'result': [{'name': str(i), 'value': {'objectId': f'opt-{bid}'}} for i, bid in enumerate(selected_bids)]
-					+ [{'name': 'length', 'value': {'type': 'number', 'value': len(selected_bids)}}]
-				}
-			if method == 'DOM.describeNode':
-				bid = int(params['objectId'].split('-', 1)[1])
-				return {'node': {'backendNodeId': bid}}
+				lb = int(params['objectId'].split('-', 1)[1])
+				return {'result': {'value': sel_by_lb[lb]}}
 			if method == 'Runtime.releaseObjectGroup':
 				released.append(params['objectGroup'])
 				return {}
@@ -518,45 +575,101 @@ def test_disabled_selected_options_unit(monkeypatch):
 			)
 			monkeypatch.setattr(ax, '_visible_text', lambda: '')
 			monkeypatch.setattr(ax, '_nav_error', lambda url: None)
-			return str(ax.state()), calls, released
+			return str(ax.state(max=max_chars)), calls, released
 		finally:
 			ax._pool.shutdown(wait=False)
 
-	# 1. Enabled listbox with AX selected already present -> zero DOM.resolveNode / Runtime.callFunctionOn calls.
+	# 1. Enabled listbox with AX selected already present -> zero extra CDP calls.
 	enabled_nodes = [
 		ax_node('1', 'RootWebArea', kids=['2']),
 		ax_node('2', 'listbox', 'Enabled', bid=10, kids=['3', '4'], props={'focusable': True}),
 		ax_node('3', 'option', 'One', bid=11, props={'focusable': True, 'selected': True}),
 		ax_node('4', 'option', 'Two', bid=12, props={'focusable': True, 'selected': False}),
 	]
-	out, calls, released = run_state(enabled_nodes, selected_bids=(11,))
+	out, calls, released = run_state(enabled_nodes)
 	assert '[11] option "One" selected' in out and '[12] option "Two"\n' in out
-	assert 'DOM.resolveNode' not in calls and 'Runtime.callFunctionOn' not in calls and not released
+	assert set(calls) == {'Accessibility.getFullAXTree', 'Page.getFrameTree'} and not released
 
-	# 2. Disabled listbox omitting AX selected -> resolves selectedOptions, respects explicit selected=False, releases group.
-	disabled_nodes = [
+	# 2. 1,000 selected options in one disabled <select> -> constant 5 extra CDP calls (O(1)), not O(N).
+	n_opts = 1000
+	many_bids = list(range(100, 100 + n_opts))
+	many_nodes = [
 		ax_node('1', 'RootWebArea', kids=['2']),
+		ax_node('2', 'listbox', 'Many', bid=50, kids=[f'o{i}' for i in range(n_opts)], props={'disabled': True}),
+		*[ax_node(f'o{i}', 'option', f'Opt{i}', bid=100 + i, props={'disabled': True, 'focusable': True}) for i in range(n_opts)],
+	]
+	out, calls, released = run_state(
+		many_nodes,
+		dom_by_lb={50: select_dom(many_bids)},
+		sel_by_lb={50: {'n': n_opts, 'sel': list(range(n_opts))}},
+		max_chars=50_000,
+	)
+	extra = [c for c in calls if c not in ('Accessibility.getFullAXTree', 'Page.getFrameTree')]
+	assert extra == [
+		'DOM.describeNode',
+		'Page.createIsolatedWorld',
+		'DOM.resolveNode',
+		'Runtime.callFunctionOn',
+		'Runtime.releaseObjectGroup',
+	]
+	assert '[100] option "Opt0" selected' in out and '[1099] option "Opt999" selected' in out
+	assert len(released) == 1
+
+	# 3. Explicit AX selected=False preserved; non-<select> ARIA listbox stops after DOM.describeNode (no JS).
+	disabled_nodes = [
+		ax_node('1', 'RootWebArea', kids=['2', '6']),
 		ax_node('2', 'listbox', 'Disabled', bid=20, kids=['3', '4', '5'], props={'disabled': True}),
 		ax_node('3', 'option', 'Alpha', bid=21, props={'disabled': True, 'focusable': True}),
 		ax_node('4', 'option', 'Beta', bid=22, props={'disabled': True, 'focusable': True}),
 		ax_node('5', 'option', 'ExplicitFalse', bid=23, props={'disabled': True, 'selected': False}),
+		ax_node('6', 'listbox', 'CustomAria', bid=30, kids=['7'], props={'disabled': True}),
+		ax_node('7', 'option', 'CustomOpt', bid=31, props={'disabled': True}),
 	]
-	out, calls, released = run_state(disabled_nodes, selected_bids=(21, 23))
-	assert '[20] listbox "Disabled" disabled' in out
-	assert '[21] option "Alpha" selected\n' in out, out
-	assert '[22] option "Beta"\n' in out, out
-	assert '[23] option "ExplicitFalse" disabled\n' in out, out  # explicit AX selected=False must not be overridden
-	assert len(released) == 1
+	out, calls, released = run_state(
+		disabled_nodes,
+		dom_by_lb={20: select_dom([21, 22, 23]), 30: select_dom([], tag='DIV')},
+		sel_by_lb={20: {'n': 3, 'sel': [0, 2]}},
+	)
+	assert '[21] option "Alpha" selected' in out
+	assert '[22] option "Beta"\n' in out
+	assert '[23] option "ExplicitFalse" disabled\n' in out  # explicit AX selected=False must not be overridden
+	assert calls.count('DOM.resolveNode') == 1 and len(released) == 1  # DIV listbox never resolved
 
-	# 3. Runtime.callFunctionOn exceptionDetails degrades cleanly and still releases objectGroup.
-	out, calls, released = run_state(disabled_nodes, selected_bids=(21,), eval_exception=True)
-	assert '[20] listbox "Disabled" disabled' in out and '[21] option "Alpha"\n' in out
-	assert len(released) == 1
+	# 4. Option-count mismatch and JS exceptionDetails both fail closed and still release objectGroup.
+	single_lb = disabled_nodes[:5]
+	single_lb[0] = ax_node('1', 'RootWebArea', kids=['2'])
+	out, _, released = run_state(single_lb, dom_by_lb={20: select_dom([21, 22, 23])}, sel_by_lb={20: {'n': 2, 'sel': [0]}})
+	assert '[21] option "Alpha"\n' in out and len(released) == 1
+	out, _, released = run_state(
+		single_lb, dom_by_lb={20: select_dom([21, 22, 23])}, sel_by_lb={20: {'n': 3, 'sel': [0]}}, eval_exception=True
+	)
+	assert '[21] option "Alpha"\n' in out and len(released) == 1
 
-	# 4. DOM.resolveNode failure degrades cleanly without crashing state().
-	out, calls, released = run_state(disabled_nodes, selected_bids=(21,), resolve_error=True)
-	assert '[20] listbox "Disabled" disabled' in out and '[21] option "Alpha"\n' in out
-	assert not released
+	# 5. DOM.resolveNode failure (both node-not-found and TimeoutError) still attempts Runtime.releaseObjectGroup.
+	for err in (RuntimeError('CDP -32000: No node with given id found'), TimeoutError('timed out')):
+		out, _, released = run_state(
+			single_lb, dom_by_lb={20: select_dom([21, 22, 23])}, sel_by_lb={20: {'n': 3, 'sel': [0]}}, resolve_exc=err
+		)
+		assert '[21] option "Alpha"\n' in out and len(released) == 1
+
+	# 6. Consecutive timeouts honor SELECTED_OPTIONS_BUDGET_S and stop issuing requests once the budget expires.
+	monkeypatch.setattr(ax_mod, 'SELECTED_OPTIONS_BUDGET_S', 0.05)
+	many_lbs = [ax_node('1', 'RootWebArea', kids=[f'lb{i}' for i in range(20)])]
+	dom_lbs = {}
+	for i in range(20):
+		lb_bid, opt_bid = 200 + i * 2, 201 + i * 2
+		many_lbs.append(ax_node(f'lb{i}', 'listbox', f'L{i}', bid=lb_bid, kids=[f'op{i}'], props={'disabled': True}))
+		many_lbs.append(ax_node(f'op{i}', 'option', f'O{i}', bid=opt_bid, props={'disabled': True, 'focusable': True}))
+		dom_lbs[lb_bid] = select_dom([opt_bid])
+
+	def slow_timeout(_lb):
+		time.sleep(0.06)
+		raise TimeoutError('slow cdp')
+
+	out, calls, _ = run_state(many_lbs, dom_by_lb=dom_lbs, describe_hook=slow_timeout)
+	# Pool has 8 workers; once the first wave exceeds the 50 ms budget, the remaining 12 listboxes never call CDP.
+	assert calls.count('DOM.describeNode') <= 8, calls.count('DOM.describeNode')
+	assert '[200] listbox "L0" disabled' in out
 
 
 async def test_state_keeps_non_breaking_spaces(repl, site):
