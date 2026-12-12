@@ -1408,7 +1408,11 @@ async def run(
 	if forms:  # model text, thinking and tool-call args can quote a secret read off a screenshot, and browser-use quotes
 		# them back in requests: the delivery repair turn quotes the reply, a schema error echoes the rejected input
 		messages = [replace(m, parts=[redact_part(p, forms) for p in m.parts]) for m in messages]
-	return AgentHistoryList(status, text, output, steps, duration, usage, cost, partial, error, messages, success)
+	return AgentHistoryList(
+		status, text, output, steps, duration, usage, cost, partial, error, messages, success,
+		budget_hit=session.budget_hit if session.finalizing else None,
+		finish_via=session.finish_via if status == 'completed' else None,
+	)
 
 
 def redact_part(part: Any, forms: list[tuple[str, str]]) -> Any:

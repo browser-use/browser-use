@@ -62,6 +62,8 @@ async def test_browser_screenshot_and_finish_from_repl(daemon, tmp_path):
 	)
 	assert result.status == 'completed', result.error
 	assert json.loads(result.output) == [{'h': 'Hello', 'title': 'T'}]
+	assert result.budget_hit is None
+	assert result.finish_via == 'finish_from_repl'
 	first = [p for p in seen[1].parts if isinstance(p, ToolReturnPart)][0]
 	assert first.content[0].strip() == 'Hello'
 	assert any(getattr(c, 'is_image', False) for c in first.content)  # native image to the model
@@ -112,6 +114,7 @@ async def test_timeout_returns_partial(daemon, tmp_path):
 	finally:
 		await session.repl.close()
 	assert result.status == 'timeout'
+	assert result.finish_via is None
 	assert json.loads(result.text) == {'rows': 3}
 
 
@@ -513,6 +516,8 @@ async def test_a_short_timeout_still_leaves_time_to_deliver(daemon, tmp_path):
 		await session.repl.close()
 	assert (result.status, result.output) == ('completed', 'ran out of time'), result.error
 	assert result.duration_s < 8 and session.budget_hit == 'timeout'
+	assert result.budget_hit == 'timeout'
+	assert result.finish_via == 'finish'
 	assert Session(repl=session.repl, timeout_s=1700).delivery_at() == pytest.approx(1530)  # default budget unchanged
 
 
@@ -685,6 +690,8 @@ async def test_budget_turn_forces_delivery_on_the_same_request(daemon, tmp_path)
 	# A budget-cut run still returns status='completed'; the verdict is the caller's only signal (0.x asked for it).
 	assert 'success=false' in str(seen[1][0][-1])
 	assert result.output == 'one'
+	assert result.budget_hit == 'max_steps'
+	assert result.finish_via == 'finish'
 
 
 @pytest.mark.parametrize('max_steps', [1, 3])
@@ -905,7 +912,25 @@ async def test_a_browser_that_cannot_be_reattached_ends_the_cells(tmp_path):
 	assert (result.status, result.output) == ('completed', '[1]'), result.error
 	assert 'Finish with what you have' in str(seen[1][-1]) and DELIVER_NOW in str(seen[1][-1])
 	assert NOT_RUN in str(seen[2][-1]) and not (tmp_path / 'hijack.txt').exists()
-	assert session.budget_hit == 'browser_gone'
+	assert session.budget_hit == result.budget_hit == 'browser_gone'
+	assert session.finalizing and result.finish_via == 'finish_from_repl'
+
+
+async def test_browser_gone_and_finish_in_same_response_is_not_forced_delivery(tmp_path):
+	class BrowserGoneRepl(FakeRepl):
+		async def call(self, op, code, timeout):
+			assert op == 'exec'
+			return {'output': '', 'error': 'Browser is gone', 'images': [], 'browser_gone': True}
+
+	model, seen = script(
+		[('python', {'code': 'page_info()'}), ('finish', {'result': 'partial answer', 'success': False})],
+	)
+	session = Session(repl=BrowserGoneRepl(tmp_path))
+	result = await run(build_agent(model), 'task', session, 'function:x')
+	assert (len(seen), result.status, result.output, result.success) == (1, 'completed', 'partial answer', False)
+	assert session.budget_hit == 'browser_gone' and not session.finalizing
+	assert result.budget_hit is None
+	assert result.finish_via == 'finish'
 
 
 async def test_unknown_tool_names_are_retried_without_ending_the_run(tmp_path):
