@@ -518,40 +518,71 @@ def test_disabled_selected_options_unit(monkeypatch):
 			n['backendDOMNodeId'] = bid
 		return n
 
-	def select_dom(option_bids, *, tag='SELECT'):
-		return {
-			'nodeName': tag,
-			'nodeType': 1,
-			'children': [{'nodeName': 'OPTION', 'nodeType': 1, 'backendNodeId': bid} for bid in option_bids],
-		}
+	def select_dom(options, *, tag='SELECT'):
+		"""options: list of (bid, text) or (bid, value, text)."""
+		children = []
+		for item in options:
+			if len(item) == 2:
+				bid, text = item
+				attrs = []
+			else:
+				bid, value, text = item
+				attrs = ['value', value]
+			children.append(
+				{
+					'nodeName': 'OPTION',
+					'nodeType': 1,
+					'backendNodeId': bid,
+					'attributes': attrs,
+					'children': [{'nodeType': 3, 'nodeName': '#text', 'nodeValue': text}],
+				}
+			)
+		return {'nodeName': tag, 'nodeType': 1, 'children': children}
+
+	def sigs_for(options):
+		out = []
+		for item in options:
+			if len(item) == 2:
+				_, text = item
+				value = ''
+			else:
+				_, value, text = item
+			out.append(['', value, '', text])
+		return out
 
 	def run_state(
 		nodes,
 		*,
 		dom_by_lb=None,
 		sel_by_lb=None,
+		world_exc=None,
 		resolve_exc=None,
 		eval_exception=False,
-		describe_hook=None,
+		on_call=None,
 		max_chars=3000,
 	):
 		calls = []
+		timeouts = []
 		released = []
 		dom_by_lb = dom_by_lb or {}
 		sel_by_lb = sel_by_lb or {}
 
 		def fake_cdp(method, session_id=None, **params):
 			calls.append(method)
+			if '_response_timeout' in params:
+				timeouts.append((method, params['_response_timeout']))
+			if on_call:
+				on_call(method, params)
 			if method == 'Accessibility.getFullAXTree':
 				return {'nodes': nodes}
 			if method == 'Page.getFrameTree':
 				return {'frameTree': {'frame': {'id': 'f1'}}}
 			if method == 'Page.createIsolatedWorld':
+				if world_exc is not None:
+					raise world_exc
 				return {'executionContextId': 77}
 			if method == 'DOM.describeNode':
 				lb = params['backendNodeId']
-				if describe_hook:
-					describe_hook(lb)
 				return {'node': dom_by_lb[lb]}
 			if method == 'DOM.resolveNode':
 				if resolve_exc is not None:
@@ -564,7 +595,7 @@ def test_disabled_selected_options_unit(monkeypatch):
 				lb = int(params['objectId'].split('-', 1)[1])
 				return {'result': {'value': sel_by_lb[lb]}}
 			if method == 'Runtime.releaseObjectGroup':
-				released.append(params['objectGroup'])
+				released.append((params['objectGroup'], params.get('_response_timeout')))
 				return {}
 			raise AssertionError(f'unexpected CDP call: {method} {params}')
 
@@ -575,7 +606,7 @@ def test_disabled_selected_options_unit(monkeypatch):
 			)
 			monkeypatch.setattr(ax, '_visible_text', lambda: '')
 			monkeypatch.setattr(ax, '_nav_error', lambda url: None)
-			return str(ax.state(max=max_chars)), calls, released
+			return str(ax.state(max=max_chars)), calls, timeouts, released
 		finally:
 			ax._pool.shutdown(wait=False)
 
@@ -586,22 +617,22 @@ def test_disabled_selected_options_unit(monkeypatch):
 		ax_node('3', 'option', 'One', bid=11, props={'focusable': True, 'selected': True}),
 		ax_node('4', 'option', 'Two', bid=12, props={'focusable': True, 'selected': False}),
 	]
-	out, calls, released = run_state(enabled_nodes)
+	out, calls, _, released = run_state(enabled_nodes)
 	assert '[11] option "One" selected' in out and '[12] option "Two"\n' in out
 	assert set(calls) == {'Accessibility.getFullAXTree', 'Page.getFrameTree'} and not released
 
 	# 2. 1,000 selected options in one disabled <select> -> constant 5 extra CDP calls (O(1)), not O(N).
 	n_opts = 1000
-	many_bids = list(range(100, 100 + n_opts))
+	many_opts = [(100 + i, f'v{i}', f'Opt{i}') for i in range(n_opts)]
 	many_nodes = [
 		ax_node('1', 'RootWebArea', kids=['2']),
 		ax_node('2', 'listbox', 'Many', bid=50, kids=[f'o{i}' for i in range(n_opts)], props={'disabled': True}),
 		*[ax_node(f'o{i}', 'option', f'Opt{i}', bid=100 + i, props={'disabled': True, 'focusable': True}) for i in range(n_opts)],
 	]
-	out, calls, released = run_state(
+	out, calls, _, released = run_state(
 		many_nodes,
-		dom_by_lb={50: select_dom(many_bids)},
-		sel_by_lb={50: {'n': n_opts, 'sel': list(range(n_opts))}},
+		dom_by_lb={50: select_dom(many_opts)},
+		sel_by_lb={50: {'sigs': sigs_for(many_opts), 'sel': list(range(n_opts))}},
 		max_chars=50_000,
 	)
 	extra = [c for c in calls if c not in ('Accessibility.getFullAXTree', 'Page.getFrameTree')]
@@ -616,6 +647,7 @@ def test_disabled_selected_options_unit(monkeypatch):
 	assert len(released) == 1
 
 	# 3. Explicit AX selected=False preserved; non-<select> ARIA listbox stops after DOM.describeNode (no JS).
+	disabled_opts = [(21, 'a', 'Alpha'), (22, 'b', 'Beta'), (23, 'c', 'ExplicitFalse')]
 	disabled_nodes = [
 		ax_node('1', 'RootWebArea', kids=['2', '6']),
 		ax_node('2', 'listbox', 'Disabled', bid=20, kids=['3', '4', '5'], props={'disabled': True}),
@@ -625,50 +657,101 @@ def test_disabled_selected_options_unit(monkeypatch):
 		ax_node('6', 'listbox', 'CustomAria', bid=30, kids=['7'], props={'disabled': True}),
 		ax_node('7', 'option', 'CustomOpt', bid=31, props={'disabled': True}),
 	]
-	out, calls, released = run_state(
+	out, calls, _, released = run_state(
 		disabled_nodes,
-		dom_by_lb={20: select_dom([21, 22, 23]), 30: select_dom([], tag='DIV')},
-		sel_by_lb={20: {'n': 3, 'sel': [0, 2]}},
+		dom_by_lb={20: select_dom(disabled_opts), 30: select_dom([], tag='DIV')},
+		sel_by_lb={20: {'sigs': sigs_for(disabled_opts), 'sel': [0, 2]}},
 	)
 	assert '[21] option "Alpha" selected' in out
 	assert '[22] option "Beta"\n' in out
 	assert '[23] option "ExplicitFalse" disabled\n' in out  # explicit AX selected=False must not be overridden
 	assert calls.count('DOM.resolveNode') == 1 and len(released) == 1  # DIV listbox never resolved
 
-	# 4. Option-count mismatch and JS exceptionDetails both fail closed and still release objectGroup.
+	# 4. Same-length DOM reorder ([A, B] -> [B, A]) between describeNode and callFunctionOn fails closed.
 	single_lb = disabled_nodes[:5]
 	single_lb[0] = ax_node('1', 'RootWebArea', kids=['2'])
-	out, _, released = run_state(single_lb, dom_by_lb={20: select_dom([21, 22, 23])}, sel_by_lb={20: {'n': 2, 'sel': [0]}})
-	assert '[21] option "Alpha"\n' in out and len(released) == 1
-	out, _, released = run_state(
-		single_lb, dom_by_lb={20: select_dom([21, 22, 23])}, sel_by_lb={20: {'n': 3, 'sel': [0]}}, eval_exception=True
+	reordered_sigs = [sigs_for(disabled_opts)[1], sigs_for(disabled_opts)[0], sigs_for(disabled_opts)[2]]
+	out, _, _, released = run_state(
+		single_lb,
+		dom_by_lb={20: select_dom(disabled_opts)},
+		sel_by_lb={20: {'sigs': reordered_sigs, 'sel': [1]}},
+	)
+	assert '[21] option "Alpha"\n' in out and '[22] option "Beta"\n' in out and len(released) == 1
+
+	# 5. Isolated-world creation failure fails closed: never resolves or runs JS in main world.
+	out, calls, _, released = run_state(
+		single_lb,
+		dom_by_lb={20: select_dom(disabled_opts)},
+		sel_by_lb={20: {'sigs': sigs_for(disabled_opts), 'sel': [0]}},
+		world_exc=RuntimeError('isolated world unavailable'),
+	)
+	assert '[21] option "Alpha"\n' in out
+	assert 'DOM.resolveNode' not in calls and 'Runtime.callFunctionOn' not in calls and not released
+
+	# 6. JS exceptionDetails and DOM.resolveNode failures (missing node + timeout) fail closed and still release group.
+	out, _, _, released = run_state(
+		single_lb,
+		dom_by_lb={20: select_dom(disabled_opts)},
+		sel_by_lb={20: {'sigs': sigs_for(disabled_opts), 'sel': [0]}},
+		eval_exception=True,
 	)
 	assert '[21] option "Alpha"\n' in out and len(released) == 1
-
-	# 5. DOM.resolveNode failure (both node-not-found and TimeoutError) still attempts Runtime.releaseObjectGroup.
 	for err in (RuntimeError('CDP -32000: No node with given id found'), TimeoutError('timed out')):
-		out, _, released = run_state(
-			single_lb, dom_by_lb={20: select_dom([21, 22, 23])}, sel_by_lb={20: {'n': 3, 'sel': [0]}}, resolve_exc=err
+		out, _, _, released = run_state(
+			single_lb,
+			dom_by_lb={20: select_dom(disabled_opts)},
+			sel_by_lb={20: {'sigs': sigs_for(disabled_opts), 'sel': [0]}},
+			resolve_exc=err,
 		)
 		assert '[21] option "Alpha"\n' in out and len(released) == 1
 
-	# 6. Consecutive timeouts honor SELECTED_OPTIONS_BUDGET_S and stop issuing requests once the budget expires.
-	monkeypatch.setattr(ax_mod, 'SELECTED_OPTIONS_BUDGET_S', 0.05)
+	# 7. Simulated clock: shrinking read-phase _response_timeout honors SELECTED_OPTIONS_BUDGET_S,
+	# stops issuing further reads once exhausted, and cleanup still uses SELECTED_OPTIONS_RELEASE_S.
+	clock = [100.0]
+	monkeypatch.setattr(ax_mod.time, 'monotonic', lambda: clock[0])
+
+	def advance_on_read(method, _params):
+		if method == 'DOM.describeNode':
+			clock[0] += 0.5
+		elif method == 'Page.createIsolatedWorld':
+			clock[0] += 0.5
+		elif method == 'DOM.resolveNode':
+			clock[0] += 1.5  # crosses the 2.0 s read budget during resolve
+			raise TimeoutError('resolve timed out')
+
+	out, calls, timeouts, released = run_state(
+		single_lb,
+		dom_by_lb={20: select_dom(disabled_opts)},
+		sel_by_lb={20: {'sigs': sigs_for(disabled_opts), 'sel': [0]}},
+		on_call=advance_on_read,
+	)
+	assert '[21] option "Alpha"\n' in out
+	assert timeouts == [
+		('DOM.describeNode', 2.0),
+		('Page.createIsolatedWorld', 1.5),
+		('DOM.resolveNode', 1.0),
+		('Runtime.releaseObjectGroup', ax_mod.SELECTED_OPTIONS_RELEASE_S),
+	], timeouts
+	assert 'Runtime.callFunctionOn' not in calls and len(released) == 1
+
+	# Once the read budget expires across many listboxes, remaining listboxes stop calling CDP.
+	clock[0] = 200.0
 	many_lbs = [ax_node('1', 'RootWebArea', kids=[f'lb{i}' for i in range(20)])]
 	dom_lbs = {}
 	for i in range(20):
 		lb_bid, opt_bid = 200 + i * 2, 201 + i * 2
 		many_lbs.append(ax_node(f'lb{i}', 'listbox', f'L{i}', bid=lb_bid, kids=[f'op{i}'], props={'disabled': True}))
 		many_lbs.append(ax_node(f'op{i}', 'option', f'O{i}', bid=opt_bid, props={'disabled': True, 'focusable': True}))
-		dom_lbs[lb_bid] = select_dom([opt_bid])
+		dom_lbs[lb_bid] = select_dom([(opt_bid, f'O{i}')])
 
-	def slow_timeout(_lb):
-		time.sleep(0.06)
-		raise TimeoutError('slow cdp')
+	def exhaust_budget(method, _params):
+		if method == 'DOM.describeNode':
+			clock[0] += ax_mod.SELECTED_OPTIONS_BUDGET_S + 0.1
+			raise TimeoutError('slow cdp')
 
-	out, calls, _ = run_state(many_lbs, dom_by_lb=dom_lbs, describe_hook=slow_timeout)
-	# Pool has 8 workers; once the first wave exceeds the 50 ms budget, the remaining 12 listboxes never call CDP.
-	assert calls.count('DOM.describeNode') <= 8, calls.count('DOM.describeNode')
+	out, calls, timeouts, _ = run_state(many_lbs, dom_by_lb=dom_lbs, on_call=exhaust_budget)
+	assert 1 <= calls.count('DOM.describeNode') <= 8, calls.count('DOM.describeNode')
+	assert all(t <= ax_mod.SELECTED_OPTIONS_BUDGET_S for m, t in timeouts if m == 'DOM.describeNode')
 	assert '[200] listbox "L0" disabled' in out
 
 

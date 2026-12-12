@@ -36,7 +36,8 @@ CONTEXT_LOSS = re.compile(
 	r'Inspected target navigated|Target closed|No frame'
 )
 CDP_TIMEOUT_MS = 15_000  # Pi page.evaluate bounds execution in Chrome by operationTimeoutMs (default 15 s)
-SELECTED_OPTIONS_BUDGET_S = 2.0  # total wall-time cap for reading disabled <select> selections during bu.state()
+SELECTED_OPTIONS_BUDGET_S = 2.0  # read-phase wall-time budget for disabled <select> lookup during bu.state()
+SELECTED_OPTIONS_RELEASE_S = 0.5  # separate short timeout for Runtime.releaseObjectGroup cleanup after a read timeout
 EVENT_BUFFER = 500  # browser-harness daemon's own event buffer size
 SURROGATE = re.compile('[\ud800-\udfff]')  # lone halves of a cut emoji: Python's utf-8 stdout refuses them
 
@@ -258,16 +259,16 @@ ACTIVE_VALUE_JS = r"""() => {
 VALUE_JS = "function(){const e=this.nodeType===1?this:this.parentElement;return e.isContentEditable?e.innerText:(e.value??'');}"
 
 # Chromium omits the AX selected property on disabled <option> elements (disabled <select multiple>, size>1,
-# <fieldset disabled>, disabled <optgroup>/<option>): read live option selection indices from the owning <select>
-# in an isolated world (with native prototype getters as fallback) so page overrides cannot tamper with the result.
+# <fieldset disabled>, disabled <optgroup>/<option>): read live option selection indices + per-option signatures
+# from the owning <select> in a per-frame isolated world so page overrides cannot tamper with the result and
+# concurrent DOM reorders fail closed.
 SELECTED_OPTIONS_JS = (
-	"function(){if(!this||this.nodeType!==1||(this.tagName||'').toUpperCase()!=='SELECT')return null;"
-	'const w=this.ownerDocument&&this.ownerDocument.defaultView;'
-	"const od=w&&w.HTMLSelectElement&&Object.getOwnPropertyDescriptor(w.HTMLSelectElement.prototype,'options');"
-	"const sd=w&&w.HTMLOptionElement&&Object.getOwnPropertyDescriptor(w.HTMLOptionElement.prototype,'selected');"
-	'const opts=od&&od.get?od.get.call(this):this.options;if(!opts)return null;'
-	'const sel=[];for(let i=0;i<opts.length;i++){const o=opts[i];if(sd&&sd.get?sd.get.call(o):o.selected)sel.push(i);}'
-	'return {n:opts.length,sel:sel};}'
+	"function(){if(!this||this.nodeType!==1||(this.tagName||'').toUpperCase()!=='SELECT'||!this.options)return null;"
+	'const opts=this.options,sigs=[],sel=[];'
+	'for(let i=0;i<opts.length;i++){const o=opts[i];'
+	"sigs.push([(o.getAttribute('id')||'').slice(0,64),(o.getAttribute('value')||'').slice(0,64),"
+	"(o.getAttribute('label')||'').slice(0,64),(o.textContent||'').slice(0,64)]);"
+	'if(o.selected)sel.push(i);}return {sigs:sigs,sel:sel};}'
 )
 
 
@@ -306,9 +307,27 @@ def _disabled_option_listboxes(frames: list[dict]) -> list[tuple[str | None, int
 	return [(frame_id, listbox_id) for listbox_id, frame_id in found.items()]
 
 
-def _dom_option_bids(node: dict) -> list[int]:
-	"""backendNodeIds of <option> descendants of a <select> in DOM tree order (matching select.options)."""
+def _dom_text(node: dict) -> str:
+	"""Raw textContent of a DOM.describeNode subtree (Text and CDATASection nodes in tree order)."""
+	parts: list[str] = []
+	stack = list(reversed(node.get('children') or []))
+	while stack:
+		ch = stack.pop()
+		if not isinstance(ch, dict):
+			continue
+		ntype = ch.get('nodeType')
+		if ntype in (3, 4):
+			if val_str := ch.get('nodeValue'):
+				parts.append(val_str)
+		elif ntype == 1:
+			stack.extend(reversed(ch.get('children') or []))
+	return ''.join(parts)
+
+
+def _dom_option_entries(node: dict) -> tuple[list[int], list[list[str]]]:
+	"""(backendNodeIds, signatures) of <option> descendants of a <select> in DOM tree order."""
 	bids: list[int] = []
+	sigs: list[list[str]] = []
 	stack = list(reversed(node.get('children') or []))
 	while stack:
 		ch = stack.pop()
@@ -317,10 +336,20 @@ def _dom_option_bids(node: dict) -> list[int]:
 		tag = (ch.get('nodeName') or '').upper()
 		if tag == 'OPTION':
 			if bid := ch.get('backendNodeId'):
+				raw_attrs = ch.get('attributes') or []
+				attrs = {raw_attrs[i]: raw_attrs[i + 1] for i in range(0, len(raw_attrs) - 1, 2)}
 				bids.append(bid)
+				sigs.append(
+					[
+						attrs.get('id', '')[:64],
+						attrs.get('value', '')[:64],
+						attrs.get('label', '')[:64],
+						_dom_text(ch)[:64],
+					]
+				)
 		elif tag not in ('SELECT', 'TEMPLATE'):
 			stack.extend(reversed(ch.get('children') or []))
-	return bids
+	return bids, sigs
 
 
 class AxHelpers:
@@ -747,7 +776,8 @@ class AxHelpers:
 
 	def _selected_options(self, listboxes: list[tuple[str | None, int]]) -> set[int]:
 		"""backendDOMNodeIds of selected <option>s in listboxes whose disabled options lost AX selected.
-		O(1) CDP calls per listbox regardless of selected option count, bounded by SELECTED_OPTIONS_BUDGET_S."""
+		O(1) CDP calls per listbox regardless of selected option count. Read calls share SELECTED_OPTIONS_BUDGET_S;
+		objectGroup release uses a separate short SELECTED_OPTIONS_RELEASE_S timeout so handles still free on timeout."""
 		if not listboxes:
 			return set()
 		deadline = time.monotonic() + SELECTED_OPTIONS_BUDGET_S
@@ -786,22 +816,27 @@ class AxHelpers:
 				node = self.cdp('DOM.describeNode', backendNodeId=listbox_id, depth=-1, _response_timeout=rem).get('node') or {}
 				if (node.get('nodeName') or '').upper() != 'SELECT':
 					return set()
-				option_bids = _dom_option_bids(node)
+				option_bids, option_sigs = _dom_option_entries(node)
 				if not option_bids:
 					return set()
+				# Fail closed if no isolated world is available: never evaluate in the untrusted main world.
 				ctx = isolated_ctx(frame_id)
+				if ctx is None:
+					return set()
 				rem = deadline - time.monotonic()
 				if rem <= 0:
 					return set()
-				resolve_params: dict[str, Any] = {
-					'backendNodeId': listbox_id,
-					'objectGroup': group,
-					'_response_timeout': rem,
-				}
-				if ctx is not None:
-					resolve_params['executionContextId'] = ctx
 				resolve_sent = True
-				oid = (self.cdp('DOM.resolveNode', **resolve_params).get('object') or {}).get('objectId')
+				oid = (
+					self.cdp(
+						'DOM.resolveNode',
+						backendNodeId=listbox_id,
+						objectGroup=group,
+						executionContextId=ctx,
+						_response_timeout=rem,
+					).get('object')
+					or {}
+				).get('objectId')
 				if not oid:
 					return set()
 				rem = deadline - time.monotonic()
@@ -817,7 +852,7 @@ class AxHelpers:
 				if r.get('exceptionDetails'):
 					return set()
 				res = (r.get('result') or {}).get('value')
-				if not isinstance(res, dict) or res.get('n') != len(option_bids) or not isinstance(res.get('sel'), list):
+				if not isinstance(res, dict) or res.get('sigs') != option_sigs or not isinstance(res.get('sel'), list):
 					return set()
 				return {option_bids[i] for i in res['sel'] if type(i) is int and 0 <= i < len(option_bids)}
 			except Exception:
@@ -825,7 +860,11 @@ class AxHelpers:
 			finally:
 				if resolve_sent:
 					try:
-						self.cdp('Runtime.releaseObjectGroup', objectGroup=group, _response_timeout=0.5)
+						self.cdp(
+							'Runtime.releaseObjectGroup',
+							objectGroup=group,
+							_response_timeout=SELECTED_OPTIONS_RELEASE_S,
+						)
 					except Exception:
 						pass
 
