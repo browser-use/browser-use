@@ -313,6 +313,9 @@ def sweep_stale_dirs(root: Path | None = None) -> None:
 	a profile copy holds the user's cookies and saved passwords. A dir whose owner still runs stays locked."""
 	for d in Path(root or tempfile.gettempdir()).glob(f'{TMP_PREFIX}*'):
 		try:
+			# another user's dir in a shared /tmp: not ours to judge, and _rmtree's touch() would follow their symlinks
+			if sys.platform != 'win32' and d.lstat().st_uid != os.geteuid():
+				continue
 			if time.time() - (d / OWNER).stat().st_mtime < 60:  # just created: its owner may not hold the lock yet
 				continue
 			with open(d / OWNER, 'r+b') as f:
@@ -320,7 +323,19 @@ def sweep_stale_dirs(root: Path | None = None) -> None:
 					continue
 		except OSError:  # no owner file (another process is creating the dir) or unreadable: not ours to judge
 			continue
-		shutil.rmtree(d, ignore_errors=True)
+		_rmtree(d)
+
+
+def _rmtree(d: Path) -> bool:
+	"""Delete d; whether it is gone. One a file lock keeps (Windows: Chrome's helper processes hold chrome.log, their
+	stderr, a moment after the browser exits) gets an unlocked OWNER back: rmtree deleted it first, and sweep_stale_dirs
+	deletes only a dir that has one, so the profile copy stayed on disk for good."""
+	shutil.rmtree(d, ignore_errors=True)
+	if not d.exists():
+		return True
+	with contextlib.suppress(OSError):
+		(d / OWNER).touch()
+	return False
 
 
 def has_display() -> bool:
@@ -487,8 +502,7 @@ class LocalBrowser:
 	def _remove_tmp(self) -> None:
 		self._owner.close()
 		for _ in range(20):  # Windows keeps files locked for a moment after the processes exit
-			shutil.rmtree(self.tmp, ignore_errors=True)
-			if not self.tmp.exists():
+			if _rmtree(self.tmp):
 				return
 			time.sleep(0.1)
 
@@ -541,6 +555,10 @@ for _ in range(20 if tmp else 0):
     shutil.rmtree(tmp, ignore_errors=True)
     if not os.path.exists(tmp):
         break
+    try:  # kept by a file lock: its OWNER back, as _rmtree does, or sweep_stale_dirs never deletes it
+        open(os.path.join(tmp, '.owner'), 'ab').close()
+    except OSError:
+        pass
     time.sleep(0.25)
 """
 
