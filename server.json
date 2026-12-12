@@ -1,6 +1,7 @@
 {
 	"$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
 	"name": "com.browser-use/browser-use",
+	"title": "Browser Use Cloud",
 	"description": "Stealth browser infrastructure for AI agents: run web tasks, fill forms, extract data.",
 	"repository": {
 		"url": "https://github.com/browser-use/browser-use",
