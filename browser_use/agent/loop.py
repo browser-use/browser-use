@@ -18,6 +18,7 @@ import uuid
 from collections.abc import AsyncGenerator, AsyncIterable, Awaitable, Callable, Sequence
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 from typing import Annotated, Any, cast
 
 import httpx2
@@ -140,6 +141,7 @@ class Session:
 	started: float = field(default_factory=time.monotonic)
 	finalizing: bool = False
 	checked_delivery: bool = False  # the delivery guard fires once; a second identical finish is accepted
+	pending_downloads: set[Path] = field(default_factory=set)  # confirmed by downloads(), copied when the run ends
 	split_delivery_step: int | None = None  # the request step whose response check_split_delivery refused (once per run)
 	success: bool | None = None  # the verdict finish/finish_from_repl must give; None for a plain-text delivery
 	messages: list[ModelMessage] = field(default_factory=list)
@@ -273,7 +275,10 @@ def check_delivery(ctx: RunContext[Session], value: Any) -> None:
 				for t in LINK.findall(text) + FILE.findall(text)
 				if not re.match(r'^([a-z][\w+.-]*:|#|//)', t, re.I)
 				# downloads land in workspace/downloads; an answer names them by file name
-				and not any((d / t.split('#')[0]).exists() for d in (s.repl.workspace, s.repl.workspace / 'downloads'))
+				and not any(
+					path.exists() or path in s.pending_downloads
+					for path in (s.repl.workspace / t.split('#')[0], s.repl.workspace / 'downloads' / t.split('#')[0])
+				)
 			}
 		)
 		if missing:
