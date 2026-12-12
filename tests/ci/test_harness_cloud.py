@@ -1370,5 +1370,5 @@ def test_start_falls_back_to_reason_when_http_error_body_read_fails(monkeypatch)
 			BrokenBodyError('https://api.browser-use.com/api/v2/browsers', 502, 'Bad Gateway', {}, None)
 		),
 	)
-	with pytest.raises(harness_cloud.CloudBrowserError, match='Browser Use Cloud refused to start a browser:'):
+	with pytest.raises(harness_cloud.CloudBrowserError, match='Browser Use Cloud refused to start a browser:.*Bad Gateway'):
 		harness_cloud.start('remote', None, {}, None)
