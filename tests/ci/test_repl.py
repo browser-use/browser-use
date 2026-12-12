@@ -489,6 +489,18 @@ def test_domain_matches(url, pattern, ok):
 	assert domain_matches(url, pattern) is ok
 
 
+def test_js_and_lowercase_hex_url_encodings_of_a_secret_are_redacted():
+	"""A page reflecting a secret in a URL uses JS encodeURIComponent, which leaves !~*'() literal
+	(unlike quote(safe='')), and servers commonly emit lowercase %xx hex: both forms reached the
+	model unredacted while the quote/quote_plus forms were caught."""
+	from browser_use.repl.session import redact
+
+	secrets = {'pw': 'p@ss w/rd!'}
+	assert redact('next=/cb?pw=p%40ss%20w%2Frd!', secrets) == 'next=/cb?pw=<secret:pw>'
+	assert redact('next=/cb?pw=p%40ss%20w%2frd%21', secrets) == 'next=/cb?pw=<secret:pw>'
+	assert redact('next=/cb?pw=p%40ss+w%2frd%21', secrets) == 'next=/cb?pw=<secret:pw>'
+
+
 async def test_close_kills_cell_processes_after_the_worker_died(tmp_path):
 	"""Roast r2-4: close() killed the process tree only while the worker was alive; after a worker crash a process a
 	cell started kept running (and could keep driving the browser)."""
