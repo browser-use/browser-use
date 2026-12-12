@@ -1331,3 +1331,44 @@ def test_harness_runs_under_this_clis_name_where_it_has_the_name_hook():
 	cli._harness_main(Hooked)
 	cli._harness_main(Old)
 	assert calls == ['browser-use', 'no hook']
+
+
+def test_start_wraps_timeout_and_http_exception_as_cloud_browser_error(monkeypatch):
+	import http.client
+
+	from browser_use import harness_cloud
+
+	monkeypatch.setattr(harness_cloud.admin, 'daemon_alive', lambda _name: False)
+	monkeypatch.setattr(harness_cloud, '_recorded_id', lambda _name: None)
+
+	for exc in (TimeoutError('timed out'), http.client.IncompleteRead(b'partial')):
+		monkeypatch.setattr(
+			harness_cloud.admin,
+			'start_remote_daemon',
+			lambda *_a, _exc=exc, **_kw: (_ for _ in ()).throw(_exc),
+		)
+		with pytest.raises(harness_cloud.CloudBrowserError, match='Could not reach Browser Use Cloud:'):
+			harness_cloud.start('remote', None, {}, None)
+
+
+def test_start_falls_back_to_reason_when_http_error_body_read_fails(monkeypatch):
+	import http.client
+	import urllib.error
+
+	from browser_use import harness_cloud
+
+	class BrokenBodyError(urllib.error.HTTPError):
+		def read(self, *_args, **_kwargs):
+			raise http.client.IncompleteRead(b'')
+
+	monkeypatch.setattr(harness_cloud.admin, 'daemon_alive', lambda _name: False)
+	monkeypatch.setattr(harness_cloud, '_recorded_id', lambda _name: None)
+	monkeypatch.setattr(
+		harness_cloud.admin,
+		'start_remote_daemon',
+		lambda *_a, **_kw: (_ for _ in ()).throw(
+			BrokenBodyError('https://api.browser-use.com/api/v2/browsers', 502, 'Bad Gateway', {}, None)
+		),
+	)
+	with pytest.raises(harness_cloud.CloudBrowserError, match='Browser Use Cloud refused to start a browser:'):
+		harness_cloud.start('remote', None, {}, None)
