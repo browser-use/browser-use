@@ -215,6 +215,25 @@ def test_urlopen_keyed_uses_a_proxy_set_after_import(monkeypatch):
 		assert any(s.startswith(b'CONNECT example.invalid:443') for s in seen), seen
 
 
+def test_urlopen_keyed_skips_system_proxy_lookup_in_forked_macos_child(monkeypatch):
+	"""In a forked macOS child, urlopen_keyed must use getproxies_environment() rather than urllib's system proxy lookup
+	(_scproxy/CoreFoundation can segfault after fork)."""
+	from browser_use import utils
+
+	monkeypatch.setattr(utils.sys, 'platform', 'darwin')
+	monkeypatch.setattr(utils, '_IMPORT_PID', -1)
+
+	def fail_system_proxies():
+		raise AssertionError('system proxy lookup must not run in a forked macOS child')
+
+	monkeypatch.setattr(urllib.request, 'getproxies', fail_system_proxies)
+	seen = _capture_proxy_connect(
+		monkeypatch,
+		lambda: utils.urlopen_keyed(urllib.request.Request('https://example.invalid/'), timeout=5),
+	)
+	assert any(s.startswith(b'CONNECT example.invalid:443') for s in seen), seen
+
+
 def test_version_does_not_pay_for_the_tls_setup():
 	"""`browser-use --version` imported browser_use.utils to install the opener: its proxy lookup made the call ~14 ms
 	slower on macOS (39 -> 55 ms)."""

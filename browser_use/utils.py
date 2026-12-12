@@ -2,6 +2,7 @@ import http.client
 import logging
 import os
 import ssl
+import sys
 import threading
 import urllib.request
 from collections.abc import Iterator
@@ -13,6 +14,7 @@ from typing import TYPE_CHECKING, Any
 logger = logging.getLogger(__name__)
 MAX_NAME_BYTES = 255  # a file name, on every common filesystem
 FD_LIMIT = 10240  # ~3 fds per live Agent (model connection, REPL socket, worker pipe): thousands of concurrent Agents
+_IMPORT_PID = os.getpid()
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -101,7 +103,11 @@ def urlopen_keyed(request: urllib.request.Request, timeout: float) -> Any:
 	URL, so a redirect to another origin would hand it the key. A 3xx raises HTTPError, as httpx does for the model calls.
 	Builds the opener per call rather than at import time so proxy variables loaded later (e.g. from .env via load_env)
 	or changed at runtime apply, and importing browser_use.utils pays no opener setup."""
-	return urllib.request.build_opener(_NoRedirect, TLSHandler).open(request, timeout=timeout)
+	handlers: list[Any] = [_NoRedirect, TLSHandler]
+	if sys.platform == 'darwin' and os.getpid() != _IMPORT_PID:
+		# a forked child: macOS's system proxy lookup (_scproxy, CoreFoundation) segfaults after fork; env proxies only
+		handlers.insert(0, urllib.request.ProxyHandler(urllib.request.getproxies_environment()))
+	return urllib.request.build_opener(*handlers).open(request, timeout=timeout)
 
 
 def raise_fd_limit() -> None:
@@ -139,8 +145,6 @@ def is_ssh() -> bool:
 
 def has_display() -> bool:
 	"""A desktop a browser can open on (browser-harness's own test): macOS and Windows always, Linux with X or Wayland."""
-	import sys
-
 	if sys.platform in ('darwin', 'win32'):
 		return True
 	return bool(os.environ.get('DISPLAY') or os.environ.get('WAYLAND_DISPLAY'))
