@@ -161,7 +161,7 @@ Current prices: https://browser-use.com/pricing.md
 - Set `start_url`
 
 **Login issues?**
-- Profile sync (easiest): `curl -fsSL https://browser-use.com/profile.sh | sh`
+- Cloud profiles (easiest): create a profile via the API/dashboard (`client.profiles.create()`) or `Browser(cloud_profile_id=...)` to reuse logins across runs
 - Secrets (per-domain credentials)
 - 1Password (most secure, auto 2FA)
 

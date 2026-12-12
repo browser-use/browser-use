@@ -87,10 +87,7 @@ await client.profiles.delete(profile.id)
 
 Upload local browser cookies to cloud profiles:
 
-```bash
-export BROWSER_USE_API_KEY=your_key
-curl -fsSL https://browser-use.com/profile.sh | sh
-```
+Create a cloud profile (`client.profiles.create()`) and open a live session with `profile_id` to log into sites once; subsequent sessions with that `profile_id` reuse the saved cookies.
 
 Opens a browser where you log into sites. Returns a `profile_id` to use in tasks.
 
@@ -98,10 +95,7 @@ Opens a browser where you log into sites. Returns a `profile_id` to use in tasks
 
 ### 1. Profile Sync (Easiest)
 
-Log in locally, sync cookies to cloud:
-```bash
-curl -fsSL https://browser-use.com/profile.sh | sh
-```
+Log in once inside a cloud session attached to a persistent `profile_id` (`client.profiles.create()`) to reuse cookies across tasks.
 
 ### 2. Secrets (Domain-Scoped)
 
