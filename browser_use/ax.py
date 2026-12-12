@@ -256,6 +256,47 @@ ACTIVE_VALUE_JS = r"""() => {
 
 VALUE_JS = "function(){const e=this.nodeType===1?this:this.parentElement;return e.isContentEditable?e.innerText:(e.value??'');}"
 
+# Chromium omits the AX selected property on disabled <option> elements (disabled <select multiple>, size>1,
+# <fieldset disabled>, disabled <optgroup>/<option>): read live selectedOptions from the owning <select>.
+SELECTED_OPTIONS_JS = (
+	"function(){const s=this&&this.nodeType===1&&(this.tagName||'').toUpperCase()==='SELECT'&&this.selectedOptions;"
+	'if(!s)return [];const o=[];for(let i=0;i<s.length;i++)o.push(s[i]);return o;}'
+)
+
+
+def _disabled_option_listboxes(frames: list[dict]) -> list[int]:
+	"""backendDOMNodeIds of listboxes that contain a disabled option with no AX selected property."""
+	found: dict[int, None] = {}
+	for frame in frames:
+		nodes = frame['nodes']
+		if not nodes:
+			continue
+		by_id = {n['nodeId']: n for n in nodes}
+		stack: list[tuple[dict | None, int | None]] = [(nodes[0], None)]
+		seen: set[str] = set()
+		while stack:
+			n, listbox_id = stack.pop()
+			if not n or n['nodeId'] in seen:
+				continue
+			seen.add(n['nodeId'])
+			role = val(n.get('role'))
+			role = '' if role is None else str(role)
+			kids = n.get('childIds') or []
+			if n.get('ignored'):
+				for c in reversed(kids):
+					stack.append((by_id.get(c), listbox_id))
+				continue
+			if any(c and val(c.get('role')) == 'MenuListPopup' for c in map(by_id.get, kids)) or role in NATIVE_INPUTS:
+				continue
+			bid = n.get('backendDOMNodeId')
+			if role == 'listbox' and bid:
+				listbox_id = bid
+			elif role == 'option' and listbox_id is not None and bid and prop(n, 'selected') is None and prop(n, 'disabled'):
+				found[listbox_id] = None
+			for c in reversed(kids):
+				stack.append((by_id.get(c), listbox_id))
+	return list(found)
+
 
 class AxHelpers:
 	"""State print and id-based actions on Chrome's accessibility tree. Raw cdp()/js() stays available."""
@@ -507,6 +548,7 @@ class AxHelpers:
 			files = files_job.result() if files_job else []
 		except Exception:
 			files = []
+		selected_options = self._selected_options(_disabled_option_listboxes(frames))
 		previous = self.last
 		self.last = {}
 		lines: list[str] = []
@@ -561,13 +603,15 @@ class AxHelpers:
 				if lines and lines[-1].lower() == name.lower():
 					lines.pop()  # its label, printed as its name
 				value = norm(val(n.get('value')))
-				checked, expanded = prop(n, 'checked'), prop(n, 'expanded')
+				checked, expanded, selected = prop(n, 'checked'), prop(n, 'expanded'), prop(n, 'selected')
+				if selected is None and role == 'option' and prop(n, 'disabled') and id in selected_options:
+					selected = True
 				states = [
 					s
 					for s in [
 						'' if checked is None else 'unchecked' if checked == 'false' else 'checked',
 						'' if expanded is None else 'expanded' if expanded else 'collapsed',
-						'selected' if prop(n, 'selected') else '',
+						'selected' if selected else '',
 						# Chrome flags aria-disabled too, but only native disabled stops input: those are never focusable.
 						'disabled' if prop(n, 'disabled') and not prop(n, 'focusable') else '',
 						'focused' if prop(n, 'focused') else '',
@@ -669,6 +713,68 @@ class AxHelpers:
 		root = self.cdp('DOM.getDocument', depth=0)['root']
 		ids = self.cdp('DOM.querySelectorAll', nodeId=root['nodeId'], selector='input[type=file]')['nodeIds']
 		return [self.cdp('DOM.describeNode', nodeId=i)['node'] for i in ids]
+
+	def _selected_options(self, listboxes: list[int]) -> set[int]:
+		"""backendDOMNodeIds of selected <option>s in listboxes whose disabled options lost AX selected."""
+		if not listboxes:
+			return set()
+
+		def one(listbox_id: int) -> set[int]:
+			group = f'bu-sel-{listbox_id}-{time.monotonic_ns()}'
+			resolved = False
+			try:
+				oid = (self.cdp('DOM.resolveNode', backendNodeId=listbox_id, objectGroup=group).get('object') or {}).get(
+					'objectId'
+				)
+				if not oid:
+					return set()
+				resolved = True
+				r = self.cdp(
+					'Runtime.callFunctionOn',
+					objectId=oid,
+					functionDeclaration=SELECTED_OPTIONS_JS,
+					returnByValue=False,
+					objectGroup=group,
+				)
+				if r.get('exceptionDetails'):
+					return set()
+				arr_id = (r.get('result') or {}).get('objectId')
+				if not arr_id:
+					return set()
+				props = self.cdp('Runtime.getProperties', objectId=arr_id, ownProperties=True).get('result') or []
+				opt_oids = [
+					p['value']['objectId']
+					for p in props
+					if (name := p.get('name', ''))
+					and name.isascii()
+					and name.isdigit()
+					and isinstance(p.get('value'), dict)
+					and p['value'].get('objectId')
+				]
+				selected: set[int] = set()
+				for opt_oid in opt_oids:
+					try:
+						bid = (self.cdp('DOM.describeNode', objectId=opt_oid).get('node') or {}).get('backendNodeId')
+						if bid:
+							selected.add(bid)
+					except Exception:
+						pass
+				return selected
+			except Exception:
+				return set()
+			finally:
+				if resolved:
+					try:
+						self.cdp('Runtime.releaseObjectGroup', objectGroup=group)
+					except Exception:
+						pass
+
+		if len(listboxes) == 1:
+			return one(listboxes[0])
+		out: set[int] = set()
+		for bids in self._pool.map(one, listboxes):
+			out.update(bids)
+		return out
 
 	def _on_node(self, id: int, fn: str, argument: Any = None) -> Any:
 		obj = self.cdp('DOM.resolveNode', backendNodeId=id)['object']

@@ -69,6 +69,45 @@ PAGES = {
 	# the-internet.herokuapp.com/basic_auth: a 401 Basic Auth challenge fails the navigation to a blank error page.
 	'/dead': '<title>Dead</title><a href="/auth">Staging site</a>',
 	'/long': '<title>Long</title>' + ''.join(f'<button>Item number {i}</button>' for i in range(60)),
+	'/disabled-select': """<title>Disabled Select</title>
+<label for=items>Selected items</label>
+<select id=items multiple disabled>
+  <option value=alpha selected>Alpha</option>
+  <option value=beta>Beta</option>
+  <option value=gamma selected>Gamma</option>
+</select>
+<label for=sized>Priority</label>
+<select id=sized size=3 disabled>
+  <option value=low>Low</option>
+  <option value=med selected>Medium</option>
+  <option value=high>High</option>
+</select>
+<fieldset disabled>
+  <label for=group>Region</label>
+  <select id=group multiple>
+    <option value=eu selected>Europe</option>
+    <option value=us>US</option>
+  </select>
+</fieldset>
+<label for=mixed>Mixed</label>
+<select id=mixed multiple>
+  <option value=locked selected disabled>Locked</option>
+  <option value=open>Open</option>
+</select>
+<label for=single>Status</label>
+<select id=single disabled><option value=active>Active</option></select>
+<div id=shost></div>
+<script>
+document.getElementById('shost').attachShadow({mode: 'open'}).innerHTML =
+  '<label for=sh>Shadow</label><select id=sh multiple disabled><option selected>ShadowA</option><option>ShadowB</option></select>';
+</script>
+<iframe src="/disabled-select-inner" style="border:0;height:120px"></iframe>""",
+	'/disabled-select-inner': """<title>Disabled Select Inner</title>
+<label for=framed>Framed</label>
+<select id=framed multiple disabled>
+  <option value=fa>FrameA</option>
+  <option value=fb selected>FrameB</option>
+</select>""",
 }
 
 
@@ -380,6 +419,144 @@ async def test_lone_surrogate_prints_like_pi(repl, site):
 	assert 'Tweet text \ufffd' in out and 'textbox "Note" = "x\\ud83d"' in out, out
 	out, err = await cell(repl, "s = bu.state(); print('\\ud83d' in s)")
 	assert err is None and out.endswith('[/state]\nFalse\n'), out
+
+
+async def test_state_shows_selected_options_for_disabled_selects(repl, site):
+	"""Issue #5727: Chromium omits AX selected on disabled <option> elements (disabled <select multiple>,
+	size>1, <fieldset disabled>, or disabled <option>), so bu.state() lost their live selection."""
+	out, err = await cell(repl, f"new_tab('{site}/disabled-select'); bu.state()" + IDOF)
+	assert err is None, err
+	body = ids(out)
+	assert '[N] listbox "Selected items" disabled' in body, body
+	assert '[N] option "Alpha" selected\n' in body, body
+	assert '[N] option "Beta"\n' in body, body
+	assert '[N] option "Gamma" selected\n' in body, body
+	assert '[N] listbox "Priority" disabled' in body, body
+	assert '[N] option "Low"\n' in body and '[N] option "Medium" selected\n' in body and '[N] option "High"\n' in body, body
+	assert '[N] listbox "Region" disabled' in body, body
+	assert '[N] option "Europe" selected\n' in body and '[N] option "US"\n' in body, body
+	assert '[N] listbox "Mixed"\n' in body, body
+	assert '[N] option "Locked" selected disabled\n' in body and '[N] option "Open"\n' in body, body
+	assert '[N] select "Status" = "Active" collapsed disabled  options: Active\n' in body, body
+	assert '[N] option "ShadowA" selected\n' in body and '[N] option "ShadowB"\n' in body, body
+	assert '[N] option "FrameA"\n' in body and '[N] option "FrameB" selected\n' in body, body
+
+	# Live DOM mutations on a disabled select must update bu.state() instead of sticking to initial attributes.
+	out, err = await cell(
+		repl,
+		'js("const s = document.getElementById(\'items\'); s.options[0].selected = false; s.options[1].selected = true;")\n'
+		'bu.state()',
+	)
+	assert err is None, err
+	updated = ids(out)
+	assert '[N] option "Alpha"\n' in updated, updated
+	assert '[N] option "Beta" selected\n' in updated, updated
+	assert '[N] option "Gamma" selected\n' in updated, updated
+
+	# Disabled controls stay non-actionable.
+	_, err = await cell(repl, "bu.type(idof('Selected items'), 'Alpha')")
+	assert err and 'Target disabled' in err, err
+	_, err = await cell(repl, "bu.click(idof('Beta'))")
+	assert err and 'Target disabled' in err, err
+
+
+def test_disabled_selected_options_unit(monkeypatch):
+	"""No-Chrome unit check for disabled listbox selection fallback: zero extra CDP calls when unneeded,
+	explicit AX selected=False preserved, objectGroup always released, and CDP failures degrade cleanly."""
+	from browser_use.ax import AxHelpers
+
+	monkeypatch.setattr(AxHelpers, '_watch', lambda self: None)
+
+	def ax_node(node_id, role, name='', bid=None, kids=None, props=None, ignored=False):
+		n = {
+			'nodeId': node_id,
+			'role': {'type': 'role', 'value': role},
+			'name': {'type': 'computedString', 'value': name},
+			'childIds': kids or [],
+			'properties': [{'name': k, 'value': {'value': v}} for k, v in (props or {}).items()],
+			'ignored': ignored,
+		}
+		if bid is not None:
+			n['backendDOMNodeId'] = bid
+		return n
+
+	def run_state(nodes, *, selected_bids=(), resolve_error=False, eval_exception=False):
+		calls = []
+		released = []
+
+		def fake_cdp(method, session_id=None, **params):
+			calls.append(method)
+			if method == 'Accessibility.getFullAXTree':
+				return {'nodes': nodes}
+			if method == 'Page.getFrameTree':
+				return {'frameTree': {'frame': {'id': 'f1'}}}
+			if method == 'DOM.resolveNode':
+				if resolve_error:
+					raise RuntimeError('node detached')
+				return {'object': {'objectId': f'lb-{params["backendNodeId"]}'}}
+			if method == 'Runtime.callFunctionOn':
+				if eval_exception:
+					return {'exceptionDetails': {'text': 'Uncaught'}}
+				return {'result': {'objectId': 'arr-1'}}
+			if method == 'Runtime.getProperties':
+				return {
+					'result': [{'name': str(i), 'value': {'objectId': f'opt-{bid}'}} for i, bid in enumerate(selected_bids)]
+					+ [{'name': 'length', 'value': {'type': 'number', 'value': len(selected_bids)}}]
+				}
+			if method == 'DOM.describeNode':
+				bid = int(params['objectId'].split('-', 1)[1])
+				return {'node': {'backendNodeId': bid}}
+			if method == 'Runtime.releaseObjectGroup':
+				released.append(params['objectGroup'])
+				return {}
+			raise AssertionError(f'unexpected CDP call: {method} {params}')
+
+		ax = AxHelpers(fake_cdp, log=lambda _: None)
+		try:
+			monkeypatch.setattr(
+				ax, 'settle', lambda **kw: {'pending': 0, 'probe': {'url': 'https://t', 'title': 'T', 'files': False}}
+			)
+			monkeypatch.setattr(ax, '_visible_text', lambda: '')
+			monkeypatch.setattr(ax, '_nav_error', lambda url: None)
+			return str(ax.state()), calls, released
+		finally:
+			ax._pool.shutdown(wait=False)
+
+	# 1. Enabled listbox with AX selected already present -> zero DOM.resolveNode / Runtime.callFunctionOn calls.
+	enabled_nodes = [
+		ax_node('1', 'RootWebArea', kids=['2']),
+		ax_node('2', 'listbox', 'Enabled', bid=10, kids=['3', '4'], props={'focusable': True}),
+		ax_node('3', 'option', 'One', bid=11, props={'focusable': True, 'selected': True}),
+		ax_node('4', 'option', 'Two', bid=12, props={'focusable': True, 'selected': False}),
+	]
+	out, calls, released = run_state(enabled_nodes, selected_bids=(11,))
+	assert '[11] option "One" selected' in out and '[12] option "Two"\n' in out
+	assert 'DOM.resolveNode' not in calls and 'Runtime.callFunctionOn' not in calls and not released
+
+	# 2. Disabled listbox omitting AX selected -> resolves selectedOptions, respects explicit selected=False, releases group.
+	disabled_nodes = [
+		ax_node('1', 'RootWebArea', kids=['2']),
+		ax_node('2', 'listbox', 'Disabled', bid=20, kids=['3', '4', '5'], props={'disabled': True}),
+		ax_node('3', 'option', 'Alpha', bid=21, props={'disabled': True, 'focusable': True}),
+		ax_node('4', 'option', 'Beta', bid=22, props={'disabled': True, 'focusable': True}),
+		ax_node('5', 'option', 'ExplicitFalse', bid=23, props={'disabled': True, 'selected': False}),
+	]
+	out, calls, released = run_state(disabled_nodes, selected_bids=(21, 23))
+	assert '[20] listbox "Disabled" disabled' in out
+	assert '[21] option "Alpha" selected\n' in out, out
+	assert '[22] option "Beta"\n' in out, out
+	assert '[23] option "ExplicitFalse" disabled\n' in out, out  # explicit AX selected=False must not be overridden
+	assert len(released) == 1
+
+	# 3. Runtime.callFunctionOn exceptionDetails degrades cleanly and still releases objectGroup.
+	out, calls, released = run_state(disabled_nodes, selected_bids=(21,), eval_exception=True)
+	assert '[20] listbox "Disabled" disabled' in out and '[21] option "Alpha"\n' in out
+	assert len(released) == 1
+
+	# 4. DOM.resolveNode failure degrades cleanly without crashing state().
+	out, calls, released = run_state(disabled_nodes, selected_bids=(21,), resolve_error=True)
+	assert '[20] listbox "Disabled" disabled' in out and '[21] option "Alpha"\n' in out
+	assert not released
 
 
 async def test_state_keeps_non_breaking_spaces(repl, site):
