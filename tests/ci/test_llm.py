@@ -1003,6 +1003,7 @@ def test_missing_extra_gives_install_hint(monkeypatch):
 		(None, None, True),
 		('https://api.openai.com/v1', None, True),
 		(None, 'http://localhost:11434/v1', False),  # Ollama via OPENAI_BASE_URL
+		('https://integrate.api.nvidia.com/v1', None, False),  # NVIDIA NIM: chat completions, not Responses
 		('https://api.openai.com.evil.test/v1', None, False),
 		('https://proxy.test/api.openai.com/v1', None, False),
 	],

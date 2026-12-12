@@ -63,11 +63,13 @@ The result: `final_result()`, `structured_output`, `status` (`completed` | `max_
 ## Models
 
 ```python
+import os
 from browser_use import ChatBrowserUse, ChatOpenAI, ChatAnthropic, ChatGoogle
 
 ChatBrowserUse('bu-4.0')                           # also 'bu-4.0-mini', 'bu-4.0-pro', 'bu-fast', 'bu-ultrafast', 'bu-smart'
 ChatOpenAI('gpt-6-luna')                           # OPENAI_API_KEY; Responses API
 ChatOpenAI('my-model', base_url='http://localhost:8000/v1', api_key='x')  # any OpenAI-compatible server
+ChatOpenAI('<nim-model>', base_url='https://integrate.api.nvidia.com/v1', api_key=os.environ['NVIDIA_API_KEY'])  # NVIDIA NIM; self-hosted NIM: its own base_url
 ChatAnthropic('claude-haiku-5-5')                  # ANTHROPIC_API_KEY
 ChatGoogle('gemini-3.5-flash')                     # GOOGLE_API_KEY
 Agent(task, llm='groq:llama-3.3-70b-versatile')    # any Pydantic AI model string (groq: pip install 'pydantic-ai-slim[groq]'), or a Pydantic AI Model
