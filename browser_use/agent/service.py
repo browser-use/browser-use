@@ -591,18 +591,26 @@ class Agent:
 			t, loop_phase = now(), phase
 			try:
 				phase = 'shutdown'
-				self.browser.note_downloads(self.workspace / '.browser-use' / 'downloads.jsonl')
+				repl = session.repl if session is not None else None
+				if repl is not None and self._owns_download_session(repl):
+					self.browser.note_downloads(repl.download_log)
 				if not self.browser.keep_alive:
 					await self._shutdown()
 				else:
-					await asyncio.to_thread(self.browser.remember_tab)  # a daemon that dies before the next run reattaches it
+					if repl is None or self._owns_download_session(repl):
+						await asyncio.to_thread(self.browser.remember_tab)  # the daemon reattaches this tab if restarted
 					# each run's files land in its own workspace; a cancelled run copies what already finished, within
 					# CANCEL_DOWNLOADS_TIMEOUT_S (a file still copying then goes to the next run or browser.stop())
 					cancelled = (task := asyncio.current_task()) is not None and task.cancelling() > 0
-					if self.browser.use_cloud and self.browser.id:
+					if (
+						self.browser.use_cloud
+						and (browser_id := self.browser.id)
+						and repl is not None
+						and self._owns_download_session(repl)
+					):
 						deadline = time.monotonic() + browser_module.CANCEL_DOWNLOADS_TIMEOUT_S if cancelled else None
 						await self.browser._fetch_downloads(
-							self.workspace / 'downloads', self.browser._fetched, self._downloads, self.browser.id, deadline
+							self.workspace / 'downloads', self.browser._fetched, self._downloads, browser_id, deadline
 						)
 				if result is not None:
 					result.downloads = sorted(
@@ -700,10 +708,16 @@ class Agent:
 		yours)."""
 		return self.browser.local and not self.browser._attached()
 
+	def _owns_download_session(self, repl: Repl) -> bool:
+		"""A caller can replace the cloud browser while an Agent is still finishing on its old worker."""
+		return not self.browser.use_cloud or (self.browser.name is not None and repl.env.get('BU_NAME') == self.browser.name)
+
 	async def _list_downloads(self) -> list[dict]:
 		"""downloads() in the REPL. A cloud browser's copies of JSON pages the tab displayed are left out, so the worker's
 		log so far is read first."""
-		self.browser.note_downloads(self.workspace / '.browser-use' / 'downloads.jsonl')
+		if self._repl is None or not self._owns_download_session(self._repl):
+			return []
+		self.browser.note_downloads(self._repl.download_log)
 		return await self.browser.list_downloads()
 
 	async def _shutdown(self) -> None:

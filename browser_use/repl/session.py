@@ -349,6 +349,13 @@ class Repl:
 		self.start_ns = 0  # time spent starting workers (telemetry ms_repl_start)
 		self._lock_loop: asyncio.AbstractEventLoop | None = None  # the loop self.lock serves (a lock binds to one)
 
+	@property
+	def download_log(self) -> Path:
+		# Cloud workers from earlier sessions can still finish writing to the same workspace.
+		if self.env.get('BU_REMOTE_BROWSER') == '1' and (name := self.env.get('BU_NAME')):
+			return self.state / f'downloads-{name}.jsonl'
+		return self.state / 'downloads.jsonl'
+
 	async def start(self) -> None:
 		# In a context of its own: the worker's socket reader holds the context it was opened in while it is open, and the
 		# run's (Pydantic AI's RunContext -> Session -> this Repl) kept an Agent dropped without close() from being freed
@@ -379,7 +386,13 @@ class Repl:
 		server = await asyncio.start_server(on_connect, '127.0.0.1', 0, limit=STREAM_LIMIT)
 		port = server.sockets[0].getsockname()[1]
 		env = worker_env(self.env)
-		env.update(BH_TAB_MARKER='0', BU_STATE_DIR=str(self.state), BU_REPL_PORT=str(port), BU_REPL_TOKEN=token)
+		env.update(
+			BH_TAB_MARKER='0',
+			BU_STATE_DIR=str(self.state),
+			BU_REPL_PORT=str(port),
+			BU_REPL_TOKEN=token,
+			BU_DOWNLOADS_LOG=self.download_log.name,
+		)
 		# A naive call never reaches another browser (the user's own Chrome): a `browser-harness` CLI call reuses this run's
 		# daemon or fails, and any daemon a cell starts dials a dead port instead of discovering a local Chrome.
 		env.update(BH_REQUIRE_EXISTING_DAEMON='1', BU_CDP_WS='ws://127.0.0.1:9/browser-use-owns-the-browser')
