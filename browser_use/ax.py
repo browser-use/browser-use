@@ -19,7 +19,7 @@ import re
 import sys
 import threading
 import time
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
@@ -264,10 +264,11 @@ VALUE_JS = "function(){const e=this.nodeType===1?this:this.parentElement;return 
 # concurrent DOM reorders fail closed.
 SELECTED_OPTIONS_JS = (
 	"function(){if(!this||this.nodeType!==1||(this.tagName||'').toUpperCase()!=='SELECT'||!this.options)return null;"
+	"const cut=s=>{if(s.length<=64)return s;let o='',n=0;for(const c of s){o+=c;if(++n>=64)break;}return o;};"
 	'const opts=this.options,sigs=[],sel=[];'
 	'for(let i=0;i<opts.length;i++){const o=opts[i];'
-	"sigs.push([(o.getAttribute('id')||'').slice(0,64),(o.getAttribute('value')||'').slice(0,64),"
-	"(o.getAttribute('label')||'').slice(0,64),(o.textContent||'').slice(0,64)]);"
+	"sigs.push([cut(o.getAttribute('id')||''),cut(o.getAttribute('value')||''),"
+	"cut(o.getAttribute('label')||''),cut(o.textContent||'')]);"
 	'if(o.selected)sel.push(i);}return {sigs:sigs,sel:sel};}'
 )
 
@@ -854,7 +855,12 @@ class AxHelpers:
 				res = (r.get('result') or {}).get('value')
 				if not isinstance(res, dict) or res.get('sigs') != option_sigs or not isinstance(res.get('sel'), list):
 					return set()
-				return {option_bids[i] for i in res['sel'] if type(i) is int and 0 <= i < len(option_bids)}
+				sig_counts = Counter(tuple(s) for s in option_sigs)
+				return {
+					option_bids[i]
+					for i in res['sel']
+					if type(i) is int and 0 <= i < len(option_bids) and sig_counts[tuple(option_sigs[i])] == 1
+				}
 			except Exception:
 				return set()
 			finally:

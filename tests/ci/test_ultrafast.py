@@ -69,7 +69,7 @@ PAGES = {
 	# the-internet.herokuapp.com/basic_auth: a 401 Basic Auth challenge fails the navigation to a blank error page.
 	'/dead': '<title>Dead</title><a href="/auth">Staging site</a>',
 	'/long': '<title>Long</title>' + ''.join(f'<button>Item number {i}</button>' for i in range(60)),
-	'/disabled-select': """<title>Disabled Select</title>
+	'/disabled-select': """<meta charset=utf-8><title>Disabled Select</title>
 <label for=items>Selected items</label>
 <select id=items multiple disabled>
   <option value=alpha selected>Alpha</option>
@@ -109,6 +109,13 @@ PAGES = {
 <select id=poisoned multiple disabled>
   <option value=p1 selected>PoisonA</option>
   <option value=p2>PoisonB</option>
+</select>
+<label for=edge>Edge</label>
+<select id=edge multiple disabled>
+  <option selected>&#x1F600;aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa</option>
+  <option>xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxA</option>
+  <option selected>xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxB</option>
+  <option selected>UniqueEdge</option>
 </select>
 <label for=single>Status</label>
 <select id=single disabled><option value=active>Active</option></select>
@@ -470,6 +477,12 @@ async def test_state_shows_selected_options_for_disabled_selects(repl, site):
 	assert 'selected' not in option_states(body, 'Older') and 'disabled' in option_states(body, 'Older'), body
 	assert 'selected' in option_states(body, 'AriaYes') and 'selected' not in option_states(body, 'AriaNo'), body
 	assert 'selected' in option_states(body, 'PoisonA') and 'selected' not in option_states(body, 'PoisonB'), body
+	# Astral Unicode (1 emoji + 63 ASCII = 64 code points, 65 UTF-16 code units) matches between JS and Python.
+	assert 'selected' in option_states(body, '\U0001f600' + 'a' * 63), body
+	# Colliding 64-code-point signatures fail closed (neither inferred), while unique siblings still report selected.
+	assert 'selected' not in option_states(body, 'x' * 64 + 'A'), body
+	assert 'selected' not in option_states(body, 'x' * 64 + 'B'), body
+	assert 'selected' in option_states(body, 'UniqueEdge'), body
 	assert '[N] select "Status" = "Active" collapsed disabled  options: Active\n' in body, body
 	assert 'selected' in option_states(body, 'ShadowA') and 'selected' not in option_states(body, 'ShadowB'), body
 	assert 'selected' not in option_states(body, 'FrameA') and 'selected' in option_states(body, 'FrameB'), body
@@ -667,7 +680,7 @@ def test_disabled_selected_options_unit(monkeypatch):
 	assert '[23] option "ExplicitFalse" disabled\n' in out  # explicit AX selected=False must not be overridden
 	assert calls.count('DOM.resolveNode') == 1 and len(released) == 1  # DIV listbox never resolved
 
-	# 4. Same-length DOM reorder ([A, B] -> [B, A]) between describeNode and callFunctionOn fails closed.
+	# 4. Same-length DOM reorder ([A, B] -> [B, A]) fails closed; colliding signatures stop inferring.
 	single_lb = disabled_nodes[:5]
 	single_lb[0] = ax_node('1', 'RootWebArea', kids=['2'])
 	reordered_sigs = [sigs_for(disabled_opts)[1], sigs_for(disabled_opts)[0], sigs_for(disabled_opts)[2]]
@@ -677,6 +690,26 @@ def test_disabled_selected_options_unit(monkeypatch):
 		sel_by_lb={20: {'sigs': reordered_sigs, 'sel': [1]}},
 	)
 	assert '[21] option "Alpha"\n' in out and '[22] option "Beta"\n' in out and len(released) == 1
+
+	# Colliding 64-code-point prefixes without distinct id/value/label must not infer selected (swap-safe),
+	# while a unique sibling in the same select (including an astral 64-code-point label) still reports selected.
+	emoji_label = '\U0001f600' + 'a' * 63
+	colliding_opts = [(41, 'x' * 64 + 'A'), (42, 'x' * 64 + 'B'), (43, emoji_label)]
+	colliding_nodes = [
+		ax_node('1', 'RootWebArea', kids=['2']),
+		ax_node('2', 'listbox', 'Colliding', bid=40, kids=['3', '4', '5'], props={'disabled': True}),
+		ax_node('3', 'option', 'x' * 64 + 'A', bid=41, props={'disabled': True, 'focusable': True}),
+		ax_node('4', 'option', 'x' * 64 + 'B', bid=42, props={'disabled': True, 'focusable': True}),
+		ax_node('5', 'option', emoji_label, bid=43, props={'disabled': True, 'focusable': True}),
+	]
+	clipped_sigs = [['', '', '', text[:64]] for _, text in colliding_opts]
+	out, _, _, released = run_state(
+		colliding_nodes,
+		dom_by_lb={40: select_dom(colliding_opts)},
+		sel_by_lb={40: {'sigs': clipped_sigs, 'sel': [1, 2]}},
+	)
+	assert f'[41] option "{"x" * 64}A"\n' in out and f'[42] option "{"x" * 64}B"\n' in out, out
+	assert f'[43] option "{emoji_label}" selected\n' in out and len(released) == 1, out
 
 	# 5. Isolated-world creation failure fails closed: never resolves or runs JS in main world.
 	out, calls, _, released = run_state(
