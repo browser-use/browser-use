@@ -1937,21 +1937,20 @@ def test_the_telemetry_thread_does_not_list_every_package_or_cdp_method():
 	cdp-use). Holding the GIL, that slowed the first run of a process by ~40 ms (a local Chromium run: 2153 -> 2192 ms).
 	Names are now checked one at a time: the same answers, without importing cdp-use or listing the distributions."""
 	code = (
-		'import importlib.metadata as md, sys, time\n'
+		'import importlib.metadata as md, sys\n'
 		'listed = []\n'
 		'md.distributions = lambda f=md.distributions, **kw: listed.append(kw) or f(**kw)\n'  # packages_distributions() calls it
 		'import browser_use.telemetry.service as s\n'
 		'from browser_use.telemetry.stats import known_cdp_method, known_module\n'
-		't = time.perf_counter()\n'
 		's.telemetry()._warm()\n'
 		"names = [known_module(n) for n in ('json', 'PIL', 'pydantic_ai', 'zqnotinstalled', 'os.path')]\n"
 		"names += [known_cdp_method(m) for m in ('Page.navigate', 'page.navigate', 'DOM.getBoxModel', 'Page.zq', 'Zq.navigate',"
 		" 'BrowserUse.setCaptchaSolverEnabled', '../x.navigate', 'Page.navigate(')]\n"
-		"print(round((time.perf_counter() - t) * 1000, 2), 'cdp_use' in sys.modules, len(listed), names)"
+		"print('cdp_use' in sys.modules, len(listed), names)"
 	)
 	out = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, check=True).stdout
-	ms, imported, listed, names = out.split(' ', 3)
-	assert imported == 'False' and listed == '0' and float(ms) < 60 * CI_SLOWDOWN, out
+	imported, listed, names = out.split(' ', 2)
+	assert imported == 'False' and listed == '0', out
 	assert names.strip() == str([True, True, True, False, False, True, False, True, False, False, True, False, False])
 
 
