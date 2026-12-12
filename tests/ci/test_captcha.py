@@ -462,3 +462,20 @@ async def test_browser_exec_ends_with_the_captcha_solver_lines_in_their_own_bloc
 	await asyncio.sleep(0.5)
 	assert (await texts('print(2)')) == ['2\n', '[Captcha solver finished: solved (recaptcha) on https://example.com/.]']
 	assert (await texts('print(3)')) == ['3\n']  # shown once
+
+
+def test_a_restarted_worker_keeps_no_internal_wall_clock_in_a_loaded_solve(tmp_path):
+	"""_load spread the saved entry before popping '_wall', so the internal wall-clock key stayed in the active
+	params: it leaked into the lost entry _prune synthesizes and back into the saved state."""
+	c, _, _ = fake_captcha(enabled=True)
+	c.path = tmp_path / 'captcha.json'
+	c.observe(dict(zip(('method', 'params'), started())))
+
+	restarted = Captcha(c.cdp, c.path)  # a cell timeout killed the worker mid-solve
+	assert '_wall' not in restarted.active['T1']
+	assert restarted.active['T1']['vendor'] == 'recaptcha'
+
+	restarted.active['T1']['_t'] -= 151  # the finish never comes: closed as lost
+	restarted._prune()
+	assert '_wall' not in restarted.finished[-1]
+	assert restarted.report().startswith('[captcha solver: no result for recaptcha after 151s')
