@@ -224,13 +224,16 @@ const hasViewportFixed = (node, styleOf) => {
 
 # Outermost DOM subtrees no scroll can bring into the viewport: off-screen viewport-fixed elements (e.g. closed
 # off-canvas drawers or skip/shortcut menus parked at x = -10000) and non-fixed elements wholly before document start.
+# An unreachable ancestor with a viewport-fixed descendant placed back inside the viewport goes into `skip` instead of
+# `prune` so the ancestor and its remaining off-screen children are still dropped without pruning the reachable branch.
 # Zero DOM mutations so PROBE_JS's MutationObserver never records a phantom page change.
 UNREACHABLE_JS = (
 	r"""() => {
   """
 	+ _FIXED_VIEWPORT_FN_JS
 	+ r"""
-  const out = [];
+  const prune = [];
+  const skip = [];
   const visitDoc = (doc) => {
     const win = doc.defaultView;
     const docEl = doc.documentElement;
@@ -238,37 +241,50 @@ UNREACHABLE_JS = (
     const rtl = getComputedStyle(docEl).direction === 'rtl' || (doc.body && getComputedStyle(doc.body).direction === 'rtl');
     const vw = win.innerWidth, vh = win.innerHeight;
     const rootW = docEl.clientWidth || vw;
-    const walkEl = (el, ancLeft, ancTop) => {
-      if (!el || el.nodeType !== Node.ELEMENT_NODE) return;
+    const styleOf = (p) => (p.ownerDocument.defaultView || win).getComputedStyle(p);
+    const walkEl = (el, ancLeft, ancTop, inUnreach) => {
+      if (!el || el.nodeType !== Node.ELEMENT_NODE) return false;
       const r = el.getBoundingClientRect();
       const cs = win.getComputedStyle(el);
-      if (r.width > 0 && r.height > 0) {
-        const trulyFixed = cs.position === 'fixed' && hasViewportFixed(el, (p) => (p.ownerDocument.defaultView || win).getComputedStyle(p));
-        const fixedOff = trulyFixed && (r.right <= 0 || r.bottom <= 0 || r.left >= vw || r.top >= vh);
-        const beforeStart = !trulyFixed && (
-          r.bottom + win.scrollY + ancTop <= 0 ||
-          (!rtl ? r.right + win.scrollX + ancLeft <= 0 : r.left + win.scrollX + ancLeft >= rootW)
-        );
-        if (fixedOff || beforeStart) {
-          out.push(el);
-          if (el.tagName === 'IFRAME' && el.contentDocument?.documentElement) {
-            out.push(el.contentDocument.documentElement);
-          }
-          return;
-        }
+      const hasBox = r.width > 0 && r.height > 0;
+      const vpFixed = cs.position === 'fixed' && hasViewportFixed(el, styleOf);
+      const fixedOff = hasBox && vpFixed && (r.right <= 0 || r.bottom <= 0 || r.left >= vw || r.top >= vh);
+      const beforeStart = hasBox && !vpFixed && (
+        r.bottom + win.scrollY + ancTop <= 0 ||
+        (!rtl ? r.right + win.scrollX + ancLeft <= 0 : r.left + win.scrollX + ancLeft >= rootW)
+      );
+      const elUnreach = vpFixed ? fixedOff : (inUnreach || beforeStart);
+      if (elUnreach && el.tagName === 'IFRAME') {
+        prune.push(el);
+        if (el.contentDocument?.documentElement) prune.push(el.contentDocument.documentElement);
+        return false;
       }
       const nextLeft = ancLeft + (el !== docEl && (cs.overflowX === 'auto' || cs.overflowX === 'scroll') ? el.scrollLeft : 0);
       const nextTop = ancTop + (el !== docEl && (cs.overflowY === 'auto' || cs.overflowY === 'scroll') ? el.scrollTop : 0);
+      let anyReachable = false;
       if (el.shadowRoot) {
-        for (const c of el.shadowRoot.children) walkEl(c, nextLeft, nextTop);
+        for (const c of el.shadowRoot.children) {
+          if (walkEl(c, nextLeft, nextTop, elUnreach)) anyReachable = true;
+        }
       }
-      if (el.contentDocument) visitDoc(el.contentDocument);
-      for (const c of el.children) walkEl(c, nextLeft, nextTop);
+      if (!elUnreach && el.contentDocument) visitDoc(el.contentDocument);
+      for (const c of el.children) {
+        if (walkEl(c, nextLeft, nextTop, elUnreach)) anyReachable = true;
+      }
+      if (elUnreach) {
+        if (anyReachable) {
+          skip.push(el);
+          return true;
+        }
+        prune.push(el);
+        return false;
+      }
+      return true;
     };
-    walkEl(docEl, 0, 0);
+    walkEl(docEl, 0, 0, false);
   };
   visitDoc(document);
-  return out;
+  return skip.length ? {prune, skip} : {prune};
 }"""
 )
 
@@ -547,19 +563,7 @@ class AxHelpers:
 	def _visible_text(self) -> str:
 		return self._evaluate(VISIBLE_JS)
 
-	def _unreachable_nodes(self) -> set[int]:
-		"""backendDOMNodeIds of outermost elements that scrolling cannot bring into the viewport."""
-		res = self.cdp(
-			'Runtime.evaluate',
-			expression=f'({UNREACHABLE_JS})()',
-			timeout=CDP_TIMEOUT_MS,
-			returnByValue=False,
-		)
-		if res.get('exceptionDetails'):
-			return set()
-		arr_id = (res.get('result') or {}).get('objectId')
-		if not arr_id:
-			return set()
+	def _collect_node_ids(self, arr_id: str) -> set[int]:
 		ids: set[int] = set()
 		try:
 			props = self.cdp('Runtime.getProperties', objectId=arr_id, ownProperties=True).get('result') or []
@@ -582,6 +586,35 @@ class AxHelpers:
 			except Exception:
 				pass
 		return ids
+
+	def _unreachable_nodes(self) -> tuple[set[int], set[int]]:
+		"""(prune, skip_self) backendDOMNodeIds for unreachable subtrees and unreachable ancestors of fixed descendants."""
+		res = self.cdp(
+			'Runtime.evaluate',
+			expression=f'({UNREACHABLE_JS})()',
+			timeout=CDP_TIMEOUT_MS,
+			returnByValue=False,
+		)
+		if res.get('exceptionDetails'):
+			return set(), set()
+		obj_id = (res.get('result') or {}).get('objectId')
+		if not obj_id:
+			return set(), set()
+		groups: dict[str, str] = {}
+		try:
+			for p in self.cdp('Runtime.getProperties', objectId=obj_id, ownProperties=True).get('result') or []:
+				name = p.get('name')
+				val_id = (p.get('value') or {}).get('objectId')
+				if name in ('prune', 'skip') and val_id:
+					groups[name] = val_id
+		finally:
+			try:
+				self.cdp('Runtime.releaseObject', objectId=obj_id)
+			except Exception:
+				pass
+		prune = self._collect_node_ids(groups['prune']) if 'prune' in groups else set()
+		skip = self._collect_node_ids(groups['skip']) if 'skip' in groups else set()
+		return prune, skip
 
 	def _info(self) -> dict:
 		return self._evaluate('() => ({url: location.href, title: document.title})')
@@ -633,9 +666,9 @@ class AxHelpers:
 		except Exception:
 			visible = None
 		try:
-			unreachable = unreachable_job.result()
+			unreachable, unreachable_parents = unreachable_job.result()
 		except Exception:
-			unreachable = set()
+			unreachable, unreachable_parents = set(), set()
 		try:
 			files = files_job.result() if files_job else []
 		except Exception:
@@ -654,7 +687,7 @@ class AxHelpers:
 			by_id = {n['nodeId']: n for n in frame['nodes']}
 			start = len(lines)
 
-			def walk(n: dict | None, inside: str) -> None:
+			def walk(n: dict | None, inside: str, suppressed: bool = False) -> None:
 				if not n:
 					return
 				id = n.get('backendDOMNodeId')
@@ -662,11 +695,12 @@ class AxHelpers:
 					return
 				role = val(n.get('role'))
 				role = '' if role is None else str(role)
+				hidden = suppressed if not id or role == 'StaticText' else id in unreachable_parents
 				name = norm(val(n.get('name')))
 				kids = n.get('childIds') or []
-				if n.get('ignored'):
+				if n.get('ignored') or hidden:
 					for c in kids:
-						walk(by_id.get(c), inside)
+						walk(by_id.get(c), inside, hidden)
 					return
 				if role == 'StaticText':
 					t = fold(name)

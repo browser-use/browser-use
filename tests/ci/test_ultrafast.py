@@ -88,6 +88,14 @@ PAGES = {
 <div style="transform:translateZ(0);position:relative;height:60px">
   <button style="position:fixed;top:10px;left:10px" onclick="document.title='fixed-in-transform'">Fixed under transform</button>
 </div>
+<div role="group" aria-label="Parked group" style="position:fixed;left:-10000px;top:0;width:100px;height:100px">
+  Parked offscreen text
+  <button>Hidden in parked</button>
+  <button style="position:fixed;left:30px;top:30px" onclick="document.title='clicked'">Visible action</button>
+</div>
+<div style="position:fixed;left:-10000px;top:0;transform:translateZ(0);width:100px;height:100px">
+  <button style="position:fixed;left:30px;top:30px">Trapped in parked transform</button>
+</div>
 <div id=fixed-shadow-host style="position:fixed;top:1500px;left:10px"></div>
 <script>document.getElementById('fixed-shadow-host').attachShadow({mode:'open'}).innerHTML='<button>Shadow fixed</button>'</script>
 </main>""",
@@ -535,12 +543,16 @@ async def test_state_drops_unreachable_offscreen_controls_and_keeps_reachable_on
 		'Skip to content',
 		'My account',
 		'Sign out',
+		'Parked offscreen text',
+		'Hidden in parked',
+		'Trapped in parked transform',
 		'Shadow fixed',
 	):
 		assert hidden not in out, out
 	assert 'button "Add to cart"' in out, out
 	assert 'button "Carousel First"' in out, out
 	assert 'button "Fixed under transform"' in out, out
+	assert 'button "Visible action"' in out, out
 
 	# Hardcoded DOM lookup against an unreachable control reports why scroll cannot reach it.
 	_, err = await cell(
@@ -567,6 +579,8 @@ async def test_state_drops_unreachable_offscreen_controls_and_keeps_reachable_on
 	assert err is None and '[state] carousel-first |' in out, (out, err)
 	out, err = await cell(repl, "bu.click(idof('Fixed under transform'))")
 	assert err is None and '[state] fixed-in-transform |' in out, (out, err)
+	out, err = await cell(repl, "bu.click(idof('Visible action'))")
+	assert err is None and '[state] clicked |' in out, (out, err)
 	out, err = await cell(repl, "bu.click(idof('Add to cart'))")
 	assert err is None and '[state] added |' in out, (out, err)
 
