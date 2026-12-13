@@ -7,7 +7,7 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-from browser_use.browser import BrowserProfile
+from browser_use import Browser
 from browser_use.llm import ChatGoogle
 from examples.integrations.telegram.telegram_api import TelegramBot
 
@@ -40,7 +40,7 @@ if allowed_users_env:
 bot = TelegramBot(
 	llm=llm,
 	ack=True,
-	browser_profile=BrowserProfile(headless=True),
+	browser=Browser(headless=True),
 	allowed_user_ids=allowed_user_ids,
 )
 

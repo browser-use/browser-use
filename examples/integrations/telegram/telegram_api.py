@@ -11,8 +11,7 @@ load_dotenv()
 from telegram import Update  # type: ignore
 from telegram.ext import ApplicationBuilder, CommandHandler, ContextTypes  # type: ignore
 
-from browser_use.agent.service import Agent
-from browser_use.browser import BrowserProfile, BrowserSession
+from browser_use import Agent, Browser
 from browser_use.llm import BaseChatModel
 
 
@@ -30,7 +29,7 @@ class TelegramBot:
 	Args:
 		llm (BaseChatModel): Language model instance to use for task processing
 		ack (bool, optional): Whether to acknowledge task receipt with an immediate status message. Defaults to True
-		browser_profile (BrowserProfile, optional): Browser profile settings. Defaults to headless mode
+		browser (Browser, optional): Browser instance to use. Defaults to headless Browser()
 		allowed_user_ids (list[int] | None, optional): Optional list of allowed Telegram user IDs. Defaults to None (open to all)
 		allowed_chat_ids (list[int] | None, optional): Optional list of allowed Telegram chat IDs. Defaults to None (open to all)
 
@@ -49,13 +48,13 @@ class TelegramBot:
 		self,
 		llm: BaseChatModel,
 		ack: bool = True,
-		browser_profile: BrowserProfile = BrowserProfile(headless=True),
+		browser: Browser | None = None,
 		allowed_user_ids: list[int] | None = None,
 		allowed_chat_ids: list[int] | None = None,
 	):
 		self.llm = llm
 		self.ack = ack
-		self.browser_profile = browser_profile
+		self.browser = browser
 		self.allowed_user_ids = allowed_user_ids
 		self.allowed_chat_ids = allowed_chat_ids
 		self._active_tasks: set[asyncio.Task] = set()
@@ -171,8 +170,8 @@ class TelegramBot:
 	async def run_agent(self, task: str) -> str:
 		"""Runs the Browser-Use agent on the requested task."""
 		try:
-			browser_session = BrowserSession(browser_profile=self.browser_profile)
-			agent = Agent(task=task, llm=self.llm, browser_session=browser_session)
+			browser = self.browser or Browser(headless=True)
+			agent = Agent(task=task, llm=self.llm, browser=browser)
 			result = await agent.run()
 
 			agent_message = None
