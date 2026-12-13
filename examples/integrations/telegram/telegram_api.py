@@ -1,6 +1,7 @@
 import asyncio
 import os
 import sys
+from typing import Any
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))))
 
@@ -12,7 +13,6 @@ from telegram import Update  # type: ignore
 from telegram.ext import ApplicationBuilder, CommandHandler, ContextTypes  # type: ignore
 
 from browser_use import Agent, Browser
-from browser_use.llm import BaseChatModel
 
 
 class TelegramBot:
@@ -27,9 +27,9 @@ class TelegramBot:
 		/help - Display help message
 
 	Args:
-		llm (BaseChatModel): Language model instance to use for task processing
+		llm (Any): Language model instance to use for task processing
 		ack (bool, optional): Whether to acknowledge task receipt with an immediate status message. Defaults to True
-		browser (Browser, optional): Browser instance to use. Defaults to headless Browser()
+		browser (Browser, optional): Browser instance to use. Defaults to a new local Browser('chromium', headless=True) per task
 		allowed_user_ids (list[int] | None, optional): Optional list of allowed Telegram user IDs. Defaults to None (open to all)
 		allowed_chat_ids (list[int] | None, optional): Optional list of allowed Telegram chat IDs. Defaults to None (open to all)
 
@@ -46,7 +46,7 @@ class TelegramBot:
 
 	def __init__(
 		self,
-		llm: BaseChatModel,
+		llm: Any,
 		ack: bool = True,
 		browser: Browser | None = None,
 		allowed_user_ids: list[int] | None = None,
@@ -58,6 +58,7 @@ class TelegramBot:
 		self.allowed_user_ids = allowed_user_ids
 		self.allowed_chat_ids = allowed_chat_ids
 		self._active_tasks: set[asyncio.Task] = set()
+		self._browser_lock = asyncio.Lock()
 
 	def _is_authorized(self, update: Update) -> bool:
 		"""Checks whether the update sender and chat are in the allowlist."""
@@ -170,9 +171,14 @@ class TelegramBot:
 	async def run_agent(self, task: str) -> str:
 		"""Runs the Browser-Use agent on the requested task."""
 		try:
-			browser = self.browser or Browser(headless=True)
-			agent = Agent(task=task, llm=self.llm, browser=browser)
-			result = await agent.run()
+			if self.browser is not None:
+				async with self._browser_lock:
+					agent = Agent(task=task, llm=self.llm, browser=self.browser)
+					result = await agent.run()
+			else:
+				browser = Browser('chromium', headless=True)
+				agent = Agent(task=task, llm=self.llm, browser=browser)
+				result = await agent.run()
 
 			agent_message = None
 			if result.is_done():

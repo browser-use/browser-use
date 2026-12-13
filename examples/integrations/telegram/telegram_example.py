@@ -40,7 +40,7 @@ if allowed_users_env:
 bot = TelegramBot(
 	llm=llm,
 	ack=True,
-	browser=Browser(headless=True),
+	browser=Browser('chromium', headless=True),
 	allowed_user_ids=allowed_user_ids,
 )
 
