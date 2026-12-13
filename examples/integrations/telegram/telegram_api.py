@@ -59,6 +59,7 @@ class TelegramBot:
 		self.allowed_chat_ids = allowed_chat_ids
 		self._active_tasks: set[asyncio.Task] = set()
 		self._browser_lock = asyncio.Lock()
+		self._browser_semaphore = asyncio.Semaphore(3)
 
 	def _is_authorized(self, update: Update) -> bool:
 		"""Checks whether the update sender and chat are in the allowlist."""
@@ -176,9 +177,10 @@ class TelegramBot:
 					agent = Agent(task=task, llm=self.llm, browser=self.browser)
 					result = await agent.run()
 			else:
-				browser = Browser('chromium', headless=True)
-				agent = Agent(task=task, llm=self.llm, browser=browser)
-				result = await agent.run()
+				async with self._browser_semaphore:
+					browser = Browser('chromium', headless=True)
+					agent = Agent(task=task, llm=self.llm, browser=browser)
+					result = await agent.run()
 
 			agent_message = None
 			if result.is_done():
