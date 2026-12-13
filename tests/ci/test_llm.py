@@ -957,6 +957,14 @@ async def test_gateway_errors_are_one_actionable_line():
 	assert 'ChatOpenAI' in llm.explain_error(ModelHTTPError(403, 'bu-ultrafast'))  # no body: a generic hint
 
 
+def test_openrouter_model_suffix_after_provider_slash(monkeypatch):
+	monkeypatch.setenv('OPENROUTER_API_KEY', 'test')
+	for ref in ('openrouter/openai/gpt-oss-20b:free', 'openrouter:openai/gpt-oss-20b:free'):
+		model, _ = resolve_model(ref)
+		assert model.system == 'openrouter'
+		assert model.model_name == 'openai/gpt-oss-20b:free'
+
+
 def test_model_strings_pass_through(monkeypatch):
 	monkeypatch.setenv('OPENAI_API_KEY', 'sk-test')
 	assert model_ref('openai/gpt-5.6-luna') == 'openai-responses:gpt-5.6-luna'
