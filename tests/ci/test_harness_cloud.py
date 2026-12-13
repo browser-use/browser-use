@@ -648,6 +648,36 @@ def test_a_failing_cell_shows_its_own_frames_and_names_the_helpers_for_an_unknow
 	assert failed and 'cli_mcp.py' not in text and 'JSONDecodeError' in text and 'not defined here' not in text, text
 
 
+async def test_mcp_poll_recovers_output_when_the_client_cancels_during_the_captcha_note(monkeypatch):
+	import asyncio
+	import threading
+
+	from browser_use.mcp import cli_mcp
+
+	started = threading.Event()
+	release = threading.Event()
+
+	def captcha_note():
+		started.set()
+		release.wait(5)
+		return ''
+
+	monkeypatch.setattr(cli_mcp, 'captcha_note', captcha_note)
+	server = cli_mcp.CLIMCPServer()
+	first = asyncio.create_task(_exec(server, 'if False: start_remote_daemon()\nprint("the result")'))
+	try:
+		assert await asyncio.to_thread(started.wait, 5)
+		first.cancel()
+		with pytest.raises(asyncio.CancelledError):
+			await first
+	finally:
+		release.set()
+
+	blocks, failed = await _exec(server, '')
+	assert not failed and any('the result' in block for block in blocks), blocks
+	assert await _exec(server, '') == ([cli_mcp.NOTHING_RUNNING], False)
+
+
 async def test_mcp_a_cancelled_call_lets_go_of_the_lock_and_a_queued_one_never_runs():
 	"""C23: a hung cell (find /, a wait that never returns) kept the lock after the client cancelled it, so every later
 	call timed out and a cloud browser could not even be stopped. The MCP SDK cancels through an AnyIO cancel scope.
