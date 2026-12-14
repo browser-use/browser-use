@@ -1,5 +1,6 @@
 """0.x API compatibility: what is kept, what raises (before any browser or billing starts). No browser needed."""
 
+import asyncio
 import logging
 import re
 import sys
@@ -1062,14 +1063,19 @@ async def test_a_failed_follow_up_keeps_the_prior_transcript(fake_browser, monke
 	agent = Agent('first task', model, browser=Browser(local=True), workspace=tmp_path)
 	try:
 		assert (await agent.run()).final_result() == 'first result'
-		history = list(agent._history)
+		history = list(agent._history or [])
 		assert history
 
 		agent.add_new_task('second task')
-		if cause == 'timeout':
-			second = await agent.run(timeout=1e-9)
-		else:
-			with monkeypatch.context() as patch:
+		with monkeypatch.context() as patch:
+			if cause == 'timeout':
+
+				async def slow(*args, **kwargs):
+					await asyncio.sleep(30)
+
+				patch.setattr(agent._agent, 'run', slow)
+				second = await agent.run(timeout=0.05)
+			else:
 
 				async def broken(*args, **kwargs):
 					raise RuntimeError('request setup failed')
