@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 from conftest import script
 from pydantic import BaseModel
-from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart, ToolReturnPart
+from pydantic_ai.messages import BinaryContent, ModelRequest, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from test_compaction import FakeRepl
 
@@ -126,6 +126,30 @@ async def test_screenshots_pruned_in_one_batch(daemon, tmp_path, monkeypatch):
 	images = [sum(getattr(c, 'is_image', False) for c in p.content) for p in returns]
 	assert images == [0, 0, 1, 1]
 	assert '[older screenshot removed]' in returns[0].content
+
+
+@pytest.mark.parametrize('image_count', [0, 2, 3])
+def test_prune_images_within_threshold(monkeypatch, image_count):
+	"""Screenshots stay untouched until image results exceed PRUNE_IMAGES_AT (the cache prefix must not change)."""
+	monkeypatch.setattr(loop, 'PRUNE_IMAGES_AT', 3)
+	monkeypatch.setattr(loop, 'KEEP_IMAGE_RESULTS', 2)
+	messages = [
+		ModelRequest(
+			parts=[
+				ToolReturnPart(
+					tool_name='python',
+					tool_call_id=f'call_{i}',
+					content=[f'page {i}', BinaryContent(data=f'image_{i}'.encode(), media_type='image/png')],
+				)
+			]
+		)
+		for i in range(image_count)
+	]
+	assert loop._prune_images(messages) is None
+	for message in messages:
+		part = message.parts[0]
+		assert isinstance(part, ToolReturnPart)
+		assert isinstance(part.content[1], BinaryContent)
 
 
 async def test_use_vision_false_sends_no_image(daemon, tmp_path):
