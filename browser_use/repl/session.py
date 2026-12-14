@@ -173,17 +173,12 @@ def secret_forms(values: Secrets) -> list[tuple[str, str]]:
 		if len(value) >= 4:  # encodings of a 1-3 character value would redact ordinary text
 			b = value.encode()
 			b64 = base64.b64encode(b).decode()
-			# quote(safe='') is not what a page produces: JS encodeURIComponent leaves !~*'() literal, and
-			# HTML form posts / URLSearchParams keep * literal but escape ~ and !. Both walked the value
-			# past redaction. Percent-hex case is matched per triplet in redact_forms, so no lowercase
-			# variants are listed here.
-			quoted = (
-				urllib.parse.quote(value, safe=''),
-				urllib.parse.quote_plus(value),
-				urllib.parse.quote(value, safe="!~*'()"),
-				urllib.parse.quote_plus(value, safe='*').replace('~', '%7E'),
-			)
-			for form in (value[::-1], b64, b64.rstrip('='), base64.urlsafe_b64encode(b).decode(), b.hex(), b.hex().upper(), *quoted):  # fmt: skip
+			# Every encoder has its own safe set (quote(safe='') escapes !~*'(), JS encodeURIComponent
+			# leaves them literal, form posts keep * but escape ~ and !), so listing encoder outputs
+			# never closes: a partially encoded value, or one encoded twice inside a redirect target,
+			# walked past redaction. The URL form is one pattern matching on what the text decodes to
+			# (_url_encoded_pattern), marked so redact_forms can tell it from a literal form.
+			for form in (value[::-1], b64, b64.rstrip('='), base64.urlsafe_b64encode(b).decode(), b.hex(), b.hex().upper(), _URL_FORM_MARKER + _url_encoded_pattern(value)):  # fmt: skip
 				forms.setdefault(form, name)
 		if len(value) >= 6:  # shorter values give cores of 4-6 characters, which occur by chance in any base64 blob
 			for text in dict.fromkeys((value, escaped[0])):  # as is, and as it sits in base64 of JSON
@@ -198,16 +193,24 @@ def redact(text: Any, values: Secrets) -> Any:
 	return redact_forms(text, secret_forms(values))
 
 
-def _percent_pattern(form: str) -> str:
-	"""form as a regex in which each %xx triplet's hex letters match either case: a URL assembled from
-	components encoded by different libraries mixes %2f and %3F, and listing every case combination of
-	every triplet is exponential. Everything outside a triplet stays literal."""
-	return ''.join(
-		'%' + ''.join(f'[{c.lower()}{c.upper()}]' if c.isalpha() else c for c in part[1:])
-		if re.fullmatch(r'%[0-9A-Fa-f]{2}', part)
-		else re.escape(part)
-		for part in re.split(r'(%[0-9A-Fa-f]{2})', form)
-	)
+_URL_FORM_MARKER = '\x00url\x00'  # prefixes the one URL-encoded form in secret_forms: a pattern, not literal text
+
+
+def _url_encoded_pattern(value: str) -> str:
+	"""value as a regex matching every percent-encoding of it: each character literal or as %xx of its
+	UTF-8 bytes (either hex case, once or twice encoded), a space also as '+'. It only matches text
+	that decodes to value, so it cannot redact anything the literal value would not."""
+
+	def hex_case(byte: int) -> str:
+		return ''.join(f'[{c.lower()}{c.upper()}]' if c.isalpha() else c for c in f'{byte:02X}')
+
+	out = []
+	for ch in value:
+		alts = [re.escape(ch), ''.join('%(?:25)?' + hex_case(byte) for byte in ch.encode())]
+		if ch == ' ':
+			alts.append(r'\+')
+		out.append('(?:' + '|'.join(alts) + ')')
+	return ''.join(out)
 
 
 def redact_forms(text: Any, forms: list[tuple[str, str]]) -> Any:
@@ -224,8 +227,8 @@ def redact_forms(text: Any, forms: list[tuple[str, str]]) -> Any:
 		# group reference (pw\g<0>) would otherwise put the matched secret back into the output.
 		if len(form) < SHORT_SECRET:  # a 1-3 character value only as a whole word: '9' must not turn 2019 into 201<secret>
 			text = re.sub(rf'(?<![^\W_]){re.escape(form)}(?![^\W_])', lambda _m, placeholder=placeholder: placeholder, text)
-		elif '%' in form:  # a URL-encoded form: its %xx hex letters may arrive in any case, triplet by triplet
-			text = re.sub(_percent_pattern(form), lambda _m, placeholder=placeholder: placeholder, text)
+		elif form.startswith(_URL_FORM_MARKER):  # the URL-encoded form: a pattern over what the text decodes to
+			text = re.sub(form[len(_URL_FORM_MARKER) :], lambda _m, placeholder=placeholder: placeholder, text)
 		else:
 			text = text.replace(form, placeholder)
 	return text

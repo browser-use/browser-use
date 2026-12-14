@@ -517,6 +517,26 @@ def test_html_form_urlencoded_secret_is_redacted():
 	assert redact('pw=p*ss%7ew0rd%21&next=/home', secrets) == 'pw=<secret:pw>&next=/home'
 
 
+def test_partially_and_twice_encoded_url_forms_of_a_secret_are_redacted():
+	"""Every encoder has its own safe set, so listing encoder outputs never closes: encodeURI leaves
+	@ / ! literal ('p@ss%20w/rd!'), components encoded by different libraries mix literal and %xx
+	('p@ss%20w%2Frd%21'), and a secret inside a redirect target carried in a query parameter is
+	encoded twice ('p%2540ss%2520w%252Frd%2521'). Matching on what the text decodes to catches all
+	three, and only those: text decoding to something else stays."""
+	from browser_use.repl.session import redact
+
+	secrets = {'pw': 'p@ss w/rd!'}
+	assert redact('x=p@ss%20w/rd!', secrets) == 'x=<secret:pw>'
+	assert redact('x=p@ss%20w%2Frd%21', secrets) == 'x=<secret:pw>'
+	assert redact('u=/login?next=%2Fcb%3Fpw%3Dp%2540ss%2520w%252Frd%2521', secrets) == 'u=/login?next=%2Fcb%3Fpw%3D<secret:pw>'
+	# Non-ASCII travels as its UTF-8 bytes.
+	assert redact('pw=p%C3%A4ssw%C3%B6rd', {'pw': 'pässwörd'}) == 'pw=<secret:pw>'
+	# Only text that decodes to the secret: a near miss, and the decoded form of a %-bearing secret, stay.
+	assert redact('x=p%40ss%20w%2Frd%22', secrets) == 'x=p%40ss%20w%2Frd%22'
+	assert redact('a b', {'pw': 'a%20b'}) == 'a b'
+	assert redact('a%2520b', {'pw': 'a%20b'}) == '<secret:pw>'
+
+
 def test_a_secret_name_with_backslashes_stays_literal_in_the_placeholder():
 	"""A secret name is user-chosen text: as a re.sub replacement template, 'pw\\g<0>x' would put the
 	matched URL-encoded secret back into the redacted output and 'pin\\1' would abort redaction."""
