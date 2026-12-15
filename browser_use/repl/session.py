@@ -36,6 +36,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from browser_use import search as web
+from browser_use.domains import DEFAULT_PORT
 
 MODES = ('default', 'ultrafast')
 STREAM_LIMIT = 256 * 1024 * 1024
@@ -113,9 +114,6 @@ def scoped_secrets(sensitive_data: Secrets | None) -> list[tuple[str, str, str |
 	return out
 
 
-_DEFAULT_PORT = {'http': '80', 'https': '443', 'ws': '80', 'wss': '443'}
-
-
 def _split_pattern_host(authority: str) -> tuple[str, str] | None:
 	if authority.startswith('['):
 		host, sep, rest = authority[1:].partition(']')
@@ -142,8 +140,11 @@ def domain_matches(url: str, pattern: str) -> bool:
 		split = _split_pattern_host(p_rest.partition('/')[0])
 		if split is None:
 			return False
-		p_host, p_port = split[0].removesuffix('.'), split[1]
-		url_port = str(u.port) if u.port is not None else _DEFAULT_PORT.get(scheme, '')
+		raw_host, p_port = split
+		if raw_host == '*.':
+			return False
+		p_host = raw_host.removesuffix('.')
+		url_port = str(u.port) if u.port is not None else DEFAULT_PORT.get(scheme, '')
 		if not fnmatch.fnmatchcase(scheme, p_scheme) or (p_port and url_port != p_port):
 			return False
 		if p_host in ('*', host):
