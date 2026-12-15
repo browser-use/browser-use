@@ -52,6 +52,9 @@ def slug(rng: random.Random, n: int = 10) -> str:
 
 
 HELPER_FILE = str(Path(browser_use.__file__).resolve().parent / 'helper_sim.py')
+# GitHub's runners, shared by the -n auto workers, took up to 1.8x a wall-time bound for a few ms of work on macOS (108 ms
+# for 60, 189 for 150) and 3.5x on Windows (529 ms for 150: spawning the detached sender): such bounds stretch on CI.
+CI_SLOWDOWN = (6 if sys.platform == 'win32' else 3) if os.environ.get('CI') else 1
 
 
 def lib_raise(exception: str) -> str:
@@ -1592,7 +1595,7 @@ atexit.register(lambda: marks.append(time.perf_counter()))  # runs first: before
 @pytest.mark.parametrize('live', [False, True])
 def test_a_one_shot_script_exits_fast_and_its_event_still_arrives(posthog, live, tmp_path):
 	"""A script that runs one Agent and exits: telemetry's exit handler hands the queued event to a detached sender
-	(< 150 ms), and the event reaches PostHog after the process is gone. With PostHog down it waits in the outbox for
+	(< 150 ms, CI_SLOWDOWN on CI), and the event reaches PostHog after the process is gone. With PostHog down it waits in the outbox for
 	the next process."""
 	import browser_use.telemetry.service as service
 
@@ -1603,7 +1606,7 @@ def test_a_one_shot_script_exits_fast_and_its_event_still_arrives(posthog, live,
 	assert 'EXIT' in out.stdout, (out.stdout, out.stderr[-3000:])
 	exit_ms = float(re.search(r'EXIT ([\d.]+)', out.stdout)[1])
 	print(f'\nexit handler with a queued event: {exit_ms:.1f} ms')
-	assert exit_ms < 150, out
+	assert exit_ms < 150 * CI_SLOWDOWN, out
 	if live:
 		(event,) = posthog.events()
 		assert event['properties']['model'] == 'exit-test'
@@ -1932,9 +1935,11 @@ def test_a_cell_does_not_pay_for_the_installed_package_and_cdp_method_lists():
 def test_the_telemetry_thread_does_not_list_every_package_or_cdp_method():
 	"""The thread listed every installed distribution and CDP method when it started (~120 ms of CPU, importing all of
 	cdp-use). Holding the GIL, that slowed the first run of a process by ~40 ms (a local Chromium run: 2153 -> 2192 ms).
-	Names are now checked one at a time: the same answers, without importing cdp-use."""
+	Names are now checked one at a time: the same answers, without importing cdp-use or listing the distributions."""
 	code = (
-		'import sys, time\n'
+		'import importlib.metadata as md, sys, time\n'
+		'listed = []\n'
+		'md.distributions = lambda f=md.distributions, **kw: listed.append(kw) or f(**kw)\n'  # packages_distributions() calls it
 		'import browser_use.telemetry.service as s\n'
 		'from browser_use.telemetry.stats import known_cdp_method, known_module\n'
 		't = time.perf_counter()\n'
@@ -1942,11 +1947,11 @@ def test_the_telemetry_thread_does_not_list_every_package_or_cdp_method():
 		"names = [known_module(n) for n in ('json', 'PIL', 'pydantic_ai', 'zqnotinstalled', 'os.path')]\n"
 		"names += [known_cdp_method(m) for m in ('Page.navigate', 'page.navigate', 'DOM.getBoxModel', 'Page.zq', 'Zq.navigate',"
 		" 'BrowserUse.setCaptchaSolverEnabled', '../x.navigate', 'Page.navigate(')]\n"
-		"print(round((time.perf_counter() - t) * 1000, 2), 'cdp_use' in sys.modules, names)"
+		"print(round((time.perf_counter() - t) * 1000, 2), 'cdp_use' in sys.modules, len(listed), names)"
 	)
 	out = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, check=True).stdout
-	ms, imported, names = out.split(' ', 2)
-	assert imported == 'False' and float(ms) < 60, out
+	ms, imported, listed, names = out.split(' ', 3)
+	assert imported == 'False' and listed == '0' and float(ms) < 60 * CI_SLOWDOWN, out
 	assert names.strip() == str([True, True, True, False, False, True, False, True, False, False, True, False, False])
 
 
