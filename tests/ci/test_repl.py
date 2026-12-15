@@ -490,6 +490,8 @@ async def test_cell_traceback_keeps_cell_and_workspace_frames_but_no_installed_p
 		('https://[::1]/login', '::1', True),
 		('http://[::1]/login', 'http://[::1', False),
 		('https://site.test./login', 'site.test', True),
+		('https://site.test/login', ' site.test ', True),
+		('https://site.test/login', '*.', False),
 		('about:blank', 'site.test', False),
 	],
 )
