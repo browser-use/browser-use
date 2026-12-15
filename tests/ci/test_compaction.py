@@ -241,6 +241,24 @@ async def test_summarizer_failure_keeps_the_history_and_is_tried_again(tmp_path,
 	) == 3
 
 
+async def test_truncated_summary_keeps_the_first_tool_result_until_compaction_succeeds(tmp_path):
+	inner, agent_requests, summarizer_requests = scripted(big={3, 4})
+
+	def fn(messages, info: AgentInfo):
+		response = inner(messages, info)
+		if not info.function_tools and len(summarizer_requests) == 1:
+			response.finish_reason = 'length'  # nonempty text, but the summary hit the output limit
+		return response
+
+	result = await go(tmp_path, fn, compact_at_tokens=4700)
+	assert result.status == 'completed', result.error
+	assert 'ran step1' in repr(agent_requests[3])
+	assert 'ran step1' in summarizer_requests[1][0].parts[0].content
+	assert checkpoint_text(agent_requests[4])
+	assert len(list((tmp_path / '.browser-use' / 'context').glob('*.json'))) == 1
+	assert result.usage['requests'] == 8  # six agent requests and both summary attempts
+
+
 async def test_a_context_window_error_compacts_once_and_sends_the_request_again(tmp_path):
 	"""Browser Use Pi (agent.ts overflow recovery): a provider that rejects the request as over its context window gets
 	a forced compaction and the same request again; 1.0 ended the run with the error. A second rejection in the same
