@@ -113,18 +113,38 @@ def scoped_secrets(sensitive_data: Secrets | None) -> list[tuple[str, str, str |
 	return out
 
 
+_DEFAULT_PORT = {'http': '80', 'https': '443', 'ws': '80', 'wss': '443'}
+
+
+def _split_pattern_host(authority: str) -> tuple[str, str] | None:
+	if authority.startswith('['):
+		host, sep, rest = authority[1:].partition(']')
+		if not sep or (rest and not rest.startswith(':')):
+			return None
+		return host, rest[1:]
+	if authority.count(':') > 1:
+		return authority, ''
+	host, _, port = authority.partition(':')
+	return host, port
+
+
 def domain_matches(url: str, pattern: str) -> bool:
 	"""0.x match_url_with_domain_pattern: 'site.com' = https only, 'http*://site.com' = both schemes, '*.site.com'
 	= site.com and its subdomains. A port in the pattern must match; without one any port does."""
 	try:
 		u = urllib.parse.urlparse(url)
-		scheme, host = (u.scheme or '').lower(), (u.hostname or '').lower()
+		scheme = (u.scheme or '').lower()
+		host = (u.hostname or '').lower().removesuffix('.')
 		if not scheme or not host:  # about:blank, chrome://newtab, data:...
 			return False
-		pattern = pattern.lower()
-		p_scheme, p_host = pattern.split('://', 1) if '://' in pattern else ('https', pattern)
-		p_host, _, p_port = p_host.partition('/')[0].partition(':')
-		if not fnmatch.fnmatchcase(scheme, p_scheme) or (p_port and str(u.port or '') != p_port):
+		pattern = pattern.strip().lower()
+		p_scheme, p_rest = pattern.split('://', 1) if '://' in pattern else ('https', pattern)
+		split = _split_pattern_host(p_rest.partition('/')[0])
+		if split is None:
+			return False
+		p_host, p_port = split[0].removesuffix('.'), split[1]
+		url_port = str(u.port) if u.port is not None else _DEFAULT_PORT.get(scheme, '')
+		if not fnmatch.fnmatchcase(scheme, p_scheme) or (p_port and url_port != p_port):
 			return False
 		if p_host in ('*', host):
 			return True
