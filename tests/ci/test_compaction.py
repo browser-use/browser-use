@@ -241,25 +241,29 @@ async def test_summarizer_failure_keeps_the_history_and_is_tried_again(tmp_path,
 	) == 3
 
 
-async def test_truncated_summary_keeps_the_first_tool_result_until_compaction_succeeds(tmp_path):
+async def test_truncated_summary_warns_the_next_request_and_the_next_summarizer(tmp_path):
 	inner, agent_requests, summarizer_requests = scripted(big={3, 4})
 
 	def fn(messages, info: AgentInfo):
 		response = inner(messages, info)
-		if not info.function_tools and len(summarizer_requests) == 1:
-			response.finish_reason = 'length'  # nonempty text, but the summary hit the output limit
+		if not info.function_tools:
+			response.finish_reason = 'length' if len(summarizer_requests) == 1 else 'stop'
 		return response
 
 	result = await go(tmp_path, fn, compact_at_tokens=4700)
 	assert result.status == 'completed', result.error
-	assert 'ran step1' in repr(agent_requests[3])
-	assert 'ran step1' in summarizer_requests[1][0].parts[0].content
-	assert checkpoint_text(agent_requests[4])
-	assert len(list((tmp_path / '.browser-use' / 'context').glob('*.json'))) == 1
-	assert result.usage['requests'] == 8  # six agent requests and both summary attempts
+	text = checkpoint_text(agent_requests[3])
+	warning = 'truncated at the output limit'
+	assert text and '"SUMMARY"' in text and warning in text
+	assert warning in summarizer_requests[1][0].parts[0].content
+	assert warning not in checkpoint_text(agent_requests[4])  # same text, complete this time
+	archives = (tmp_path / '.browser-use' / 'context').glob('*.json')
+	assert any(json.dumps(str(p)) in text and 'ran step1' in p.read_text() for p in archives)
+	assert result.usage['requests'] == 8  # six agent responses and both summaries
 
 
-async def test_a_context_window_error_compacts_once_and_sends_the_request_again(tmp_path):
+@pytest.mark.parametrize('finish_reason', ['stop', 'length'])
+async def test_a_context_window_error_compacts_once_and_sends_the_request_again(tmp_path, finish_reason):
 	"""Browser Use Pi (agent.ts overflow recovery): a provider that rejects the request as over its context window gets
 	a forced compaction and the same request again; 1.0 ended the run with the error. A second rejection in the same
 	step ends it."""
@@ -272,7 +276,10 @@ async def test_a_context_window_error_compacts_once_and_sends_the_request_again(
 		if info.function_tools and len(agent_requests) >= 3 and not checkpoint_text(messages):
 			rejected.append(messages)
 			raise ModelContextWindowExceededError('x', 'prompt is too long: 210000 tokens > 200000 maximum')
-		return inner(messages, info)
+		response = inner(messages, info)
+		if not info.function_tools:
+			response.finish_reason = finish_reason
+		return response
 
 	fn.settings = inner.settings
 	result = await go(tmp_path, fn)  # never past the triggers: only the error compacts

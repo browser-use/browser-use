@@ -1045,8 +1045,6 @@ async def _compact(s: Session, messages: list[ModelMessage], request_context: Mo
 	s.summaries.append(response)
 	if not response.text or not response.text.strip():
 		raise ValueError('the summary is empty')
-	if response.finish_reason == 'length':
-		raise ValueError('the summary hit the output token limit')
 	path = s.repl.workspace / '.browser-use' / 'context' / f'{uuid.uuid4()}.json'
 	path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
 	path.touch(mode=0o600, exist_ok=False)
@@ -1054,6 +1052,8 @@ async def _compact(s: Session, messages: list[ModelMessage], request_context: Mo
 	path.write_text(json.dumps(redact(archive, s.repl.secrets), ensure_ascii=False), encoding='utf-8')
 	users = [p.content for m in messages[:cut] if isinstance(m, ModelRequest) for p in m.parts if isinstance(p, UserPromptPart)]
 	text = CHECKPOINT.format(path=json.dumps(str(path)), summary=json.dumps(response.text), users=json.dumps(users, default=str))
+	if response.finish_reason == 'length':
+		text += '\nThe generated summary was truncated at the output limit. Check the evidence archive for missing details.'
 	checkpoint = ModelRequest(parts=[UserPromptPart(text)])
 	if _chars([checkpoint, *messages[cut:]]) >= _chars(_projected(s, messages)):
 		raise ValueError('it did not reduce the context; the original evidence was retained')
