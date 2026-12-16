@@ -168,6 +168,21 @@ def test_0x_environment_variables_1_0_ignores_say_so(no_browser, monkeypatch, ca
 		assert CONFIG.ANONYMIZED_TELEMETRY is on, value
 
 
+@pytest.mark.parametrize('name', ['XDG_CONFIG_HOME', 'BROWSER_USE_CONFIG_DIR'])
+def test_empty_config_dir_variable_counts_as_unset(name, monkeypatch, tmp_path):
+	"""An empty XDG_CONFIG_HOME or BROWSER_USE_CONFIG_DIR put the config dir in the working directory."""
+	from browser_use.config import CONFIG
+
+	home = tmp_path / 'home'
+	monkeypatch.chdir(tmp_path)
+	monkeypatch.setenv('HOME', str(home))
+	monkeypatch.setenv('USERPROFILE', str(home))  # what expanduser reads on Windows
+	monkeypatch.delenv('XDG_CONFIG_HOME', raising=False)
+	monkeypatch.delenv('BROWSER_USE_CONFIG_DIR', raising=False)
+	monkeypatch.setenv(name, '')
+	assert CONFIG.BROWSER_USE_CONFIG_DIR == (home / '.config' / 'browseruse').resolve()
+
+
 def test_domain_scoped_sensitive_data_is_accepted_and_bad_shapes_raise(no_browser):
 	Agent('t', script()[0], sensitive_data={'https://example.com': {'pw': 'x'}, 'pin': '1'})
 	with pytest.raises(TypeError, match='must be a string'):
