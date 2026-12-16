@@ -12,6 +12,7 @@ import asyncio
 import base64
 import json
 import logging
+import random
 import re
 import time
 import uuid
@@ -30,6 +31,7 @@ from pydantic_ai.exceptions import (
 	ModelAPIError,
 	ModelConnectionError,
 	ModelContextWindowExceededError,
+	ModelHTTPError,
 	ModelRateLimitError,
 	ModelRequestRejectedError,
 	ModelRequestTimeout,
@@ -101,6 +103,7 @@ DELIVERY_REPAIR = (  # bu-pi src/agent.ts:560, verbatim except tool names
 )
 DELIVERY_TOOLS = ['finish_from_repl', 'finish']
 TOOL_CALL_MARKUP = re.compile(r'</?tool_call>')
+RATE_LIMIT_ATTEMPTS = 11  # 0.13.14: one initial request plus ten retries, including the SDK
 TRANSIENT = (ModelRateLimitError, ModelUnavailableError, ModelServerError, ModelConnectionError)
 _HTTPX = [httpx2, *([httpx] if httpx else [])]  # Pydantic AI's providers use httpx2; a caller's own client may be httpx
 _HTTP_ERRORS = tuple(m.TransportError for m in _HTTPX)
@@ -152,6 +155,7 @@ class Session:
 	covered: int = 0
 	usage_after: int = 0  # Compaction: responses before this index were measured before the checkpoint
 	overflowed_step: int | None = None  # Compaction: the request step a context-window error forced a compaction in
+	rate_limit_attempts: int = 0  # HTTP attempts charged to this inference, including SDK retries
 	provider_retried: bool = False  # BrowserLoop: bu-pi's one provider retry per run is used
 	unforced: bool = False  # the model rejected the forced delivery tool choice: delivery requests stay auto
 	request_params: Any = None  # the last request's tool definitions: the judge resends them for the cached prefix
@@ -454,10 +458,23 @@ def strict_tools(model: Any, tool_defs: list[ToolDefinition]) -> list[ToolDefini
 	return out
 
 
+def _rate_limit_delay(error: ModelHTTPError, attempts: int) -> float:
+	"""Continue the SDK's backoff after it exhausts its own retries."""
+	delay = error.retry_after
+	if delay is None:  # Pydantic AI handles dates, milliseconds and whole seconds. The SDK also accepts fractions.
+		try:
+			delay = float((error.headers or {}).get('retry-after', '0'))
+		except ValueError:
+			delay = 0
+	if delay > 0:
+		return delay
+	return random.uniform(0.75, 1.0) * min(0.5 * 2 ** (attempts - 1), 30)
+
+
 class BrowserLoop(AbstractCapability[Session]):
 	"""Drop old screenshots in batches; one delivery-only turn near the time/step budget or after a structured text reply;
-	one retry of a transient provider error per run; a deadline per model request; no strict flag on tools Pydantic AI
-	would send as strict without checking them (strict_tools)."""
+	bounded rate-limit retries per inference and one other transient retry per run; a deadline per model request;
+	no strict flag on tools Pydantic AI would send as strict without checking them (strict_tools)."""
 
 	async def prepare_tools(self, ctx: RunContext[Session], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
 		return strict_tools(ctx.model, tool_defs)
@@ -467,6 +484,7 @@ class BrowserLoop(AbstractCapability[Session]):
 
 	async def before_model_request(self, ctx: RunContext[Session], request_context: ModelRequestContext):
 		s = ctx.deps
+		s.rate_limit_attempts = 0  # once per inference, not per RetryModelRequest
 		s.messages = ctx.messages
 		pruned = _prune_images(ctx.messages)
 		if pruned is not None:  # same pattern as ProcessHistory: new objects, persisted
@@ -492,6 +510,8 @@ class BrowserLoop(AbstractCapability[Session]):
 		before the sleep and ran past the delivery turn's start (status timeout, no answer)."""
 		ctx.deps.request_params = request_context.model_request_parameters
 		settings: dict[str, Any] = dict(request_context.model_settings or {})
+		if ctx.deps.rate_limit_attempts:
+			settings['max_retries'] = 0  # the SDK already retried the first attempt; take over one request at a time
 		_deadlines(ctx.deps, settings, request_context.model, MODEL_TIMEOUT_S)
 		if ctx.deps.finalizing and ctx.deps.unforced:  # each attempt starts from before_model_request's choice
 			settings['tool_choice'] = UNFORCED
@@ -499,7 +519,8 @@ class BrowserLoop(AbstractCapability[Session]):
 		return request_context
 
 	async def on_model_request_error(self, ctx: RunContext[Session], *, request_context: ModelRequestContext, error: Exception):
-		"""bu-pi's provider retry (src/agent.ts transientModelError): a rate limit, overload, 5xx or dropped connection
+		"""OpenAI-compatible HTTP 429s have a per-inference budget. For other failures, bu-pi's provider retry
+		(src/agent.ts transientModelError): a rate limit, overload, 5xx or dropped connection
 		sends the same request once more per run, after the provider's Retry-After (at most 60 s, pi-ai's cap). Only the
 		inference is repeated: a failed request returned no tool calls. Not where the provider's SDK client has already
 		retried it: OpenAI, Anthropic and OpenAI-compatible clients (max_retries=2 with backoff), any client given the
@@ -519,10 +540,37 @@ class BrowserLoop(AbstractCapability[Session]):
 			s.rec.retry('delivery_unforced')
 			logger.warning(f'{error.model_name} rejected the forced delivery tool choice; asking again without forcing it')
 			raise RetryModelRequest()
-		if s.provider_retried or not isinstance(error, ModelAPIError):
+		if not isinstance(error, ModelAPIError):
 			raise error
 		retries = (request_context.model_settings or {}).get('max_retries')  # the SDK's retries for this request, if set
 		retries = getattr(getattr(model, 'client', None), 'max_retries', 0) if retries is None else retries
+		if (
+			isinstance(error, ModelRateLimitError)
+			and isinstance(error, ModelHTTPError)
+			and error.status_code == 429
+			and not error.in_stream
+			and isinstance(model, (OpenAIChatModel, OpenAIResponsesModel))
+		):
+			if (not s.rate_limit_attempts and retries == 0) or (error.headers or {}).get('x-should-retry', '').lower() == 'false':
+				raise error
+			s.rate_limit_attempts += 1 + retries
+			if s.rate_limit_attempts >= RATE_LIMIT_ATTEMPTS:
+				raise error
+			# Never shorten a provider wait to fit the budget. Reserve the delivery turn and at least
+			# one second for the next attempt (the minimum request timeout in _deadlines).
+			delay = _rate_limit_delay(error, s.rate_limit_attempts)
+			if delay > 60 or delay + 1 > s.time_left():
+				raise error
+			logger.warning(f'HTTP 429 after {s.rate_limit_attempts}/{RATE_LIMIT_ATTEMPTS} attempts, retrying in {delay:g} s')
+			s.rec.retry('provider_transient')
+			slept = now()
+			await asyncio.sleep(delay)
+			s.rec.phase('retry_sleep', now() - slept)
+			if s.time_left() < 1:
+				raise error
+			raise RetryModelRequest()
+		if s.provider_retried or s.rate_limit_attempts:
+			raise error
 		code, failed = error.provider_error_code, error.provider_error_code in TRANSIENT_FAILED_CODES
 		# The SDK retries HTTP errors only: a failure inside a 200 (stream, or a body without a status) is on its first try
 		in_200 = error.in_stream or (failed and getattr(error, 'status_code', None) is None) or _cut_after_response(error, model)
