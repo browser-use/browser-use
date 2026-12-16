@@ -555,3 +555,12 @@ async def test_mcp_browser_login_reports_a_failed_login_as_an_error(events, monk
 	output = mcp._execute('start_remote_daemon("browser-use-tests-funnel")')[0]
 	assert cli_mcp.LOGIN_HINT in output
 	assert [(e['stage'], e['entry'], e['key_gate']) for e in auth_events_of(events)] == [('missing_key', 'mcp', 'mcp_cloud')]
+
+
+def test_clean_api_key_rejects_whitespace_only():
+	from browser_use.auth import clean_api_key
+	from browser_use.exceptions import MissingAPIKeyError
+
+	for blank in ('', '   ', '\t\n'):
+		with pytest.raises(MissingAPIKeyError):
+			clean_api_key(blank, 'BROWSER_USE_API_KEY')
