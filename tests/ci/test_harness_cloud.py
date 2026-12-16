@@ -185,6 +185,29 @@ def test_old_mcp_config_domain_limits_carry_over_and_a_proxy_refuses_to_start(tm
 	assert 'browser-use --mcp with a proxy' in capsys.readouterr().err
 
 
+def test_old_mcp_config_carries_block_ip_addresses_over(tmp_path, monkeypatch):
+	"""0.x --mcp built its BrowserProfile from the whole config.json profile, so block_ip_addresses=True kept the client
+	off 127.0.0.1 and the cloud metadata address; 1.0 copied only allowed_domains and prohibited_domains, so a migrated
+	config silently lost its IP block (the same fail-open the domain lists were carried over to prevent)."""
+	import json
+
+	from browser_use import cli
+	from browser_use.mcp import cli_mcp
+
+	runs = []
+	monkeypatch.setattr(cli, '_run_mcp_stdio_server', lambda module, **kwargs: runs.append(kwargs))
+	monkeypatch.setenv('BROWSER_USE_CONFIG_DIR', str(tmp_path))
+	monkeypatch.delenv('BROWSER_USE_ALLOWED_DOMAINS', raising=False)
+	profile = {'id': 'p1', 'default': True, 'block_ip_addresses': True}
+	(tmp_path / 'config.json').write_text(json.dumps({'browser_profile': {'p1': profile}}))
+	assert cli._run_mcp_server() == 0
+	assert runs == [{'own_browser': True, 'block_ip_addresses': True}]
+	domains = cli_mcp.CLIMCPServer(**runs[0])._browser.domains  # pyright: ignore[reportOptionalMemberAccess]
+	assert domains.blocked('http://169.254.169.254/latest/meta-data/')
+	assert domains.blocked('http://127.0.0.1:8080/')
+	assert not domains.blocked('https://example.com/')
+
+
 def test_mcp_never_stops_or_drives_a_cloud_browser_another_server_started(fake_cloud, monkeypatch):
 	"""C22: two MCP servers both following the guide's start_remote_daemon("work"): B's start failed with "stop it
 	first", B's stop_remote_daemon("work") ended A's browser, and A then drove B's new one (its cookies)."""
