@@ -8,6 +8,7 @@ import httpx2
 import pytest
 from openai import DEFAULT_MAX_RETRIES, AsyncOpenAI
 from pydantic_ai.models.openrouter import OpenRouterModel
+from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.providers.openrouter import OpenRouterProvider
 from test_compaction import FakeRepl
 from test_llm import tool_call
@@ -33,14 +34,19 @@ async def exercise(
 	*,
 	headers=None,
 	code=429,
+	message_text='busy',
+	metadata=None,
 	settings=None,
 	timeout=1700,
 	turns=1,
 	client_retries=DEFAULT_MAX_RETRIES,
 	last_errors=None,
+	secrets=None,
+	wrapped=False,
+	summaries=None,
 ):
 	calls = []
-	session = Session(repl=FakeRepl(tmp_path), timeout_s=timeout)
+	session = Session(repl=FakeRepl(tmp_path, secrets), timeout_s=timeout)
 	actions = []
 
 	async def after_tool(name, args, output):
@@ -54,11 +60,19 @@ async def exercise(
 	replies = iter((turn, status) for turn, burst in enumerate(errors) for status in [*burst, 200])
 
 	def handler(request):
-		calls.append(json.loads(request.content)['messages'])
+		body = json.loads(request.content)
+		if summaries is not None and not body.get('tools'):
+			summaries.append(body['messages'])
+			return httpx2.Response(429, json={'error': {'code': 429, 'message': 'busy'}})
+		calls.append(body['messages'])
 		turn, status = next(replies)
+		if status == 'embedded':
+			return httpx2.Response(200, json={'error': {'code': 429, 'message': 'busy'}})
 		if status != 200:
 			return httpx2.Response(
-				status, headers=headers, json={'error': {'message': 'busy', 'code': code if status == 429 else status}}
+				status,
+				headers=headers,
+				json={'error': {'message': message_text, 'metadata': metadata or {}, 'code': code if status == 429 else status}},
 			)
 		message = (
 			tool_call('python', {'code': str(turn)})
@@ -81,7 +95,14 @@ async def exercise(
 	async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as http:
 		client = AsyncOpenAI(api_key='x', base_url='https://example.invalid/v1', http_client=http, max_retries=client_retries)
 		model = OpenRouterModel('openai/test', provider=OpenRouterProvider(openai_client=client))
-		result = await run(build_agent(model, model_settings=settings), 'task', session, 'test')
+		hooks = list(http.event_hooks['request'])
+		agent = build_agent(
+			WrapperModel(model) if wrapped else model,
+			model_settings=settings,
+			max_context_chars=9000 if summaries is not None else None,
+		)
+		result = await run(agent, 'task', session, 'test')
+		assert hooks == http.event_hooks['request']
 	return result, calls, actions
 
 
@@ -113,8 +134,13 @@ async def test_rate_limit_resets_without_replaying_tools(tmp_path, waits, header
 		({'headers': {'x-should-retry': 'false'}}, 1),
 		({'settings': {'max_retries': 0}}, 1),
 		({'headers': {'Retry-After': '180'}}, 1),
+		({'headers': {'retry-after-ms': '1e400'}}, 1),
 		({'headers': {'Retry-After': '10'}, 'timeout': 20}, 3),
 		({'code': 'insufficient_quota'}, 3),
+		({'metadata': {'raw': json.dumps({'error': {'code': 'insufficient_quota'}})}}, 3),
+		({'message_text': 'You exceeded your current quota, please check your plan and billing details.'}, 3),
+		({'message_text': 'Rate limit reached for test on requests per day (RPD)'}, 3),
+		({'message_text': 'Request too large for test on tokens per min (TPM)'}, 3),
 		({'code': 'billing_hard_limit_reached'}, 3),
 	],
 )
@@ -132,6 +158,10 @@ async def test_sdk_cannot_exceed_inference_budget(tmp_path, waits, settings, cli
 @pytest.mark.parametrize(
 	'statuses, status, attempts',
 	[
+		(['embedded'] * 10, 'completed', 11),
+		([429, 429] + ['embedded'] * 9, 'error', 11),
+		([429] * 3 + [408], 'completed', 5),
+		([429] * 3 + [409], 'completed', 5),
 		([429] * 3 + [503], 'completed', 5),
 		([429] * 3 + [502, 429], 'completed', 6),
 		([429] * 3 + [503, 502], 'error', 5),
@@ -144,3 +174,57 @@ async def test_mixed_failure_after_rate_limit(tmp_path, waits, statuses, status,
 	result, calls, actions = await exercise(tmp_path, 0, last_errors=statuses, turns=2)
 	assert actions == ['0']
 	assert (result.status, len(calls) - 1) == (status, attempts), result.error
+
+
+async def test_retry_error_in_result_is_redacted(tmp_path, waits):
+	result, _, _ = await exercise(tmp_path, 3, secrets={'test': 'test-private-marker'}, code='test-private-marker')
+	assert result.status == 'completed'
+	errors = [a.error for m in result.messages for a in getattr(m, 'failed_attempts', None) or []]
+	assert errors and all('test-private-marker' not in (e or '') for e in errors)
+
+
+async def test_transport_retries_are_not_multiplied(tmp_path, waits):
+	tenacity = pytest.importorskip('tenacity')
+	retries = pytest.importorskip('pydantic_ai.retries')
+	calls = []
+
+	def handler(request):
+		calls.append(request)
+		return httpx2.Response(429, json={'error': {'code': 429, 'message': 'busy'}})
+
+	transport = retries.AsyncHTTPX2TenacityTransport(
+		retries.RetryConfig(stop=tenacity.stop_after_attempt(5), reraise=True),
+		wrapped=httpx2.MockTransport(handler),
+		validate_response=lambda r: r.raise_for_status(),
+	)
+	async with httpx2.AsyncClient(transport=transport) as http:
+		client = AsyncOpenAI(api_key='x', base_url='https://example.invalid/v1', http_client=http)
+		model = OpenRouterModel('openai/test', provider=OpenRouterProvider(openai_client=client))
+		result = await run(build_agent(model), 'task', Session(repl=FakeRepl(tmp_path)), 'test')
+	assert result.status == 'error' and len(calls) == 5
+
+
+async def test_recovered_rate_limits_do_not_hide_terminal_error(tmp_path, waits):
+	from browser_use.telemetry.recorder import RunRecorder
+
+	rec = RunRecorder()
+	for _ in range(32):
+		rec.attempt_start()
+		rec.attempt_failed(TimeoutError())
+	rec.attempt_start()
+	rec.attempt_failed(ValueError())
+	assert len(rec.model_fails) == 30 and rec.model_fails[-1][2] is ValueError
+
+
+async def test_compaction_is_not_repeated_during_a_429_burst(tmp_path, waits):
+	summaries = []
+	result, calls, actions = await exercise(tmp_path, 0, turns=4, last_errors=[429] * 10, summaries=summaries)
+	assert result.status == 'completed', result.error
+	assert actions == ['0', '1', '2']
+	assert len(calls) == 3 + 11
+	assert len(summaries) == 3  # one independent SDK round
+
+
+async def test_wrapped_client_has_the_same_budget(tmp_path, waits):
+	result, calls, _ = await exercise(tmp_path, 10, wrapped=True)
+	assert (result.status, len(calls)) == ('completed', 11)
