@@ -565,7 +565,7 @@ class AxHelpers:
 				states = [
 					s
 					for s in [
-						'' if checked is None else 'unchecked' if checked == 'false' else 'checked',
+						{None: '', 'false': 'unchecked', 'mixed': 'mixed'}.get(checked, 'checked'),
 						'' if expanded is None else 'expanded' if expanded else 'collapsed',
 						'selected' if prop(n, 'selected') else '',
 						# Chrome flags aria-disabled too, but only native disabled stops input: those are never focusable.
