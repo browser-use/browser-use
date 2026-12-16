@@ -21,6 +21,7 @@ import hashlib
 import hmac
 import inspect
 import io
+import itertools
 import json
 import os
 import pprint
@@ -788,14 +789,22 @@ def _install(ns: dict, secrets: list) -> tuple[ax.AxHelpers | None, Captcha, Cal
 	ns['cdp'] = agent_cdp
 
 	shots = STATE / 'screenshots'
+	stems = (p.stem for p in shots.glob('*.jpg'))
+	shot_numbers = itertools.count(max((int(s) for s in stems if s.isdecimal()), default=-1) + 1)
 
 	def screenshot(full=False):
 		"""Capture the current tab (JPEG q70, like bu-pi) and show it to the model. Returns the file path."""
 		shots.mkdir(parents=True, exist_ok=True)
 		r = cdp('Page.captureScreenshot', format='jpeg', quality=70, captureBeyondViewport=full)
-		path = shots / f'{len(list(shots.iterdir())):04d}.jpg'
-		path.write_bytes(base64.b64decode(r['data']))
-		return str(path)
+		data = base64.b64decode(r['data'])
+		for number in shot_numbers:
+			path = shots / f'{number:04d}.jpg'
+			try:
+				with path.open('xb') as f:
+					f.write(data)
+			except FileExistsError:  # another worker sharing the workspace got this number
+				continue
+			return str(path)
 
 	def show_image(path):
 		"""Show an image file (png/jpeg/webp/gif) to the model."""
