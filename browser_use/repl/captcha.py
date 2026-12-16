@@ -55,7 +55,8 @@ class Captcha:
 		try:
 			saved = json.loads(self.path.read_text(encoding='utf-8'))
 			ago = time.time() - time.monotonic()
-			self.active = {str(t): {**a, '_t': a.pop('_wall') - ago} for t, a in saved['active'].items()}
+			# pop before spreading: {**a, '_t': a.pop('_wall')} evaluates the spread first and keeps '_wall' in the entry
+			self.active = {str(t): {'_t': a.pop('_wall') - ago, **a} for t, a in saved['active'].items()}
 			self.finished = list(saved['pending'])
 			self.turned_on = bool(saved.get('turned_on'))
 		except (OSError, ValueError, KeyError, TypeError, AttributeError):  # - unreadable: start empty
