@@ -620,3 +620,48 @@ def test_a_malformed_bh_dir_override_keeps_the_bh_home_hint(monkeypatch, tmp_pat
 	monkeypatch.setenv('BH_CONFIG_DIR', '~nosuchuser_bu101/cfg')
 	assert harness_dir_setting(tmp_path / 'x') == 'BH_HOME'
 	assert harness_dir_setting('~nosuchuser_bu101/x') == 'BH_HOME'
+
+
+@pytest.mark.parametrize(
+	'profile,expected',
+	[
+		({'default': True, 'headless': True}, True),
+		({'default': True, 'headless': False}, False),
+		({'default': True, 'headless': None}, None),
+		({'default': True}, None),
+	],
+)
+def test_mcp_browser_options_forwards_headless_from_config(monkeypatch, tmp_path, profile, expected):
+	import json
+
+	from browser_use.cli import _mcp_browser_options
+	from browser_use.mcp import cli_mcp
+
+	cfg = tmp_path / 'config.json'
+	cfg.write_text(json.dumps({'browser_profile': {'default': profile}}), encoding='utf-8')
+	monkeypatch.setenv('BROWSER_USE_CONFIG_PATH', str(cfg))
+	monkeypatch.delenv('BROWSER_USE_ALLOWED_DOMAINS', raising=False)
+
+	options = _mcp_browser_options()
+	if expected is None:
+		assert 'headless' not in options
+	else:
+		assert options['headless'] is expected
+
+	server = cli_mcp.CLIMCPServer(own_browser=True, **options)
+	assert server._browser is not None
+	assert server._browser.headless is expected
+
+
+def test_mcp_browser_options_rejects_non_bool_headless(monkeypatch, tmp_path):
+	import json
+
+	from browser_use.cli import _mcp_browser_options
+
+	cfg = tmp_path / 'config.json'
+	cfg.write_text(json.dumps({'browser_profile': {'default': {'default': True, 'headless': 'yes'}}}), encoding='utf-8')
+	monkeypatch.setenv('BROWSER_USE_CONFIG_PATH', str(cfg))
+	monkeypatch.delenv('BROWSER_USE_ALLOWED_DOMAINS', raising=False)
+
+	with pytest.raises(ValueError, match='headless'):
+		_mcp_browser_options()
