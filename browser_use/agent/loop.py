@@ -463,15 +463,15 @@ def _sdk_retries(request: ModelRequestContext) -> int:
 	return getattr(getattr(request.model, 'client', None), 'max_retries', 0) if retries is None else retries
 
 
-def _rate_limit_delay(error: ModelHTTPError, attempts: int) -> float:
+def _rate_limit_delay(error: ModelAPIError, attempts: int) -> float:
 	"""Continue the SDK's backoff after it exhausts its own retries."""
 	delay = error.retry_after
-	if delay is None:  # Pydantic AI handles dates, milliseconds and whole seconds. The SDK also accepts fractions.
+	if delay is None and isinstance(error, ModelHTTPError):  # The SDK also accepts fractional seconds.
 		try:
 			delay = float((error.headers or {}).get('retry-after', '0'))
 		except ValueError:
 			delay = 0
-	if delay > 0:
+	if delay is not None and delay > 0:
 		return delay
 	return random.uniform(0.75, 1.0) * min(0.5 * 2 ** (attempts - 1), 30)
 
@@ -552,48 +552,54 @@ class BrowserLoop(AbstractCapability[Session]):
 		if not isinstance(error, ModelAPIError):
 			raise error
 		retries = _sdk_retries(request_context)
-		if (
+		rate_limited = (
 			isinstance(error, ModelRateLimitError)
 			and isinstance(error, ModelHTTPError)
 			and error.status_code == 429
 			and not error.in_stream
 			# The error hook sees our stream wrapper even when the HTTP request failed before opening.
 			and isinstance(model, (OpenAIChatModel, OpenAIResponsesModel, StreamedRequest))
-		):
-			if (not s.rate_limit_attempts and retries == 0) or (error.headers or {}).get('x-should-retry', '').lower() == 'false':
+		)
+		if rate_limited:
+			if not s.rate_limit_attempts and retries == 0:
+				raise error
+		else:
+			code = error.provider_error_code
+			failed = code in TRANSIENT_FAILED_CODES
+			# The SDK retries HTTP errors only. A failure inside a 200 is on its first try.
+			in_200 = (
+				error.in_stream or (failed and getattr(error, 'status_code', None) is None) or _cut_after_response(error, model)
+			)
+			transient = isinstance(error, TRANSIENT) or (in_200 and failed)
+			sdk_retried = not in_200 and (retries or (model.system == 'xai' and code == 'UNAVAILABLE'))
+			if s.provider_retried or not transient or sdk_retried:
+				raise error
+
+		if rate_limited or s.rate_limit_attempts:
+			# After a 429 the SDK is off. A different transient error can use the run's one retry,
+			# but its request still counts toward the same inference budget.
+			if isinstance(error, ModelHTTPError) and (error.headers or {}).get('x-should-retry', '').lower() == 'false':
 				raise error
 			s.rate_limit_attempts += 1 + retries
 			if s.rate_limit_attempts >= RATE_LIMIT_ATTEMPTS:
 				raise error
-			# Never shorten a provider wait to fit the budget. Reserve the delivery turn and at least
-			# one second for the next attempt (the minimum request timeout in _deadlines).
 			delay = _rate_limit_delay(error, s.rate_limit_attempts)
 			if delay > 60 or delay + 1 > s.time_left():
 				raise error
-			logger.warning(f'HTTP 429 after {s.rate_limit_attempts}/{RATE_LIMIT_ATTEMPTS} attempts, retrying in {delay:g} s')
-			s.rec.retry('provider_transient')
-			slept = now()
-			await asyncio.sleep(delay)
-			s.rec.phase('retry_sleep', now() - slept)
-			if s.time_left() < 1:
-				raise error
-			raise RetryModelRequest()
-		if s.provider_retried or s.rate_limit_attempts:
-			raise error
-		code, failed = error.provider_error_code, error.provider_error_code in TRANSIENT_FAILED_CODES
-		# The SDK retries HTTP errors only: a failure inside a 200 (stream, or a body without a status) is on its first try
-		in_200 = error.in_stream or (failed and getattr(error, 'status_code', None) is None) or _cut_after_response(error, model)
-		transient = isinstance(error, TRANSIENT) or (in_200 and failed)
-		sdk_retried = not in_200 and (retries or (model.system == 'xai' and code == 'UNAVAILABLE'))
-		if not transient or sdk_retried:
-			raise error
-		s.provider_retried = True
+			logger.warning(
+				f'{type(error).__name__} after {s.rate_limit_attempts}/{RATE_LIMIT_ATTEMPTS} attempts, retrying in {delay:g} s'
+			)
+		else:
+			delay = min(error.retry_after or 0, 60, max(s.time_left(), 0))
+			logger.warning(f'{type(error).__name__} from {error.model_name}: retrying once in {round(delay, 1):g} s')
+		if not rate_limited:
+			s.provider_retried = True
 		s.rec.retry('provider_transient')
-		delay = min(error.retry_after or 0, 60, max(s.time_left(), 0))  # a wait never runs into the delivery turn
-		logger.warning(f'{type(error).__name__} from {error.model_name}: retrying once in {round(delay, 1):g} s')
 		slept = now()
 		await asyncio.sleep(delay)
 		s.rec.phase('retry_sleep', now() - slept)
+		if s.rate_limit_attempts and s.time_left() < 1:
+			raise error
 		raise RetryModelRequest()
 
 	async def wrap_tool_validate(self, ctx: RunContext[Session], *, call, tool_def, args, handler) -> Any:

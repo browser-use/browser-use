@@ -28,7 +28,16 @@ def waits(monkeypatch):
 
 
 async def exercise(
-	tmp_path, failures, *, headers=None, code=429, settings=None, timeout=1700, turns=1, client_retries=DEFAULT_MAX_RETRIES
+	tmp_path,
+	failures,
+	*,
+	headers=None,
+	code=429,
+	settings=None,
+	timeout=1700,
+	turns=1,
+	client_retries=DEFAULT_MAX_RETRIES,
+	last_errors=None,
 ):
 	calls = []
 	session = Session(repl=FakeRepl(tmp_path), timeout_s=timeout)
@@ -39,11 +48,18 @@ async def exercise(
 
 	session.after_tool = after_tool
 
+	errors = [[429] * failures for _ in range(turns)]
+	if last_errors is not None:
+		errors[-1] = last_errors
+	replies = iter((turn, status) for turn, burst in enumerate(errors) for status in [*burst, 200])
+
 	def handler(request):
 		calls.append(json.loads(request.content)['messages'])
-		turn, attempt = divmod(len(calls) - 1, failures + 1)
-		if attempt < failures:
-			return httpx2.Response(429, headers=headers, json={'error': {'message': 'busy', 'code': code}})
+		turn, status = next(replies)
+		if status != 200:
+			return httpx2.Response(
+				status, headers=headers, json={'error': {'message': 'busy', 'code': code if status == 429 else status}}
+			)
 		message = (
 			tool_call('python', {'code': str(turn)})
 			if turn + 1 < turns
@@ -111,3 +127,20 @@ async def test_no_extra_attempts(tmp_path, waits, options, attempts):
 async def test_sdk_cannot_exceed_inference_budget(tmp_path, waits, settings, client_retries):
 	result, calls, _ = await exercise(tmp_path, 11, settings=settings, client_retries=client_retries)
 	assert (result.status, len(calls), len(waits)) == ('error', 11, 10), result.error
+
+
+@pytest.mark.parametrize(
+	'statuses, status, attempts',
+	[
+		([429] * 3 + [503], 'completed', 5),
+		([429] * 3 + [502, 429], 'completed', 6),
+		([429] * 3 + [503, 502], 'error', 5),
+		([429] * 10 + [503], 'error', 11),
+		([429] * 9 + [503, 429], 'error', 11),
+		([429] * 3 + [400], 'error', 4),
+	],
+)
+async def test_mixed_failure_after_rate_limit(tmp_path, waits, statuses, status, attempts):
+	result, calls, actions = await exercise(tmp_path, 0, last_errors=statuses, turns=2)
+	assert actions == ['0']
+	assert (result.status, len(calls) - 1) == (status, attempts), result.error
