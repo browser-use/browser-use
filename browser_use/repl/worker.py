@@ -271,7 +271,7 @@ class CellStats:
 			name = self.names.get(guid)
 		if name is None:  # announced to an earlier worker of this REPL (a reset): its log has the name
 			with contextlib.suppress(OSError):
-				for line in (STATE / 'downloads.jsonl').read_text(encoding='utf-8').splitlines():
+				for line in _download_log().read_text(encoding='utf-8').splitlines():
 					with contextlib.suppress(ValueError, AttributeError):
 						if (r := json.loads(line)).get('guid') == guid:
 							name = r.get('name')
@@ -309,10 +309,14 @@ def _json_page(params: dict) -> bool:
 	return not frame.get('parentId') and (mime in ('application/json', 'text/json') or mime.endswith('+json'))
 
 
+def _download_log() -> Path:
+	return STATE / Path(os.environ.get('BU_DOWNLOADS_LOG', 'downloads.jsonl')).name
+
+
 def _log_download(record: dict) -> None:
 	"""Download starts and JSON pages the tab displayed, for the parent (Browser.json_page_copies): a cloud browser also
 	saves a JSON page it displays as a download."""
-	with contextlib.suppress(OSError), open(STATE / 'downloads.jsonl', 'a', encoding='utf-8') as f:
+	with contextlib.suppress(OSError), open(_download_log(), 'a', encoding='utf-8') as f:
 		f.write(json.dumps(record) + '\n')
 
 
