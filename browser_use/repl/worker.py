@@ -1333,6 +1333,7 @@ def main() -> None:
 		error = value = error_type = error_message = (
 			None  # stats keeps events bu read between cells (a captcha solve while the model thinks)
 		)
+		value_is_string = False
 		rfd, wfd = os.pipe()
 		pump = threading.Thread(target=_pump, args=(rfd, out_path, secrets), daemon=True)
 		pump.start()
@@ -1348,7 +1349,9 @@ def main() -> None:
 			else:  # 'eval': read an existing value for delivery
 				obj = compile(msg['code'], '<finish>', 'eval', flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)
 				value = _run(obj, ns, loop) if obj.co_flags & inspect.CO_COROUTINE else eval(obj, ns)
-				value = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, default=_jsonable)
+				value_is_string = isinstance(value, str)
+				if not value_is_string:
+					value = json.dumps(value, ensure_ascii=False, default=_jsonable)
 		except BaseException as e:  # - the agent sees every failure
 			error_type = error_class(e)  # telemetry: a class the model's code defined is 'custom'
 			if isinstance(e, (SystemExit, KeyboardInterrupt)):
@@ -1392,6 +1395,7 @@ def main() -> None:
 				'output': output,
 				'error': error,
 				'value': value,
+				'value_is_string': value_is_string,
 				'images': list(images),
 				'output_file': str(out_path),
 				'error_type': error_type,
