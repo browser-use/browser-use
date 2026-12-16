@@ -36,6 +36,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from browser_use import search as web
+from browser_use.domains import DEFAULT_PORT
 
 MODES = ('default', 'ultrafast')
 STREAM_LIMIT = 256 * 1024 * 1024
@@ -113,18 +114,38 @@ def scoped_secrets(sensitive_data: Secrets | None) -> list[tuple[str, str, str |
 	return out
 
 
+def _split_pattern_host(authority: str) -> tuple[str, str] | None:
+	if authority.startswith('['):
+		host, sep, rest = authority[1:].partition(']')
+		if not sep or (rest and not rest.startswith(':')):
+			return None
+		return host, rest[1:]
+	if authority.count(':') > 1:
+		return authority, ''
+	host, _, port = authority.partition(':')
+	return host, port
+
+
 def domain_matches(url: str, pattern: str) -> bool:
 	"""0.x match_url_with_domain_pattern: 'site.com' = https only, 'http*://site.com' = both schemes, '*.site.com'
 	= site.com and its subdomains. A port in the pattern must match; without one any port does."""
 	try:
 		u = urllib.parse.urlparse(url)
-		scheme, host = (u.scheme or '').lower(), (u.hostname or '').lower()
+		scheme = (u.scheme or '').lower()
+		host = (u.hostname or '').lower().removesuffix('.')
 		if not scheme or not host:  # about:blank, chrome://newtab, data:...
 			return False
-		pattern = pattern.lower()
-		p_scheme, p_host = pattern.split('://', 1) if '://' in pattern else ('https', pattern)
-		p_host, _, p_port = p_host.partition('/')[0].partition(':')
-		if not fnmatch.fnmatchcase(scheme, p_scheme) or (p_port and str(u.port or '') != p_port):
+		pattern = pattern.strip().lower()
+		p_scheme, p_rest = pattern.split('://', 1) if '://' in pattern else ('https', pattern)
+		split = _split_pattern_host(p_rest.partition('/')[0])
+		if split is None:
+			return False
+		raw_host, p_port = split
+		if raw_host == '*.':
+			return False
+		p_host = raw_host.removesuffix('.')
+		url_port = str(u.port) if u.port is not None else DEFAULT_PORT.get(scheme, '')
+		if not fnmatch.fnmatchcase(scheme, p_scheme) or (p_port and url_port != p_port):
 			return False
 		if p_host in ('*', host):
 			return True
