@@ -1110,6 +1110,27 @@ def test_cost_is_the_price_of_the_model_that_answered():
 		assert usage_and_cost([answer], 'google-gla:gemini-2.5-pro')[1] == pytest.approx(requested), served
 
 
+def test_cost_does_not_price_an_unlisted_sibling_as_the_requested_model():
+	"""#6709: a shared prefix is not a snapshot. Only a date may follow the exact requested name."""
+	from pydantic_ai.messages import ModelResponse, TextPart
+	from pydantic_ai.usage import RequestUsage
+
+	from browser_use.agent.loop import usage_and_cost
+
+	def cost(served: str, requested: str = 'gpt-5.3-codex'):
+		u = RequestUsage(input_tokens=10_000, output_tokens=1000)
+		reply = ModelResponse(parts=[TextPart('x')], usage=u, model_name=served)
+		return usage_and_cost([reply], f'openai:{requested}')[1]
+
+	for requested in ('gpt-5.4', 'gpt-5.3-codex', 'gpt-5'):
+		assert cost('gpt-5.3-codex-unlisted', requested) is None
+	assert cost('gpt-5.3-codex-unlisted-2026-09-23') is None
+	assert cost('gpt-5.3-codex-2026-02-30') is None
+	price = cost('gpt-5.3-codex')
+	assert price is not None
+	assert cost('gpt-5.3-codex-2026-09-23') == cost('gpt-5.3-codex-20260923') == price
+
+
 def test_cost_includes_cache_writes():
 	"""Roast r2-9: cache_write_tokens were dropped from pricing, so Anthropic runs were under-reported."""
 	from genai_prices import Usage, calc_price

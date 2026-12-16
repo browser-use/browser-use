@@ -18,6 +18,7 @@ import uuid
 from collections.abc import AsyncGenerator, AsyncIterable, Awaitable, Callable, Sequence
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field, replace
+from datetime import date
 from typing import Annotated, Any, cast
 
 import httpx2
@@ -1282,6 +1283,20 @@ def gateway_charge(m: ModelResponse) -> float | None:
 	return parse_usd(((m.provider_details or {}).get('browser_use') or {}).get('charge_usd'))
 
 
+def _is_dated_snapshot(served: str, requested: str) -> bool:
+	"""Match only an exact model name followed by a YYYY-MM-DD or YYYYMMDD release date."""
+	if not served.startswith(requested + '-'):
+		return False
+	suffix = served[len(requested) + 1 :]
+	if not re.fullmatch(r'\d{4}-\d{2}-\d{2}|\d{8}', suffix):
+		return False
+	try:
+		date.fromisoformat(suffix)
+	except ValueError:
+		return False
+	return True
+
+
 def usage_and_cost(messages: list[ModelMessage], model_ref: str) -> tuple[dict[str, int], float | None]:
 	"""Tokens and USD cost of these messages. A gateway response's cost is what the gateway charged (browser_use.charge_usd);
 	others are priced by genai-prices. Cost is None when any request has no known price, and for a gateway model
@@ -1312,8 +1327,10 @@ def usage_and_cost(messages: list[ModelMessage], model_ref: str) -> tuple[dict[s
 			# gemini-3.5-flash, served and billed as gemini-3.6-flash). The requested name only when the answer names no
 			# model or a snapshot of the requested one (gpt-4.1 -> gpt-4.1-2025-04-14): another model's price is a guess.
 			served = m.model_name
-			names = [served] if served and not served.startswith(model_ref) else [served, model_ref]
-			for name in dict.fromkeys(filter(None, names)):
+			names = [served or model_ref]
+			if served and _is_dated_snapshot(served, model_ref):
+				names.append(model_ref)
+			for name in filter(None, names):
 				try:
 					cost += float(calc_price(u, model_ref=name, provider_id=provider).total_price)  # cache writes too
 					break
