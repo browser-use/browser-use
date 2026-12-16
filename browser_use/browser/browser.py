@@ -251,7 +251,7 @@ def _cloud(path: str, method: str = 'GET', body: dict | None = None, key: str | 
 		raise RuntimeError(f'Browser Use Cloud {method} {path} failed: {cloud_error_text(e.code, detail)}') from None
 
 
-def _download(url: str, dest: Path, name: str, deadline: float) -> Path:
+def _download(url: str, dest: Path, name: str, deadline: float, *, listed_size: int | None = None) -> Path:
 	"""Stream url into a new file in dest, never over an existing one ('report (1).csv' next to 'report.csv'). Stops at
 	the monotonic deadline, so the thread ends then: run_sync's loop and interpreter exit never wait on a slow transfer.
 	A transfer that fails or runs out of time leaves no file."""
@@ -280,6 +280,9 @@ def _download(url: str, dest: Path, name: str, deadline: float) -> Path:
 				expected = (getattr(r, 'headers', None) or {}).get('Content-Length')
 				if expected is not None and expected.isdigit() and size != int(expected):  # EOF before the end: truncated
 					raise ConnectionError(f'download of {name} ended after {size} of {expected} bytes')
+				# Without Content-Length, an early EOF looks like a successful transfer.
+				if listed_size is not None and size != listed_size:
+					raise ConnectionError(f'download of {name} returned {size} bytes, cloud listed {listed_size}')
 		except BaseException:
 			path.unlink(missing_ok=True)
 			raise
@@ -1417,7 +1420,7 @@ class Browser:
 				name = Path(f['path']).name
 				name = name if name not in ('', '.', '..') else 'download'
 				try:
-					path = await asyncio.to_thread(_download, f['url'], dest, name, deadline)
+					path = await asyncio.to_thread(_download, f['url'], dest, name, deadline, listed_size=f.get('size'))
 				except Exception as e:
 					logger.warning('Could not copy cloud download %s: %s', f['path'], e)
 					continue
