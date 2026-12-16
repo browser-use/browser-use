@@ -319,7 +319,7 @@ cloud browser's `start_remote_daemon()` result names it itself). `http_get()` in
 `solve_captcha()` waits for its captcha solver, and CLI output and `browser_exec` results end with
 `[Captcha solver ...]` lines (in `browser_exec`: their own text block) while a solve runs and once when one finishes;
 this needs browser-harness 0.1.14. `--mcp` on a 0.x setup (and `python -m browser_use.mcp`)
-keeps the `allowed_domains` / `prohibited_domains` of the default `browser_profile` in the 0.x `config.json` and
+keeps the `allowed_domains` / `prohibited_domains` and the boolean `headless` of the default `browser_profile` in the 0.x `config.json` and
 `BROWSER_USE_ALLOWED_DOMAINS` (with either set, `start_remote_daemon()` is off: a cloud browser would open any site); a configured proxy (`proxy`, `BROWSER_USE_PROXY_*`) exits 2 instead of being dropped. `browser-use init` templates were removed.
 
 The `bu` and `browser` command aliases were removed (`uv tool install` aborts when another tool already owns a name):
