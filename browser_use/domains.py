@@ -162,7 +162,7 @@ def pattern_matches(pattern: str, u: Url, subdomains: bool = False) -> bool:
 	if u.scheme not in WEB:  # 0.x: a pattern without a scheme never matches chrome://, file:, ...
 		return False
 	p_host, p_port = _split_port(p)
-	if p_port and (u.port or DEFAULT_PORT[u.scheme]) != p_port:
+	if p_port and not fnmatchcase(u.port or DEFAULT_PORT[u.scheme], p_port):  # a glob, as above: 'localhost:*' matched no port
 		return False
 	if p_host.startswith('*.'):
 		base = canonical_host(p_host[2:])
