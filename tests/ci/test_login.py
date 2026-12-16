@@ -655,3 +655,140 @@ def test_a_cloud_browser_is_stopped_with_the_key_it_was_created_with(store, monk
 	assert browser._llm_key is None
 	assert browser._stop_now() and browser.stopped
 	assert sent == [('POST', FAKE_KEY), ('PATCH', FAKE_KEY)]
+
+
+@pytest.mark.parametrize('operation', ['list', 'copy', 'stop'])
+async def test_cloud_downloads_use_the_creation_key_after_the_model_changes(store, monkeypatch, tmp_path, operation):
+	"""A model-supplied key owns the cloud session's downloads, including files listed only after stop()."""
+	import asyncio
+	import io
+	import urllib.parse
+
+	from conftest import script
+
+	from browser_use import Agent, Browser, ChatBrowserUse
+	from browser_use.browser import browser as browser_mod
+
+	sent = []
+	stopped = False
+	content = {'before.csv': b'before', 'second.csv': b'second', 'after.csv': b'after'}
+	loop = asyncio.get_running_loop()
+	restart: asyncio.Task[dict[str, str]] | None = None
+
+	async def start_after_cleanup():
+		assert browser.id is None and browser._cloud_key == ()
+		return {}
+
+	async def rebuild_and_queue_restart():
+		nonlocal restart
+		replacement_key = 'bu_' + 'a' * 40
+		Agent('t', ChatBrowserUse(api_key=replacement_key), browser=browser, workspace=tmp_path)._build()
+		assert browser._llm_key == replacement_key
+		monkeypatch.setenv('BROWSER_USE_API_KEY', replacement_key)
+		restart = asyncio.create_task(browser.start())
+		await asyncio.sleep(0)  # let start() try to acquire the lock held by stop()
+		assert not restart.done()
+
+	def answer(req, timeout=None):
+		nonlocal stopped
+		sent.append((req.get_method(), req.get_header('X-browser-use-api-key')))
+		assert sent[-1][1] == FAKE_KEY
+		if req.get_method() == 'POST':
+			result = {'id': 'b1', 'cdpUrl': 'http://cdp'}
+		elif req.get_method() == 'PATCH':
+			stopped = True
+			result = {}
+		else:
+			query = urllib.parse.parse_qs(urllib.parse.urlsplit(req.full_url).query)
+			second = query.get('cursor') == ['second']
+			if stopped and not second:
+				asyncio.run_coroutine_threadsafe(rebuild_and_queue_restart(), loop).result(timeout=5)
+			names = ['second.csv', *(['after.csv'] if stopped else [])] if second else ['before.csv']
+			result = {
+				'files': [
+					{'path': '/dl/' + name, 'size': len(content[name]), 'url': 'https://files.test/' + name} for name in names
+				],
+				'hasMore': not second,
+				'nextCursor': None if second else 'second',
+			}
+		return io.BytesIO(json.dumps(result).encode())
+
+	monkeypatch.setattr(browser_mod, 'urlopen_keyed', answer)
+	monkeypatch.setattr(browser_mod.urllib.request, 'urlopen', lambda url, **kwargs: io.BytesIO(content[url.rsplit('/', 1)[1]]))
+	browser = Browser(keep_alive=True)
+	Agent('t', ChatBrowserUse(api_key=FAKE_KEY), browser=browser, workspace=tmp_path)._build()
+	browser._create({})
+	Agent('t', script()[0], browser=browser, workspace=tmp_path)._build()
+	assert browser._llm_key is None
+	if operation == 'stop':
+		# Let the original implementation reach the first post-stop page before changing its key source.
+		monkeypatch.setenv('BROWSER_USE_API_KEY', FAKE_KEY)
+		monkeypatch.setattr(browser, '_start', start_after_cleanup)
+	try:
+		if operation == 'list':
+			assert await browser.list_downloads() == [
+				{'name': name, 'size': len(content[name])} for name in ('before.csv', 'second.csv')
+			]
+		else:
+			files = await (
+				browser.stop(tmp_path / 'downloads') if operation == 'stop' else browser.download_files(tmp_path / 'downloads')
+			)
+			expected = content if operation == 'stop' else {name: content[name] for name in ('before.csv', 'second.csv')}
+			assert {p.name: p.read_bytes() for p in files} == expected
+		if operation == 'stop':
+			assert stopped and browser.id is None
+			assert browser._cloud_key == ()
+			assert restart is not None
+			await restart
+		assert sum(method == 'GET' for method, _ in sent) == (4 if operation == 'stop' else 2)
+	finally:
+		if restart is not None:
+			await asyncio.gather(restart, return_exceptions=True)
+		browser._stop_now()
+
+
+@pytest.mark.parametrize('stop_succeeds', [True, False])
+def test_late_cloud_create_releases_its_key_only_after_a_successful_stop(store, monkeypatch, tmp_path, stop_succeeds):
+	"""A timed-out create's callback has no post-stop download pass, but a failed stop still needs its key to retry."""
+	import concurrent.futures
+	import io
+
+	from conftest import script
+
+	from browser_use import Agent, Browser, ChatBrowserUse
+	from browser_use.browser import browser as browser_mod
+
+	sent = []
+	expected_patches = 1 if stop_succeeds else 4
+
+	def answer(req, timeout=None):
+		sent.append((req.get_method(), req.get_header('X-browser-use-api-key')))
+		assert sent[-1][1] == FAKE_KEY
+		if req.get_method() == 'PATCH' and not stop_succeeds:
+			raise OSError('temporary stop failure')
+		return io.BytesIO(json.dumps({'id': 'b1', 'cdpUrl': 'http://cdp'}).encode())
+
+	monkeypatch.setattr(browser_mod, 'urlopen_keyed', answer)
+	monkeypatch.setattr(browser_mod.time, 'sleep', lambda _: None)
+	browser = Browser()
+	Agent('t', ChatBrowserUse(api_key=FAKE_KEY), browser=browser, workspace=tmp_path)._build()
+	creating: concurrent.futures.Future[None] = concurrent.futures.Future()
+	browser._creating, browser._create_deadline = creating, 0
+	browser_mod._LIVE.add(browser)
+	assert not browser._stop_now()  # the create exceeded its deadline: register the real completion callback
+	browser._create({})
+	Agent('t', script()[0], browser=browser, workspace=tmp_path)._build()
+	try:
+		creating.set_result(None)
+		assert browser.stopped is stop_succeeds
+		if not stop_succeeds:
+			assert browser._cloud_key == (FAKE_KEY,) and browser in browser_mod._LIVE
+			assert browser._creating is creating
+			stop_succeeds = True
+			browser._stop_late(creating)  # retry with the original credential, after the failure clears
+		assert browser._cloud_key == () and browser._creating is None
+		assert browser.stopped and browser not in browser_mod._LIVE
+		assert sent == [('POST', FAKE_KEY)] + [('PATCH', FAKE_KEY)] * expected_patches
+	finally:
+		stop_succeeds = True
+		browser._stop_now()
