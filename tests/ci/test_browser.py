@@ -178,6 +178,26 @@ async def test_keep_alive_cloud_downloads_land_in_each_runs_workspace(cloud, mon
 	assert await browser.stop() == []
 
 
+async def test_cloud_download_from_an_earlier_workspace_still_needs_a_delivery_repair(cloud, monkeypatch, tmp_path):
+	import io
+
+	with_downloads(monkeypatch, [{'path': '/d/report.csv', 'url': 'u1'}])
+	monkeypatch.setattr(browser_mod.urllib.request, 'urlopen', lambda url, timeout=None, context=None: io.BytesIO(b'data'))
+	browser = Browser(keep_alive=True)
+	first = Agent('download', script('done')[0], browser=browser, workspace=tmp_path / 'first')
+	assert (await first.run()).downloads == [first.workspace / 'downloads' / 'report.csv']
+	await first.close()
+
+	model, seen = script(('python', {'code': 'print(downloads())'}), '[Report](downloads/report.csv)', 'No new file.')
+	second = Agent('report new downloads', model, browser=browser, workspace=tmp_path / 'second')
+	result = await second.run()
+	assert 'report.csv' in str(seen[1][-1])  # the cloud still lists this file
+	assert result.final_result() == 'No new file.' and not result.downloads
+	assert 'do not exist' in str(seen[2][-1])
+	await second.close()
+	await browser.stop()
+
+
 async def test_a_socket_path_too_long_for_the_os_names_the_path_before_anything_starts(cloud, monkeypatch, tmp_path):
 	"""M40: a long BH_HOME / XDG_CONFIG_HOME failed inside the daemon with "AF_UNIX path too long", naming no path; on
 	cloud it showed as "stopped remote browser"."""
@@ -663,28 +683,57 @@ async def test_the_cloud_browser_id_is_never_logged_whole_or_put_in_a_command_li
 		assert secret_id not in ' '.join(args) and env['BU_CLEANUP_BROWSER_ID'] == secret_id
 
 
-async def test_downloads_lists_a_cloud_browsers_finished_files(cloud, monkeypatch, tmp_path):
+@pytest.mark.parametrize('refresh_fails', [False, True])
+async def test_downloads_lists_a_cloud_browsers_finished_files(cloud, monkeypatch, tmp_path, refresh_fails):
 	"""Docs runs, 3 of 3 on a cloud browser: the model looked for the Browser.downloadProgress events the prompt promised,
 	drained them before they arrived, found downloads/ empty (cloud files are copied at the end) and clicked again
 	('sample (1).txt'). downloads() lists what the cloud API lists, without the cloud's copy of a JSON page the tab
 	displayed, and the prompt points to it instead of the events."""
 	import io
+	from itertools import count
 
 	from browser_use.agent.prompt import SYSTEM_PROMPT
 
 	files = [{'path': 'report.csv', 'size': 4, 'url': 'u1'}, {'path': 'data.json', 'size': 2, 'url': 'u2'}]
-	with_downloads(monkeypatch, files)
+	listings = count()
+
+	def fail_refresh():
+		if refresh_fails and next(listings) == 1:
+			raise TimeoutError('listing timed out')
+
+	with_downloads(monkeypatch, files, list_hook=fail_refresh)
 	monkeypatch.setattr(browser_mod.urllib.request, 'urlopen', lambda url, timeout=None, context=None: io.BytesIO(b'data'))
 	log = tmp_path / '.browser-use' / 'downloads.jsonl'  # what the worker logs when the tab shows a JSON page
 	log.parent.mkdir(parents=True)
 	log.write_text('{"json_page": "https://api.test/data?q=1"}\n{"name": "data.json", "url": "https://api.test/data.json"}\n')
-	model, seen = script(('python', {'code': 'print(downloads())'}), ('finish', {'success': True, 'result': 'ok'}))
+	answer = '[Download the report](downloads/report.csv)'
+	finish = ('finish', {'success': True, 'result': answer})
+	code = 'print(downloads())' + ('\nprint(downloads())' if refresh_fails else '')
+	model, seen = script(('python', {'code': code}), finish, finish)
 	agent = Agent('t', model, browser=Browser(), workspace=tmp_path)
 	result = await agent.run()
-	assert result.final_result() == 'ok', result.error
-	assert "[{'name': 'report.csv', 'size': 4}]" in str(seen[1][-1])
+	assert result.final_result() == answer, result.error
+	cell_output = seen[1][-1].parts[0].content[0]
+	assert "[{'name': 'report.csv', 'size': 4}]" in cell_output
+	if refresh_fails:
+		assert 'listing timed out' in cell_output
+	assert result.downloads == [tmp_path / 'downloads' / 'report.csv']
+	assert result.downloads[0].read_bytes() == b'data'
+	assert len(seen) == 2, seen[-1][-1]
 	prompt = SYSTEM_PROMPT + '\n'.join(i.instruction for i in agent._agent._instructions if isinstance(i.instruction, str))
 	assert 'downloads()' in prompt and 'downloadProgress' not in prompt
+
+
+async def test_custom_download_listing_does_not_promise_a_workspace_file(cloud, tmp_path):
+	class CustomBrowser(Browser):
+		async def list_downloads(self):
+			return [{'name': 'virtual.csv', 'size': 4}]
+
+	model, seen = script(('python', {'code': 'print(downloads())'}), '[Report](downloads/virtual.csv)', 'No local file.')
+	result = await Agent('report', model, browser=CustomBrowser(), workspace=tmp_path).run()
+	assert "'name': 'virtual.csv'" in str(seen[1][-1])
+	assert 'do not exist' in str(seen[2][-1])
+	assert result.final_result() == 'No local file.' and not result.downloads
 
 
 def test_the_upload_advice_never_tells_the_agent_to_make_the_file(cloud):
