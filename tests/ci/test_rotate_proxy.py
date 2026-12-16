@@ -14,6 +14,7 @@ ID = '27ea6d2b-e818-4bb6-ba44-bd743ee4bc7b'
 def test_cloud_browser_id_from_cdp_url():
 	assert cloud_browser_id(f'https://{ID}.cdp.browser-use.com') == ID
 	assert cloud_browser_id(f'wss://{ID.upper()}.cdp.browser-use.com/devtools/browser/{ID}') == ID
+	assert cloud_browser_id(f'wss://{ID}.us-east-2a.cdp.browser-use.com/devtools/browser/{ID}?token=t') == ID
 	for url in (None, '', 'http://127.0.0.1:9222', f'https://{ID}.cdp.browser-use.com.evil.test', f'https://x.{ID}.example.com'):
 		assert cloud_browser_id(url) is None, url
 

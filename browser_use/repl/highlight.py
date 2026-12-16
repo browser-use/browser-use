@@ -1,10 +1,14 @@
-"""Browser Use's orange corner brackets around the element a click, focus or text input reached (port of Browser Use Pi
-src/highlight.ts). Agent(highlight_actions=False) turns them off.
+"""Browser Use's orange box around the element a click, focus or text input reached. Agent(highlight_actions=False) turns
+it off.
 
-Cosmetic: drawn on a background thread, so no action waits for it; aria-hidden, in a closed shadow root and
-pointer-transparent, so the accessibility tree, page text and clicks do not see it. One overlay at a time: a draw
-removes the previous one, also in another frame or tab. A screenshot removes it first and holds back later draws until
-it is captured: the model never sees a bracket. Every failure (detached node, navigation, CSP) is swallowed.
+Nothing is written into the page: the box is Chrome's DevTools overlay (CDP Overlay.highlightRect around the element's
+DOM.getContentQuads), which Chrome paints over the page outside its DOM, so no page script, MutationObserver or
+accessibility tree sees it. A rectangle, not Overlay.highlightNode: that one outlines only an element's own CSS border,
+so a borderless link got a faint tint and no outline. The focused element of a text input is read in an isolated world,
+not the page's own. The overlay shows in the live view and screencasts; it is drawn on a background thread, so no action
+waits for it, and hidden after HIGHLIGHT_S. One box at a time: a draw hides the previous one, also in another frame or
+tab. A screenshot hides it first and holds back later draws until it is captured: the model, and the judge
+(Repl.screenshot), never see a box. Every failure (detached node, navigation, an unsupported target) is swallowed.
 """
 
 import contextlib
@@ -13,35 +17,10 @@ from collections.abc import Callable, Iterator
 from typing import Any
 
 TIMEOUT_S = 5.0
+HIGHLIGHT_S = 1.3  # as long as 0.x highlight_interaction_element's brackets were on screen
 
-# Pi's drawCorners (geometry, color and timing of 0.x highlight_interaction_element), returning the overlay
-DRAW_JS = """function () {
-  const doc = this.ownerDocument;
-  const rect = this.getBoundingClientRect();
-  if (!this.isConnected || !rect.width || !rect.height) return;
-  doc.querySelector('[data-browser-use-interaction-highlight]')?.remove();
-  const host = doc.createElement('div');
-  host.setAttribute('data-browser-use-interaction-highlight', 'true');
-  host.setAttribute('aria-hidden', 'true');
-  host.style.cssText = `all:initial;position:absolute;left:${rect.left + doc.defaultView.scrollX}px;top:${rect.top + doc.defaultView.scrollY}px;width:${rect.width}px;height:${rect.height}px;pointer-events:none;z-index:2147483647;opacity:1;transition:opacity .3s;`;
-  const root = host.attachShadow({ mode: 'closed' });
-  const size = Math.max(8, Math.min(20, Math.min(rect.width, rect.height) * 0.35));
-  for (const [vertical, horizontal] of [['top', 'left'], ['top', 'right'], ['bottom', 'left'], ['bottom', 'right']]) {
-    const corner = doc.createElement('div');
-    corner.style.cssText = `position:absolute;width:${size}px;height:${size}px;${vertical}:-10px;${horizontal}:-10px;border-${vertical}:3px solid rgb(255,127,39);border-${horizontal}:3px solid rgb(255,127,39);pointer-events:none;transition:all .15s ease-out;`;
-    root.append(corner);
-    setTimeout(() => {
-      corner.style.setProperty(vertical, '-3px');
-      corner.style.setProperty(horizontal, '-3px');
-    }, 10);
-  }
-  doc.documentElement.append(host);
-  setTimeout(() => {
-    host.style.opacity = '0';
-    setTimeout(() => host.remove(), 300);
-  }, 1000);
-  return host;
-}"""
+ORANGE = {'r': 255, 'g': 127, 'b': 39}
+BOX = {'color': {**ORANGE, 'a': 0.15}, 'outlineColor': {**ORANGE, 'a': 1}}  # Overlay.highlightRect's fill and outline
 
 
 class Highlighter:
@@ -50,13 +29,12 @@ class Highlighter:
 
 	def __init__(self, cdp: Callable[..., Any], session: Callable[[], str | None], dialog: Callable[[], Any]):
 		self.cdp = cdp  # raw cdp(method, session_id, **params): not counted, no dialog probe
-		# the attached tab's session: an overlay is removed through its own tab's session, also after switch_tab()
+		# the attached tab's session: the box is hidden through its own tab's session, also after switch_tab()
 		self.session = session
 		self.dialog = dialog  # a JS dialog is open: the page answers no Runtime call until it is handled
 		self.lock = threading.Lock()  # one draw or one capture at a time
 		self.generation = 0  # a newer action supersedes a draw still resolving its node
-		# (session, object group, overlay objectId): the one overlay that can be on a page
-		self.shown: tuple[str | None, str, str] | None = None
+		self.shown: tuple[str | None, int] | None = None  # (session, generation) of the one box on screen
 
 	def after(self, method: str, session_id: str | None, params: dict) -> None:
 		if not (
@@ -74,58 +52,69 @@ class Highlighter:
 
 	def _draw(self, generation: int, method: str, session_id: str | None, params: dict) -> None:
 		group = f'browser-use-highlight-{generation}'
-		done: tuple[str | None, str] | None = None  # this draw's objects, released at the end unless its overlay is shown
 		try:
 			session_id = session_id or self.session()
-			done = (session_id, group)
 			if method == 'Input.dispatchMouseEvent':
 				hit = self._call('DOM.getNodeForLocation', session_id, x=round(params['x']), y=round(params['y']))
 				node = {'backendNodeId': hit['backendNodeId']}
 			elif method == 'DOM.focus':
 				node = next({k: params[k]} for k in ('backendNodeId', 'nodeId', 'objectId') if k in params)
-			else:
-				r = self._call('Runtime.evaluate', session_id, expression='document.activeElement', objectGroup=group)
+			else:  # the focused element, read in an isolated world: page getters never run and see nothing
+				frame = self._call('Page.getFrameTree', session_id)['frameTree']['frame']['id']
+				ctx = self._call('Page.createIsolatedWorld', session_id, frameId=frame, worldName='browser-use-highlight')
+				r = self._call(
+					'Runtime.evaluate',
+					session_id,
+					expression='document.activeElement',
+					contextId=ctx['executionContextId'],
+					objectGroup=group,
+				)
 				node = {'objectId': r['result']['objectId']}
+			rect = self._rect(session_id, node)
 			if generation != self.generation:
 				return
-			if 'objectId' not in node:
-				node = {'objectId': self._call('DOM.resolveNode', session_id, objectGroup=group, **node)['object']['objectId']}
 			with self.lock:
 				if generation != self.generation:
 					return
-				r = self._call(
-					'Runtime.callFunctionOn',
-					session_id,
-					objectId=node['objectId'],
-					functionDeclaration=DRAW_JS,
-					objectGroup=group,
-				)
-				if host := r['result'].get('objectId'):  # kept until the next draw or screenshot
-					# the draw replaced an overlay in its own document only, not one in an iframe or another tab
-					if self.shown:
-						self._remove(self.shown)
-					self.shown, done = (session_id, group, host), None
-		except Exception:  # detached nodes, navigation, CSP, an unsupported target: the action is not affected
+				# DOM is enabled on every tab the daemon attaches; Overlay is per session and idempotent
+				self._call('Overlay.enable', session_id)
+				self._call('Overlay.highlightRect', session_id, **rect, **BOX)
+				if self.shown and self.shown[0] != session_id:  # a box in another tab or frame session
+					self._hide(self.shown[0])
+				self.shown = (session_id, generation)
+			timer = threading.Timer(HIGHLIGHT_S, self._expire, args=(session_id, generation))
+			timer.daemon = True
+			timer.start()
+		except Exception:  # detached nodes, navigation, an unsupported target: the action is not affected
 			pass
 		finally:
-			if done:
-				self._release(*done)
+			if method == 'Input.insertText':
+				with contextlib.suppress(Exception):
+					self._call('Runtime.releaseObjectGroup', session_id, objectGroup=group)
 
-	def _release(self, session_id: str | None, group: str) -> None:
-		with contextlib.suppress(Exception):
-			self._call('Runtime.releaseObjectGroup', session_id, objectGroup=group)
+	def _rect(self, session_id: str | None, node: dict) -> dict:
+		"""The element's box in its frame's viewport: the union of its content quads (an inline link spans lines)."""
+		quads = self._call('DOM.getContentQuads', session_id, **node)['quads']
+		xs, ys = [v for q in quads for v in q[0::2]], [v for q in quads for v in q[1::2]]
+		x, y = round(min(xs)), round(min(ys))
+		return {'x': x, 'y': y, 'width': round(max(xs)) - x, 'height': round(max(ys)) - y}
 
-	def _remove(self, shown: tuple[str | None, str, str]) -> None:
+	def _expire(self, session_id: str | None, generation: int) -> None:
+		with self.lock:
+			if self.shown == (session_id, generation):
+				self._hide(session_id)
+				self.shown = None
+
+	def _hide(self, session_id: str | None) -> None:
 		with contextlib.suppress(Exception):
-			self._call('Runtime.callFunctionOn', shown[0], objectId=shown[2], functionDeclaration='function () { this.remove() }')
-		threading.Thread(target=self._release, args=shown[:2], daemon=True).start()  # a screenshot does not wait for it
+			self._call('Overlay.hideHighlight', session_id)
 
 	@contextlib.contextmanager
 	def hidden(self) -> Iterator[None]:
-		"""For a screenshot: remove the overlay still on screen; draws that finish meanwhile wait until after the capture."""
+		"""For a screenshot: hide the box still on screen; draws that finish meanwhile wait until after the capture."""
 		with self.lock:
-			# under a dialog the capture fails too; the overlay is removed before the next one
+			# under a dialog the capture fails too; the box is hidden before the next one
 			if self.shown and not self.dialog():
-				self._remove(self.shown)
+				self._hide(self.shown[0])
 				self.shown = None
 			yield
