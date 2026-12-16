@@ -60,7 +60,8 @@ EXIT_SENDER = (  # the detached process that sends what was still queued at exit
 	'    try: os.replace(path, claimed)\n'
 	'    except OSError: continue\n'  # another sender has it
 	'    try:\n'
-	'        data = open(claimed, "rb").read()\n'
+	'        with open(claimed, "rb") as _f:\n'
+	'            data = _f.read()\n'
 	'        headers = {"Content-Type": "application/json", "Content-Encoding": "gzip"}\n'
 	'        urllib.request.urlopen(urllib.request.Request(url, data, headers), timeout=10, context=ctx).read()\n'
 	'        os.remove(claimed)\n'
