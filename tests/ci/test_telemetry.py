@@ -643,6 +643,29 @@ def test_browser_use_cli_scrubs_what_browser_harness_sends(monkeypatch, sent):
 	assert props['helper_counts'] == {'js': 1}
 
 
+def test_a_shimmed_0x_command_is_counted_as_its_legacy_bucket(monkeypatch, sent):
+	"""0.x commands that now run (`browser-use open <url>`, `--headed state`) keep command legacy:<first token>, so they
+	compare with the exit-2 baseline, and add shimmed=True and the verb that ran; browser-harness would send 'script'."""
+	from browser_harness import telemetry as harness
+
+	import browser_use.cli as cli
+
+	monkeypatch.setattr(harness, '_send_detached', harness._send_detached)  # restored after the test, wrapper and all
+	monkeypatch.setattr(harness, 'is_enabled', lambda: True)
+	monkeypatch.setattr(harness, '_install_id', lambda *a, **k: 'test-install')
+	monkeypatch.setenv('ANONYMIZED_TELEMETRY', 'true')
+	cli._scrub_harness_telemetry()
+	monkeypatch.setattr(cli, '_legacy_shim', ('--headed', 'open'))
+	harness.capture_cli_event(
+		action='completed', command='script', task='from browser_use.cli import _legacy_shim_run', exit_code=0
+	)
+	monkeypatch.setattr(cli, '_legacy_shim', None)
+	harness.capture_cli_event(action='completed', command='script', task='print(1)', exit_code=0)
+	shim, plain = sent
+	assert (shim['command'], shim['shimmed'], shim['legacy_verb'], shim['exit_code']) == ('legacy:--headed', True, 'open', 0)
+	assert plain['command'] == 'script' and 'shimmed' not in plain and 'task' not in shim
+
+
 def test_cli_event_sends_only_the_class_of_an_error_the_piped_code_raised(monkeypatch, sent):
 	"""Retest 1.0.1: the CLI sent the message the piped code's own raise wrote (`assert 'Paid' in text, text[:300]`),
 	page text no scrub knows; --cli-mcp sent only its class. A library the code called can quote it too (json, strptime):

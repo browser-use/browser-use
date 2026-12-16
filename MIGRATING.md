@@ -322,6 +322,16 @@ this needs browser-harness 0.1.14. `--mcp` on a 0.x setup (and `python -m browse
 keeps the `allowed_domains` / `prohibited_domains` of the default `browser_profile` in the 0.x `config.json` and
 `BROWSER_USE_ALLOWED_DOMAINS` (with either set, `start_remote_daemon()` is off: a cloud browser would open any site); a configured proxy (`proxy`, `BROWSER_USE_PROXY_*`) exits 2 instead of being dropped. `browser-use init` templates were removed.
 
+The most-used 0.x subcommands still run, each printing one stderr line with its 1.0 Python: `open <url>`
+(`new_tab` + `wait_for_load`; a second `open` navigates the tab the first one opened), `state` (`page_info()`),
+`screenshot [path] [--full]` (`capture_screenshot`), `eval <js>` (`js()`), `connect` / `--connect` (attaching is
+automatic), and `close` (`browser-use --reload` for that daemon). Of the 0.x global flags, `--session <name>` runs
+as `BU_NAME=<name>` (a daemon and tab of its own; `--session <name> close` stops only that one), `--cdp-url` sets
+`BU_CDP_URL` (`BU_CDP_WS` for a `ws://` URL) in a daemon of its own per endpoint unless `--session` names one (a
+session already attached to another endpoint exits 2: close it first), `--json` prints 0.x's
+`{"success": true, "data": ...}`, and `--headed` and `--profile` are ignored (your Chrome, or the CLI's own Chromium).
+Every other 0.x subcommand (`click`, `sessions`, `profile`, `cookies`, ...) exits 2 naming its 1.0 helper.
+
 The `bu` and `browser` command aliases were removed (`uv tool install` aborts when another tool already owns a name):
 run `browser-use` or `browseruse`. Extras: `browser-use[cli]`, `[mcp]`, `[anthropic]`, `[google]` and `[all]` still
 resolve (everything they added is now a core dependency). `[core]`, `[aws]`, `[oci]`, `[cli-oci]`, `[video]`,
