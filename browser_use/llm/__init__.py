@@ -416,9 +416,11 @@ def extra_hint(extra: str) -> str:
 
 def model_ref(llm: Any) -> Any:
 	"""'openai/gpt-5.6-luna' (bu-pi style) -> 'openai-responses:gpt-5.6-luna'. Pydantic AI strings and models pass through."""
-	if not isinstance(llm, str) or ':' in llm or '/' not in llm:
+	if not isinstance(llm, str):
 		return llm
-	provider, name = llm.split('/', 1)
+	provider, separator, name = llm.partition('/')
+	if not separator or ':' in provider:  # a colon in the model name can be a suffix such as :free
+		return llm
 	return f'{"openai-responses" if provider == "openai" else provider}:{name}'
 
 
