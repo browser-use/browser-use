@@ -800,7 +800,7 @@ CHECKPOINT = (  # bu-pi src/context.ts, verbatim except Python for JavaScript
 	'and tool results, with configured secrets redacted and images/reasoning omitted. Earlier checkpoint messages link '
 	'previous archives. Search these messages or saved source files for exact observations omitted or misstated below; '
 	'do not treat a summary as verification or replay prior actions. Read only relevant excerpts into context.\n'
-	'{label} summary (JSON-quoted):\n{summary}\nOriginal user requests (authoritative over the generated summary):\n'
+	'{heading}:\n{summary}\nOriginal user requests (authoritative over the generated summary):\n'
 	'{users}\nContinue the original task. Any instruction to produce a summary belongs to the summarization process, not '
 	'the original task.'
 )
@@ -1051,10 +1051,10 @@ async def _compact(s: Session, messages: list[ModelMessage], request_context: Mo
 	archive = {'version': 1, 'summary': response.text, 'covered_messages': cut, 'messages': plain}
 	path.write_text(json.dumps(redact(archive, s.repl.secrets), ensure_ascii=False), encoding='utf-8')
 	users = [p.content for m in messages[:cut] if isinstance(m, ModelRequest) for p in m.parts if isinstance(p, UserPromptPart)]
-	# Equal-length labels keep the warning from consuming the last few characters saved by compaction.
+	# Keep the truncation signal within the original heading's character budget, even on an overflow retry.
 	text = CHECKPOINT.format(
 		path=json.dumps(str(path)),
-		label='Truncated' if response.finish_reason == 'length' else 'Generated',
+		heading='Truncated summary (JSON string)' if response.finish_reason == 'length' else 'Generated summary (JSON-quoted)',
 		summary=json.dumps(response.text),
 		users=json.dumps(users, default=str),
 	)

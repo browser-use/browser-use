@@ -253,9 +253,10 @@ async def test_truncated_summary_warns_the_next_request_and_the_next_summarizer(
 	result = await go(tmp_path, fn, compact_at_tokens=4700)
 	assert result.status == 'completed', result.error
 	text = checkpoint_text(agent_requests[3])
-	assert text and '"SUMMARY"' in text and 'Truncated summary' in text
-	assert 'Truncated summary' in summarizer_requests[1][0].parts[0].content
-	assert 'Generated summary' in checkpoint_text(agent_requests[4])  # same text, complete this time
+	# "Truncated summary (JSON-quoted)" fits the character budget but costs an extra token in cl100k_base and o200k_base.
+	assert text and '\nTruncated summary (JSON string):\n"SUMMARY"\n' in text
+	assert json.dumps(text, ensure_ascii=False) in summarizer_requests[1][0].parts[0].content
+	assert '\nGenerated summary (JSON-quoted):\n"SUMMARY"\n' in checkpoint_text(agent_requests[4])  # same text, stop
 	archives = (tmp_path / '.browser-use' / 'context').glob('*.json')
 	assert any(json.dumps(str(p)) in text and 'ran step1' in p.read_text() for p in archives)
 	assert result.usage['requests'] == 8  # six agent responses and both summaries
