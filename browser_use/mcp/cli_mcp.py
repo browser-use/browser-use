@@ -17,7 +17,7 @@ import threading
 import time
 import traceback
 import webbrowser
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from io import StringIO
 from typing import Any
 
@@ -396,11 +396,20 @@ def _clipped(output: str) -> str:
 		return output
 	# utf-8: Windows' locale encoding (cp1252) failed the whole call on an emoji, after the cell ran; newline='': the file
 	# holds the output as captured (Windows wrote each \n as \r\n)
-	with tempfile.NamedTemporaryFile(
-		'w', encoding='utf-8', errors='replace', newline='', prefix='browser_exec_', suffix='.txt', delete=False
-	) as f:
-		f.write(output)
-	return clip(output, f.name)
+	path = None
+	try:
+		with tempfile.NamedTemporaryFile(
+			'w', encoding='utf-8', errors='replace', newline='', prefix='browser_exec_', suffix='.txt', delete=False
+		) as f:
+			path = f.name
+			f.write(output)
+	except OSError:
+		# The cell already ran. Keep its output and verdict even if the full copy could not be saved.
+		if path is not None:
+			with suppress(OSError):
+				os.unlink(path)
+		return f'{output[:MAX_OUTPUT_CHARS]}\n[Truncated. Could not save full output.]'
+	return clip(output, path)
 
 
 def _open_url(url: str) -> bool:
