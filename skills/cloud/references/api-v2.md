@@ -190,10 +190,10 @@ Response: 204.
 | browserScreenHeight | integer | no | Browser height in pixels |
 | customProxy | object | no | `{ host, port, username?, password? }` (HTTP or SOCKS5) |
 
-**Pricing:** $0.06/hour (for enterprise we offer cheaper prices; save with a commitment). Billed upfront, proportional refund on stop. Ceil to nearest minute (min 1 min). Free: 15 min max. Paid: 4 hours max.
+**Pricing:** $0.06/hour (for enterprise we offer cheaper prices; save with a commitment). Billed upfront, proportional refund on stop. Ceil to nearest minute (min 1 min). Max timeout: 4 hours (240 minutes) for all users.
 
 Response (201): BrowserSessionItemView (includes `cdpUrl` and `liveUrl`).
-Errors: 403 (timeout exceeded for free), 404 (profile not found), 429 (too many concurrent).
+Errors: 403 (timeout exceeds max), 404 (profile not found), 429 (too many concurrent).
 
 **GET /browsers/{id}** — Browser session details.
 
