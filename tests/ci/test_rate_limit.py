@@ -66,6 +66,8 @@ async def exercise(
 			return httpx2.Response(429, json={'error': {'code': 429, 'message': 'busy'}})
 		calls.append(body['messages'])
 		turn, status = next(replies)
+		if status == 'nested':
+			return httpx2.Response(429, json=[{'error': {'code': code, 'message': 'busy'}}])
 		if status == 'embedded':
 			return httpx2.Response(200, json={'error': {'code': 429, 'message': 'busy'}})
 		if status != 200:
@@ -137,6 +139,8 @@ async def test_rate_limit_resets_without_replaying_tools(tmp_path, waits, header
 		({'headers': {'retry-after-ms': '1e400'}}, 1),
 		({'headers': {'Retry-After': '10'}, 'timeout': 20}, 3),
 		({'code': 'insufficient_quota'}, 3),
+		({'code': 'insufficient_quota', 'last_errors': ['nested'] * 11}, 3),
+		({'code': 'billing_hard_limit_reached', 'last_errors': ['nested'] * 11}, 3),
 		({'metadata': {'raw': json.dumps({'error': {'code': 'insufficient_quota'}})}}, 3),
 		({'message_text': 'You exceeded your current quota, please check your plan and billing details.'}, 3),
 		({'message_text': 'Rate limit reached for test on requests per day (RPD)'}, 3),
@@ -183,14 +187,15 @@ async def test_retry_error_in_result_is_redacted(tmp_path, waits):
 	assert errors and all('test-private-marker' not in (e or '') for e in errors)
 
 
-async def test_transport_retries_are_not_multiplied(tmp_path, waits):
+@pytest.mark.parametrize('status', [429, 503])
+async def test_transport_retries_are_not_multiplied(tmp_path, waits, status):
 	tenacity = pytest.importorskip('tenacity')
 	retries = pytest.importorskip('pydantic_ai.retries')
 	calls = []
 
 	def handler(request):
 		calls.append(request)
-		return httpx2.Response(429, json={'error': {'code': 429, 'message': 'busy'}})
+		return httpx2.Response(status, json={'error': {'code': status, 'message': 'busy'}})
 
 	transport = retries.AsyncHTTPX2TenacityTransport(
 		retries.RetryConfig(stop=tenacity.stop_after_attempt(5), reraise=True),

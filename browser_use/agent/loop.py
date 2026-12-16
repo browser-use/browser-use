@@ -474,6 +474,15 @@ def _sdk_retries(request: ModelRequestContext) -> int:
 	return getattr(getattr(request.model, 'client', None), 'max_retries', 0) if retries is None else retries
 
 
+def _transport_retries(model: Model) -> bool:
+	# Pydantic AI's optional Tenacity transports implement retries beneath the SDK.
+	http = getattr(getattr(model, 'client', None), '_client', None)
+	return type(getattr(http, '_transport', None)).__module__ == 'pydantic_ai.retries'
+
+
+_QUOTA_CODES = ('insufficient_quota', 'billing_hard_limit_reached')
+
+
 def _terminal_limit(body: object) -> bool:
 	"""Some compatible endpoints omit the quota code, leaving only the provider's message."""
 	if isinstance(body, list):
@@ -481,6 +490,8 @@ def _terminal_limit(body: object) -> bool:
 	if isinstance(body, dict):
 		body = body.get('error', body)
 		if isinstance(body, dict):
+			if body.get('code') in _QUOTA_CODES or body.get('type') in _QUOTA_CODES:
+				return True
 			# OpenRouter forwards an upstream provider's quota error as JSON in metadata.raw.
 			metadata = body.get('metadata')
 			raw = metadata.get('raw') if isinstance(metadata, dict) else None
@@ -603,8 +614,7 @@ class BrowserLoop(AbstractCapability[Session]):
 			s.sdk_attempts = 0  # exclude a separate summarizer request
 			remaining = 0 if s.rate_limit_attempts else RATE_LIMIT_ATTEMPTS - s.prior_attempts - 1
 			# Pydantic AI's retry transport owns its own attempts. Do not stack SDK or agent retries on top.
-			http = getattr(getattr(request_context.model, 'client', None), '_client', None)
-			if type(getattr(http, '_transport', None)).__module__ == 'pydantic_ai.retries':
+			if _transport_retries(request_context.model):
 				remaining = 0
 			if _sdk_retries(request_context) > remaining:
 				settings['max_retries'] = remaining
@@ -649,7 +659,11 @@ class BrowserLoop(AbstractCapability[Session]):
 			and _uses_openai_sdk(model)
 		)
 		if rate_limited:
-			if (not s.rate_limit_attempts and retries == 0) or _terminal_limit(error.body):
+			if (
+				(not s.rate_limit_attempts and retries == 0)
+				or error.provider_error_code in _QUOTA_CODES
+				or _terminal_limit(error.body)
+			):
 				raise error
 		else:
 			code = error.provider_error_code
@@ -661,7 +675,11 @@ class BrowserLoop(AbstractCapability[Session]):
 			transient = isinstance(error, TRANSIENT) or (in_200 and failed)
 			if s.rate_limit_attempts and isinstance(error, ModelHTTPError) and error.status_code in (408, 409):
 				transient = True  # the SDK normally retries these, but is off after a 429
-			sdk_retried = not in_200 and (retries or (model.system == 'xai' and code == 'UNAVAILABLE'))
+			sdk_retried = not in_200 and (
+				retries
+				or (_uses_openai_sdk(model) and _transport_retries(model))
+				or (model.system == 'xai' and code == 'UNAVAILABLE')
+			)
 			if s.provider_retried or not transient or sdk_retried:
 				raise error
 

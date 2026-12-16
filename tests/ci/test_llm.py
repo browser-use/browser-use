@@ -354,7 +354,7 @@ async def test_responses_earlier_failure_counts_toward_rate_limit_budget(respons
 	result = await run(agent, 'task', Session(repl=FakeRepl(tmp_path)), model.model_name)
 	assert result.status == 'error' and 'ModelRateLimitError' in result.error
 	burst = requests[1:] if failure == 'unreadable' else requests
-	assert len(burst) <= 11
+	assert len(burst) == 11
 	assert sum('cmp_unreadable_1' in json.dumps(body['input']) for _, body in burst) == int(failure == 'unreadable')
 
 
