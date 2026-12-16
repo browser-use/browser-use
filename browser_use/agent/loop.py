@@ -458,6 +458,11 @@ def strict_tools(model: Any, tool_defs: list[ToolDefinition]) -> list[ToolDefini
 	return out
 
 
+def _sdk_retries(request: ModelRequestContext) -> int:
+	retries = (request.model_settings or {}).get('max_retries')
+	return getattr(getattr(request.model, 'client', None), 'max_retries', 0) if retries is None else retries
+
+
 def _rate_limit_delay(error: ModelHTTPError, attempts: int) -> float:
 	"""Continue the SDK's backoff after it exhausts its own retries."""
 	delay = error.retry_after
@@ -512,6 +517,10 @@ class BrowserLoop(AbstractCapability[Session]):
 		settings: dict[str, Any] = dict(request_context.model_settings or {})
 		if ctx.deps.rate_limit_attempts:
 			settings['max_retries'] = 0  # the SDK already retried the first attempt; take over one request at a time
+		elif isinstance(request_context.model, (OpenAIChatModel, OpenAIResponsesModel)):
+			# The error hook runs only after the SDK has exhausted its own retry budget.
+			if _sdk_retries(request_context) >= RATE_LIMIT_ATTEMPTS:
+				settings['max_retries'] = RATE_LIMIT_ATTEMPTS - 1
 		_deadlines(ctx.deps, settings, request_context.model, MODEL_TIMEOUT_S)
 		if ctx.deps.finalizing and ctx.deps.unforced:  # each attempt starts from before_model_request's choice
 			settings['tool_choice'] = UNFORCED
@@ -542,14 +551,14 @@ class BrowserLoop(AbstractCapability[Session]):
 			raise RetryModelRequest()
 		if not isinstance(error, ModelAPIError):
 			raise error
-		retries = (request_context.model_settings or {}).get('max_retries')  # the SDK's retries for this request, if set
-		retries = getattr(getattr(model, 'client', None), 'max_retries', 0) if retries is None else retries
+		retries = _sdk_retries(request_context)
 		if (
 			isinstance(error, ModelRateLimitError)
 			and isinstance(error, ModelHTTPError)
 			and error.status_code == 429
 			and not error.in_stream
-			and isinstance(model, (OpenAIChatModel, OpenAIResponsesModel))
+			# The error hook sees our stream wrapper even when the HTTP request failed before opening.
+			and isinstance(model, (OpenAIChatModel, OpenAIResponsesModel, StreamedRequest))
 		):
 			if (not s.rate_limit_attempts and retries == 0) or (error.headers or {}).get('x-should-retry', '').lower() == 'false':
 				raise error

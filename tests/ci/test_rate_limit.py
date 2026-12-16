@@ -6,7 +6,7 @@ import json
 import anyio
 import httpx2
 import pytest
-from openai import AsyncOpenAI
+from openai import DEFAULT_MAX_RETRIES, AsyncOpenAI
 from pydantic_ai.models.openrouter import OpenRouterModel
 from pydantic_ai.providers.openrouter import OpenRouterProvider
 from test_compaction import FakeRepl
@@ -27,7 +27,9 @@ def waits(monkeypatch):
 	return delays
 
 
-async def exercise(tmp_path, failures, *, headers=None, code=429, settings=None, timeout=1700, turns=1):
+async def exercise(
+	tmp_path, failures, *, headers=None, code=429, settings=None, timeout=1700, turns=1, client_retries=DEFAULT_MAX_RETRIES
+):
 	calls = []
 	session = Session(repl=FakeRepl(tmp_path), timeout_s=timeout)
 	actions = []
@@ -61,7 +63,7 @@ async def exercise(tmp_path, failures, *, headers=None, code=429, settings=None,
 		)
 
 	async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as http:
-		client = AsyncOpenAI(api_key='x', base_url='https://example.invalid/v1', http_client=http)
+		client = AsyncOpenAI(api_key='x', base_url='https://example.invalid/v1', http_client=http, max_retries=client_retries)
 		model = OpenRouterModel('openai/test', provider=OpenRouterProvider(openai_client=client))
 		result = await run(build_agent(model, model_settings=settings), 'task', session, 'test')
 	return result, calls, actions
@@ -74,7 +76,7 @@ async def test_rate_limit_after_sdk_exhaustion(tmp_path, waits, failures, expect
 	assert all(c == calls[0] for c in calls)
 	assert len(waits) == expected_calls - 1 and all(0 < d <= 30 for d in waits)
 	if status == 'error':
-		assert 'ModelRateLimitError' in result.error
+		assert result.error and 'ModelRateLimitError' in result.error
 
 
 @pytest.mark.parametrize(
@@ -103,3 +105,9 @@ async def test_rate_limit_resets_without_replaying_tools(tmp_path, waits, header
 async def test_no_extra_attempts(tmp_path, waits, options, attempts):
 	result, calls, _ = await exercise(tmp_path, 11, **options)
 	assert (result.status, len(calls), len(waits)) == ('error', attempts, attempts - 1), result.error
+
+
+@pytest.mark.parametrize('settings, client_retries', [({'max_retries': 15}, 2), (None, 15)])
+async def test_sdk_cannot_exceed_inference_budget(tmp_path, waits, settings, client_retries):
+	result, calls, _ = await exercise(tmp_path, 11, settings=settings, client_retries=client_retries)
+	assert (result.status, len(calls), len(waits)) == ('error', 11, 10), result.error
