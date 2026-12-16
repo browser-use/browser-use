@@ -782,6 +782,11 @@ async def test_a_download_that_finishes_after_the_run_is_named_at_the_stop(chrom
 	and names it, so result.downloads lists slow.bin, not a guid."""
 	import http.server
 
+	from pydantic_ai.messages import ModelResponse, ToolCallPart
+	from pydantic_ai.models.function import FunctionModel
+
+	started = threading.Event()
+
 	class Slow(http.server.BaseHTTPRequestHandler):
 		def do_GET(self):
 			if self.path == '/f':
@@ -789,9 +794,11 @@ async def test_a_download_that_finishes_after_the_run_is_named_at_the_stop(chrom
 				self.send_header('Content-Disposition', 'attachment; filename="slow.bin"')
 				self.send_header('Content-Length', '30000')
 				self.end_headers()
-				for _ in range(15):
+				for i in range(15):
 					self.wfile.write(b'x' * 2000)
 					self.wfile.flush()
+					if i == 0:
+						started.set()
 					time.sleep(0.2)
 			else:
 				self.send_response(200)
@@ -807,7 +814,29 @@ async def test_a_download_that_finishes_after_the_run_is_named_at_the_stop(chrom
 	code = (
 		f"new_tab('http://127.0.0.1:{server.server_address[1]}/'); wait_for_load(); js('document.getElementById(\"a\").click()')"
 	)
-	model, _ = script(('python', {'code': code}), ('finish', {'success': True, 'result': 'ok'}))
+	turns = 0
+	downloads_log = tmp_path / '.browser-use' / 'downloads.jsonl'
+
+	def model_fn(messages, info):
+		nonlocal turns
+		turns += 1
+		if turns == 1:
+			return ModelResponse(parts=[ToolCallPart('python', {'code': code})])
+		# Wait until Chrome has received the attachment headers and the worker has
+		# observed downloadWillBegin before calling finish; otherwise Browser.stop()
+		# can run before the click's HTTP request even reaches Chrome's download manager.
+		assert started.wait(10), 'slow download request never started'
+		deadline = time.monotonic() + 5
+		while time.monotonic() < deadline:
+			if downloads_log.exists() and downloads_log.read_text(encoding='utf-8').strip():
+				break
+			time.sleep(0.025)
+		assert downloads_log.exists() and downloads_log.read_text(encoding='utf-8').strip(), (
+			f'{downloads_log} did not record downloadWillBegin within 5s'
+		)
+		return ModelResponse(parts=[ToolCallPart('finish', {'success': True, 'result': 'ok'})])
+
+	model = FunctionModel(model_fn)
 	browser = Browser('chromium', headless=True, executable_path=chrome_binary)
 	try:
 		result = await Agent('t', model, browser=browser, workspace=tmp_path).run()
