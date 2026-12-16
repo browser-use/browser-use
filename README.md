@@ -261,7 +261,7 @@ This open-source library is licensed under the MIT License. For Browser Use serv
 
 [Browser Use Cloud](https://docs.browser-use.com/cloud/browser/quickstart) provides stealth browsers and proxies designed to reduce bot detection and CAPTCHA challenges. With the Python library, `Browser()` is a cloud browser by default.
 
-Cloud browsers also solve CAPTCHAs automatically, and the agent waits for the solver with `solve_captcha()` instead of clicking the challenge. `Browser(captcha_solver=False)` turns the solver off. The CLI and `browser-use --mcp` get `solve_captcha()` and the `[Captcha solver ...]` lines with browser-harness 0.1.14.
+Cloud browsers also solve CAPTCHAs automatically. On a challenge the agent calls `solve_captcha()` instead of clicking it: the browser runs its solver for the captcha it sees, or, when none matches or it fails, a Browser Use agent on the same browser (`BrowserUse.solveCaptcha`; older cloud browsers only wait for the automatic solver). `Browser(captcha_solver=False)` turns both off. The CLI and `browser-use --mcp` get `solve_captcha()` and the `[Captcha solver ...]` lines with browser-harness 0.1.14.
 
 Results depend on the site and challenge; no browser configuration guarantees that every CAPTCHA can be avoided or solved.
 </details>
