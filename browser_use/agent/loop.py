@@ -385,10 +385,12 @@ def _outputs(output_type: Any) -> list[Any]:
 			check_delivery(ctx, text)
 			return clean(ctx, text)
 		try:
-			return clean(ctx, adapter.validate_json(text))
+			value = adapter.validate_json(text)
 		except ValidationError as e:
 			ctx.deps.rec.retry('text_schema')
 			raise ModelRetry(f'Deliver with finish or finish_from_repl; text does not match the result schema: {str(e)[:2000]}')
+		check_delivery(ctx, value)
+		return clean(ctx, value)
 
 	verdict = Annotated[  # 0.x done(success) rule: an evidence-free verdict let a strict schema get values from memory
 		bool | None,
