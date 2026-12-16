@@ -170,6 +170,15 @@ def test_install_downloads_playwright_chromium_like_0x(monkeypatch, capsys):
 	assert 'playwright install chromium' in capsys.readouterr().err
 
 
+def test_install_rejects_unknown_arguments(monkeypatch, tmp_path):
+	monkeypatch.setenv('PATH', str(tmp_path))
+
+	result = _run_browser_use_cli('install', '--bogus')
+
+	assert result.returncode == 2, result.stderr
+	assert 'unrecognized arguments' in result.stderr
+
+
 def test_help_is_this_clis_own():
 	"""M34: --help printed browser-harness's help: `doctor --json` (rc 2 here), a --update that updates browser-harness,
 	and no login, logout, install or --cli-mcp."""
