@@ -83,9 +83,11 @@ MAX_IPC_REQUEST = 65_536 - 128
 # isolated world (the page never sees it), strip that prefix as soon as it is set: a mutation observer's callback runs
 # before the next CDP command, so page_info(), js(), current_tab(), list_tabs() and bu all read the page's own title.
 UNMARK_JS = """(() => {
+  if (globalThis.__browserUseUnmarkTitle) return;
   const mark = '\\u{1F434} ';
   const strip = () => { if (document.title.startsWith(mark)) document.title = document.title.slice(mark.length); };
   new MutationObserver(strip).observe(document, {subtree: true, childList: true, characterData: true});
+  globalThis.__browserUseUnmarkTitle = true;
   strip();
 })()"""
 BROWSER_ENDED = 'the browser ended (crashed, stopped, or a cloud browser hit its timeout)'
@@ -531,6 +533,8 @@ def _install(ns: dict, secrets: list) -> tuple[ax.AxHelpers | None, Captcha, Cal
 	os.environ.update(env)
 
 	raw_send = helpers._send
+	shared_daemon = env.get('BU_SHARED_DAEMON') == '1'
+	unmark_sessions: dict[str, str] = {}
 
 	def send(req, *args, **kwargs):  # every drain_events() read, also bu's background one, feeds the event counts
 		if (size := len(json.dumps(req))) > MAX_IPC_REQUEST:
@@ -552,12 +556,12 @@ def _install(ns: dict, secrets: list) -> tuple[ax.AxHelpers | None, Captcha, Cal
 			raise
 		meta = req.get('meta') if isinstance(req, dict) else None
 		if meta in TAB_METAS and isinstance(r, dict) and (tab := r.get('target_id') or req.get('target_id')):
-			on_tab(meta, tab)
+			on_tab(meta, tab, r.get('session_id') or req.get('session_id'))
 		if meta == 'drain_events' and isinstance(r, dict):
 			stats.observe(r.get('events'))
 		return r
 
-	def on_tab(meta: str, tab: str) -> None:
+	def on_tab(meta: str, tab: str, session: str | None) -> None:
 		"""The agent's tab is the one new_tab() / switch_tab() made current (browser-harness >= 0.1.14 does both in the
 		daemon, with no Target.createTarget or attachToTarget through cdp()), or set_session (older ones) named."""
 		AGENT_TAB['id'] = tab
@@ -567,22 +571,69 @@ def _install(ns: dict, secrets: list) -> tuple[ax.AxHelpers | None, Captcha, Cal
 		if meta == 'new_tab' and os.environ.get('BU_OWN_BROWSER') == '1':  # visible, as switch_tab(activate=True) below
 			with contextlib.suppress(Exception):
 				raw_send({'method': 'Target.activateTarget', 'params': {'targetId': tab}})
-		unmark()
+		if shared_daemon and session:
+			unmark(tab, session)
 
-	def unmark() -> None:
-		"""Keep the attached tab's title free of a shared daemon's horse (UNMARK_JS), on this page and the next ones."""
-		if os.environ.get('BU_SHARED_DAEMON') == '1':
-			with contextlib.suppress(Exception):  # a tab that closed meanwhile; titles stay as they are
+	def unmark(target: str, selected_session: str) -> None:
+		"""Keep the selected tab's title free of a shared daemon's horse on this page and the next ones."""
+		with contextlib.suppress(Exception):  # the selected tab can close during title setup
+			session = unmark_sessions.get(target)
+			if session is None:
+				for attempt in range(3):
+					try:
+						frame = raw_cdp('Page.getFrameTree', session_id=selected_session)['frameTree']['frame']['id']
+						world = raw_cdp(
+							'Page.createIsolatedWorld',
+							session_id=selected_session,
+							frameId=frame,
+							worldName='browser-use-unmark',
+						)['executionContextId']
+						session = raw_cdp(
+							'Runtime.evaluate',
+							session_id=selected_session,
+							contextId=world,
+							expression='globalThis.__browserUseUnmarkSession',
+							returnByValue=True,
+						)['result'].get('value')
+						break
+					except RuntimeError as e:
+						# Navigation can destroy the frame or world during discovery.
+						if attempt == 2 or not ax.CONTEXT_LOSS.search(str(e)):
+							raise
+			if session:
+				try:
+					# The registration lives with its CDP session, including across worker restarts.
+					raw_cdp('Page.getFrameTree', session_id=session)
+				except RuntimeError as e:
+					if 'Session with given id not found' not in str(e):
+						raise  # preserve the existing registration when the probe is inconclusive
+					session = None
+			if not session:
+				session = selected_session
 				raw_cdp(
-					'Page.addScriptToEvaluateOnNewDocument', source=UNMARK_JS, worldName='browser-use-unmark', runImmediately=True
+					'Page.addScriptToEvaluateOnNewDocument',
+					session_id=session,
+					source=f'globalThis.__browserUseUnmarkSession = {json.dumps(session)};\n{UNMARK_JS}',
+					worldName='browser-use-unmark',
+					runImmediately=True,
 				)
+			unmark_sessions[target] = session
 
 	helpers._send = send
 	helpers.new_tab = _quiet_new_tab(helpers.new_tab)
 	raw_cdp = helpers.cdp
 	with contextlib.suppress(Exception):  # no daemon yet
-		AGENT_TAB['id'] = raw_send({'meta': 'current_tab'})['targetId']
-		unmark()
+		if shared_daemon:
+			attached = raw_send({'meta': 'connection_status'})
+			if not attached.get('session_id'):
+				raw_send({'meta': 'session'})  # attach the first tab, then take a fresh target and session snapshot
+				attached = raw_send({'meta': 'connection_status'})
+			tab = attached.get('target_id')
+			AGENT_TAB['id'] = tab
+			if tab and (session := attached.get('session_id')):
+				unmark(tab, session)
+		else:
+			AGENT_TAB['id'] = raw_send({'meta': 'current_tab'})['targetId']
 	cloud = os.environ.get('BU_REMOTE_BROWSER') == '1'
 	rules = DomainRules.from_json(os.environ.get('BU_DOMAINS'))
 	tabs_file = os.environ.get('BU_TABS_FILE')  # Browser('chrome') with domain restrictions
