@@ -493,19 +493,31 @@ class MCPClient:
 				raw_additional = schema.get('additionalProperties') if isinstance(schema, dict) else None
 				additional_schema = raw_additional if isinstance(raw_additional, dict) else None
 				for extra_name, extra_value in val.__pydantic_extra__.items():  # type: ignore[union-attr]
-					allows_null = self._schema_allows_null(additional_schema) if additional_schema is not None else True
+					if additional_schema is not None:
+						allows_null = self._schema_allows_null(additional_schema)
+					else:
+						allows_null = raw_additional is None or raw_additional is True
 					if extra_value is not None or (extra_name in val.model_fields_set and allows_null):
 						result[extra_name] = self._serialize_mcp_params(extra_value, additional_schema)
 			return result
 		elif isinstance(val, dict):
 			raw_properties = schema.get('properties') if isinstance(schema, dict) else None
-			properties = raw_properties if isinstance(raw_properties, dict) else None
+			properties = raw_properties if isinstance(raw_properties, dict) else {}
 			raw_additional = schema.get('additionalProperties') if isinstance(schema, dict) else None
 			additional_schema = raw_additional if isinstance(raw_additional, dict) else None
 			result = {}
 			for k, v in val.items():
-				item_schema = properties.get(k) if properties is not None else additional_schema
-				if v is not None or properties is None or self._schema_allows_null(item_schema):
+				if k in properties:
+					raw_prop_schema = properties[k]
+					item_schema = raw_prop_schema if isinstance(raw_prop_schema, dict) else None
+					allows_null = raw_prop_schema is True or self._schema_allows_null(item_schema)
+				else:
+					item_schema = additional_schema
+					if additional_schema is not None:
+						allows_null = self._schema_allows_null(additional_schema)
+					else:
+						allows_null = raw_additional is None or raw_additional is True
+				if v is not None or allows_null:
 					result[k] = self._serialize_mcp_params(v, item_schema)
 			return result
 		elif isinstance(val, list):

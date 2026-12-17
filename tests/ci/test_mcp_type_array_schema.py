@@ -340,3 +340,145 @@ async def test_execute_action_nested_and_array_nullable_vs_non_nullable():
 			'items': [{'nullable_val': None}],
 		},
 	)
+
+
+@pytest.mark.asyncio
+async def test_execute_action_map_additional_properties_with_and_without_empty_properties():
+	"""Map schemas preserve or omit explicit nulls per additionalProperties regardless of empty properties: {}."""
+	client = _make_client()
+	mock_call = AsyncMock(return_value=types.CallToolResult(content=[types.TextContent(type='text', text='ok')]))
+	client.session.call_tool = mock_call  # type: ignore[union-attr]
+
+	cases = [
+		# (tool_name, labels_schema, payload_val, expected_labels)
+		(
+			'map_empty_props_nullable',
+			{
+				'type': 'object',
+				'properties': {},
+				'required': ['clear'],
+				'additionalProperties': {'type': ['string', 'null']},
+			},
+			None,
+			{'clear': None},
+		),
+		(
+			'map_empty_props_nullable_str',
+			{
+				'type': 'object',
+				'properties': {},
+				'required': ['clear'],
+				'additionalProperties': {'type': ['string', 'null']},
+			},
+			'tag',
+			{'clear': 'tag'},
+		),
+		(
+			'map_no_props_nullable',
+			{
+				'type': 'object',
+				'required': ['clear'],
+				'additionalProperties': {'type': ['string', 'null']},
+			},
+			None,
+			{'clear': None},
+		),
+		(
+			'map_no_props_nullable_str',
+			{
+				'type': 'object',
+				'required': ['clear'],
+				'additionalProperties': {'type': ['string', 'null']},
+			},
+			'tag',
+			{'clear': 'tag'},
+		),
+		(
+			'map_empty_props_non_nullable',
+			{
+				'type': 'object',
+				'properties': {},
+				'additionalProperties': {'type': 'string'},
+			},
+			None,
+			{},
+		),
+		(
+			'map_no_props_non_nullable',
+			{
+				'type': 'object',
+				'additionalProperties': {'type': 'string'},
+			},
+			None,
+			{},
+		),
+		(
+			'map_no_props_non_nullable_str',
+			{
+				'type': 'object',
+				'additionalProperties': {'type': 'string'},
+			},
+			'tag',
+			{'clear': 'tag'},
+		),
+	]
+
+	tools = Tools()
+	for tool_name, labels_schema, payload_val, expected_labels in cases:
+		mock_call.reset_mock()
+		tool = types.Tool(
+			name=tool_name,
+			description='Echo tool accepting a map of labels',
+			input_schema={
+				'type': 'object',
+				'properties': {'labels': labels_schema},
+				'required': ['labels'],
+			},
+		)
+		client._register_tool_as_action(tools.registry, tool_name, tool)
+		Action = tools.registry.create_action_model(include_actions=[tool_name])
+		action = Action(**{tool_name: {'labels': {'clear': payload_val}}})  # type: ignore[call-arg]
+		result = await tools.act(action, browser_session=None)  # type: ignore[arg-type]
+		assert result.error is None
+		mock_call.assert_awaited_once_with(tool_name, {'labels': expected_labels})
+
+
+def test_serialize_mcp_params_dict_properties_lookup_and_additional_properties_modes():
+	"""Dict serialization checks properties first, then falls back to additionalProperties."""
+	client = _make_client()
+
+	# 1. Absent or True additionalProperties allows null
+	assert client._serialize_mcp_params({'a': None}, {'type': 'object'}) == {'a': None}
+	assert client._serialize_mcp_params({'a': None}, {'type': 'object', 'properties': {}}) == {'a': None}
+	assert client._serialize_mcp_params({'a': None}, {'type': 'object', 'additionalProperties': True}) == {'a': None}
+
+	# 2. False additionalProperties rejects null for unlisted keys
+	assert client._serialize_mcp_params({'a': None}, {'type': 'object', 'additionalProperties': False}) == {}
+	assert client._serialize_mcp_params({'a': None}, {'type': 'object', 'properties': {}, 'additionalProperties': False}) == {}
+
+	# 3. Mixed properties + additionalProperties: lookup key in properties, fallback to additionalProperties
+	mixed_schema_nullable_extra = {
+		'type': 'object',
+		'properties': {
+			'known_nullable': {'type': ['string', 'null']},
+			'known_plain': {'type': 'string'},
+		},
+		'additionalProperties': {'type': ['string', 'null']},
+	}
+	assert client._serialize_mcp_params(
+		{'known_nullable': None, 'known_plain': None, 'extra': None},
+		mixed_schema_nullable_extra,
+	) == {'known_nullable': None, 'extra': None}
+
+	mixed_schema_strict_extra = {
+		'type': 'object',
+		'properties': {
+			'known_nullable': {'type': ['string', 'null']},
+			'known_plain': {'type': 'string'},
+		},
+		'additionalProperties': {'type': 'string'},
+	}
+	assert client._serialize_mcp_params(
+		{'known_nullable': None, 'known_plain': None, 'extra': None, 'extra_str': 'ok'},
+		mixed_schema_strict_extra,
+	) == {'known_nullable': None, 'extra_str': 'ok'}
