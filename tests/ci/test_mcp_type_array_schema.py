@@ -665,3 +665,68 @@ def test_serialize_mcp_params_basemodel_boolean_property_and_additional_fallback
 		)
 		== {}
 	)
+
+
+@pytest.mark.asyncio
+async def test_execute_action_union_candidates_sharing_property_names_and_boolean_variants():
+	"""Union object serialization uses the instantiated member schema and handles boolean variants."""
+	from typing import Any
+
+	client = _make_client()
+	mock_call = AsyncMock(return_value=types.CallToolResult(content=[types.TextContent(type='text', text='ok')]))
+	client.session.call_tool = mock_call  # type: ignore[union-attr]
+
+	assert client._json_schema_to_python_type({'anyOf': [True, {'type': 'string'}]}) is Any
+	assert client._json_schema_to_python_type({'anyOf': [False, {'type': 'string'}]}) is str
+
+	shared_union_schema = {
+		'anyOf': [
+			{
+				'type': 'object',
+				'properties': {'a': {'type': 'string'}, 'b': {'type': 'integer'}},
+				'required': ['a'],
+			},
+			{
+				'type': 'object',
+				'properties': {'a': {'type': ['string', 'null']}},
+				'required': ['a'],
+			},
+		]
+	}
+
+	# Raw dict fallback picks the variant matching a=None
+	assert client._serialize_mcp_params({'a': None}, shared_union_schema) == {'a': None}
+	assert client._serialize_mcp_params({'a': 'hi', 'b': None}, shared_union_schema) == {'a': 'hi'}
+
+	tools = Tools()
+	tool = types.Tool(
+		name='shared_union_echo',
+		description='Echo tool with union candidates sharing property names and boolean variant',
+		input_schema={
+			'type': 'object',
+			'properties': {
+				'payload': shared_union_schema,
+				'freeform': {'anyOf': [True, {'type': 'string'}]},
+			},
+			'required': ['payload'],
+		},
+	)
+	client._register_tool_as_action(tools.registry, 'shared_union_echo', tool)
+	Action = tools.registry.create_action_model(include_actions=['shared_union_echo'])
+
+	# Selects second variant where required 'a' allows null
+	action_null = Action(shared_union_echo={'payload': {'a': None}, 'freeform': {'k': None}})  # type: ignore[call-arg]
+	res_null = await tools.act(action_null, browser_session=None)  # type: ignore[arg-type]
+	assert res_null.error is None
+	expected_null = {'payload': {'a': None}, 'freeform': {'k': None}}
+	mock_call.assert_awaited_once_with('shared_union_echo', expected_null)
+	jsonschema.validate(instance=expected_null, schema=tool.input_schema, cls=jsonschema.Draft202012Validator)
+
+	# Selects first variant where 'b' is non-nullable optional integer
+	mock_call.reset_mock()
+	action_first = Action(shared_union_echo={'payload': {'a': 'hi', 'b': None}})  # type: ignore[call-arg]
+	res_first = await tools.act(action_first, browser_session=None)  # type: ignore[arg-type]
+	assert res_first.error is None
+	expected_first = {'payload': {'a': 'hi'}}
+	mock_call.assert_awaited_once_with('shared_union_echo', expected_first)
+	jsonschema.validate(instance=expected_first, schema=tool.input_schema, cls=jsonschema.Draft202012Validator)

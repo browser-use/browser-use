@@ -25,8 +25,10 @@ Example usage:
 import asyncio
 import logging
 import time
+import weakref
 from typing import Any, Literal
 
+from jsonschema import Draft202012Validator
 from pydantic import BaseModel, ConfigDict, Field, create_model
 
 from browser_use.agent.views import ActionResult
@@ -42,6 +44,7 @@ from mcp import ClientSession, StdioServerParameters, types
 from mcp.client.stdio import stdio_client
 
 MCP_AVAILABLE = True
+_MODEL_SCHEMAS: weakref.WeakKeyDictionary[type[BaseModel], dict[str, Any]] = weakref.WeakKeyDictionary()
 
 
 class MCPClient:
@@ -271,14 +274,14 @@ class MCPClient:
 				else:
 					# Optional field - make type optional and handle default
 					param_type = param_type | None
-					if 'default' in param_schema:
+					if isinstance(param_schema, dict) and 'default' in param_schema:
 						default = param_schema['default']
 					else:
 						default = None
 
 				# Add field with description if available
 				field_kwargs = {}
-				if 'description' in param_schema:
+				if isinstance(param_schema, dict) and 'description' in param_schema:
 					field_kwargs['description'] = param_schema['description']
 
 				param_fields[param_name] = (param_type, Field(default, **field_kwargs))
@@ -498,29 +501,61 @@ class MCPClient:
 		return 'properties' in schema or 'additionalProperties' in schema
 
 	@classmethod
-	def _collect_object_schemas(cls, schema: dict[str, Any]) -> list[dict[str, Any]]:
+	def _collect_object_schemas(cls, schema: dict[str, Any]) -> tuple[list[dict[str, Any]], bool]:
 		if cls._is_object_schema(schema):
-			return [schema]
+			return [schema], False
 		candidates: list[dict[str, Any]] = []
+		has_true_variant = False
 		for key in ('anyOf', 'oneOf'):
 			variants = schema.get(key)
 			if isinstance(variants, list):
 				for variant in variants:
-					if isinstance(variant, dict):
-						candidates.extend(cls._collect_object_schemas(variant))
-		return candidates
+					if variant is True:
+						has_true_variant = True
+					elif isinstance(variant, dict):
+						sub_candidates, sub_true = cls._collect_object_schemas(variant)
+						candidates.extend(sub_candidates)
+						has_true_variant = has_true_variant or sub_true
+		return candidates, has_true_variant
+
+	@staticmethod
+	def _is_valid_against_schema(value: Any, schema: dict[str, Any]) -> bool:
+		try:
+			return Draft202012Validator(schema).is_valid(value)
+		except Exception:
+			return False
 
 	@classmethod
-	def _resolve_object_schema(cls, schema: dict[str, Any] | None, keys: set[str]) -> dict[str, Any] | None:
+	def _resolve_object_schema(
+		cls, schema: dict[str, Any] | None, keys: set[str], raw_dict: dict[str, Any] | None = None
+	) -> dict[str, Any] | None:
 		if not isinstance(schema, dict):
 			return None
 		if cls._is_object_schema(schema):
 			return schema
-		candidates = cls._collect_object_schemas(schema)
+		candidates, has_true_variant = cls._collect_object_schemas(schema)
+		if has_true_variant and not candidates:
+			return None
 		if not candidates:
 			return schema
 		if len(candidates) == 1:
-			return candidates[0]
+			return (
+				None
+				if has_true_variant and raw_dict is not None and not cls._is_valid_against_schema(raw_dict, candidates[0])
+				else candidates[0]
+			)
+		if raw_dict is not None:
+			valid_candidates = []
+			for c in candidates:
+				req_list = c.get('required')
+				req_keys = set(req_list) if isinstance(req_list, list) else set()
+				filtered = {k: v for k, v in raw_dict.items() if v is not None or k in req_keys}
+				if cls._is_valid_against_schema(filtered, c):
+					valid_candidates.append(c)
+			if len(valid_candidates) == 1:
+				return valid_candidates[0]
+			if valid_candidates:
+				candidates = valid_candidates
 		matching = [
 			c
 			for c in candidates
@@ -590,7 +625,9 @@ class MCPClient:
 			extra_dict = getattr(val, '__pydantic_extra__', None)
 			if isinstance(extra_dict, dict):
 				val_keys |= {str(k) for k in extra_dict.keys()}
-			effective_schema = self._resolve_object_schema(schema, val_keys)
+			effective_schema = _MODEL_SCHEMAS.get(type(val))
+			if effective_schema is None:
+				effective_schema = self._resolve_object_schema(schema, val_keys)
 			raw_properties = effective_schema.get('properties') if isinstance(effective_schema, dict) else None
 			properties = raw_properties if isinstance(raw_properties, dict) else None
 			raw_additional = effective_schema.get('additionalProperties') if isinstance(effective_schema, dict) else None
@@ -612,7 +649,7 @@ class MCPClient:
 						result[extra_name] = self._serialize_mcp_params(extra_value, item_schema)
 			return result
 		elif isinstance(val, dict):
-			effective_schema = self._resolve_object_schema(schema, {str(k) for k in val.keys()})
+			effective_schema = self._resolve_object_schema(schema, {str(k) for k in val.keys()}, val)
 			raw_properties = effective_schema.get('properties') if isinstance(effective_schema, dict) else None
 			properties = raw_properties if isinstance(raw_properties, dict) else {}
 			raw_additional = effective_schema.get('additionalProperties') if isinstance(effective_schema, dict) else None
@@ -637,7 +674,7 @@ class MCPClient:
 			return tuple(self._serialize_mcp_params(item, item_schema) for item in val)
 		return val
 
-	def _json_schema_to_python_type(self, schema: dict, model_name: str = 'NestedModel') -> Any:
+	def _json_schema_to_python_type(self, schema: dict | bool, model_name: str = 'NestedModel') -> Any:
 		"""Convert JSON Schema type to Python type.
 
 		Args:
@@ -647,10 +684,15 @@ class MCPClient:
 		Returns:
 			Python type corresponding to the schema
 		"""
+		if not isinstance(schema, dict):
+			return Any
+
 		if 'type' not in schema and 'enum' not in schema:
 			for union_key in ('anyOf', 'oneOf'):
 				variants = schema.get(union_key)
 				if isinstance(variants, list):
+					if any(v is True for v in variants):
+						return Any
 					dict_variants = [v for v in variants if isinstance(v, dict)]
 					if dict_variants:
 						members = [
@@ -722,14 +764,14 @@ class MCPClient:
 					else:
 						# Optional field - make type optional and handle default
 						prop_type = prop_type | None
-						if 'default' in prop_schema:
+						if isinstance(prop_schema, dict) and 'default' in prop_schema:
 							default = prop_schema['default']
 						else:
 							default = None
 
 					# Add field with description if available
 					field_kwargs = {}
-					if 'description' in prop_schema:
+					if isinstance(prop_schema, dict) and 'description' in prop_schema:
 						field_kwargs['description'] = prop_schema['description']
 
 					nested_fields[prop_name] = (prop_type, Field(default, **field_kwargs))
@@ -745,7 +787,9 @@ class MCPClient:
 
 				try:
 					# Create and return nested pydantic model
-					return create_model(model_name, __base__=ConfiguredBaseModel, **nested_fields)
+					nested_model = create_model(model_name, __base__=ConfiguredBaseModel, **nested_fields)
+					_MODEL_SCHEMAS[nested_model] = schema
+					return nested_model
 				except Exception as e:
 					logger.error(f'Failed to create nested model {model_name}: {e}')
 					logger.debug(f'Fields: {nested_fields}')
