@@ -5,14 +5,14 @@ resolution-markers = [
     "python_full_version >= '3.15'",
     "python_full_version == '3.14.*'",
     "python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform == 'emscripten'",
-    "python_full_version < '3.12' or (python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform != 'emscripten')",
+    "(python_full_version < '3.14' and sys_platform != 'emscripten') or (python_full_version < '3.12' and sys_platform == 'emscripten')",
 ]
 
 [options]
 exclude-newer = "2026-11-09T09:48:30Z"
 
 [options.exclude-newer-package]
-browser-harness = "2026-11-24T09:00:00Z"
+browser-harness = "2026-12-07T05:00:00Z"
 
 [[package]]
 name = "annotated-types"
@@ -66,7 +66,7 @@ wheels = [
 
 [[package]]
 name = "browser-harness"
-version = "0.1.14"
+version = "0.1.16"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "cdp-use" },
@@ -74,14 +74,14 @@ dependencies = [
     { name = "pillow" },
     { name = "websockets" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/47/cc/bcd2940c8b53eec46d3ff774c56439f3ccd6aef0ccd9d48638e55c55dc3d/browser_harness-0.1.14.tar.gz", hash = "sha256:c3f0f3bda480ae3591f5839d0dc4913df4a64dd93fbda7af35fab69e09bd1c2d", size = 149992, upload-time = "2026-11-24T08:17:51.966Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/b3/49/186dcc421a30b0bcf58120c330a7cee3faa85247f44227539907528298e1/browser_harness-0.1.16.tar.gz", hash = "sha256:37c5027f0ddec2f6c4be5accacf26e38d3d676be6b813dcaff7b2f39ca96802b", size = 156318, upload-time = "2026-12-07T04:48:50.054Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/48/e8/c032268f730593864dd26195c3be52cb02fc74cc4d7ef520d6a733aee00a/browser_harness-0.1.14-py3-none-any.whl", hash = "sha256:c8b7db245d477a6a6f4c067e91e7b013b98de0fad499c493607e1869a0783a6c", size = 154909, upload-time = "2026-11-24T08:17:50.792Z" },
+    { url = "https://files.pythonhosted.org/packages/d5/d9/3aea21d0ade254dfebdc93f0200b20599fd782048d0b1fae67c99ef24409/browser_harness-0.1.16-py3-none-any.whl", hash = "sha256:60a7b4212bcb5ffaf5d269fb6a05688e53076046e1b023e1beb3873f90ede418", size = 161560, upload-time = "2026-12-07T04:48:48.566Z" },
 ]
 
 [[package]]
 name = "browser-use"
-version = "1.0.11"
+version = "1.0.12"
 source = { editable = "." }
 dependencies = [
     { name = "browser-harness" },
@@ -112,7 +112,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "browser-harness", specifier = "==0.1.14" },
+    { name = "browser-harness", specifier = "==0.1.16" },
     { name = "browser-use", extras = ["anthropic", "google"], marker = "extra == 'all'" },
     { name = "genai-prices", specifier = "==0.2.1" },
     { name = "google-genai", specifier = "==2.34.0" },

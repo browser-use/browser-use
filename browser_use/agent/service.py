@@ -235,11 +235,11 @@ class Agent:
 	since search would reach sites the browser may not open). max_context_chars: past 75% of this many characters of
 	conversation the agent compacts its history into a summary checkpoint (default 4 per token of the model's context
 	window, as Browser Use Pi; not used where the provider compacts server-side, as on OpenAI Responses and the gateway).
-	highlight_actions: orange corner brackets show for 1 s around what the agent clicks or types into (as 0.x); never in
-	the agent's screenshots. False turns them off. judge: after each run one more request to the same llm judges it
-	against the task: result.judgement (success, failure_reason, description, prompt_injection_detected,
-	bot_block_or_captcha_detected, gotchas), its tokens and cost counted in result.usage and result.cost_usd; False turns
-	it off. judge_context: your criteria or the expected answer, which the judge puts first (0.x ground_truth)."""
+	highlight_actions: an orange box shows for 1 s around what the agent clicks or types into, drawn by Chrome's DevTools
+	overlay: never in the page's DOM nor in the agent's screenshots. False turns it off. judge: after each run one more
+	request to the same llm judges it against the task: result.judgement (success, failure_reason, description,
+	prompt_injection_detected, bot_block_or_captcha_detected, gotchas), its tokens and cost counted in result.usage and
+	result.cost_usd; False turns it off. judge_context: your criteria or the expected answer, which the judge puts first (0.x ground_truth)."""
 
 	def __init__(
 		self,
@@ -573,9 +573,7 @@ class Agent:
 			self._final_page = None
 			if judged:
 				with contextlib.suppress(TimeoutError):  # a slow page: the thread ends at its socket timeouts
-					shot = await asyncio.wait_for(
-						asyncio.to_thread(self.browser._screenshot, FINAL_SCREENSHOT_TIMEOUT_S), FINAL_SCREENSHOT_TIMEOUT_S
-					)
+					shot = await asyncio.wait_for(self._final_screenshot(), FINAL_SCREENSHOT_TIMEOUT_S)
 					self._final_page = BinaryContent(shot, media_type='image/jpeg') if shot else None
 			self._compacted = {'checkpoint': session.checkpoint, 'covered': session.covered, 'usage_after': session.usage_after}
 			result.output_schema = self.output_model_schema
@@ -628,6 +626,14 @@ class Agent:
 					self._capture(
 						result, session, error_type, max_steps, timeout, prior, browser_s, time.monotonic() - started, meta
 					)
+
+	async def _final_screenshot(self) -> bytes | None:
+		"""The page as the run left it, for the judge: through the REPL worker, which hides the action highlight first
+		(Highlighter.hidden(), as for the agent's own screenshots); without a live worker, from this process."""
+		if self._repl is not None:
+			with contextlib.suppress(ConnectionError):
+				return await self._repl.screenshot(FINAL_SCREENSHOT_TIMEOUT_S)
+		return await asyncio.to_thread(self.browser._screenshot, FINAL_SCREENSHOT_TIMEOUT_S)
 
 	async def _judge(self, result: AgentHistoryList | None) -> None:
 		"""One request to the agent's own model judges a run that took steps (judge=False: none). Its tokens and cost, also
