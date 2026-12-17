@@ -249,6 +249,34 @@ class SecurityWatchdog(BaseWatchdog):
 
 		return True
 
+	@staticmethod
+	def _is_full_url_match(url: str, pattern: str) -> bool:
+		"""Match a full URL pattern ('https://example.com/docs') on its scheme, host and port, then its path as a prefix.
+
+		A raw url.startswith(pattern) had no boundary after the host: 'https://example.com' also matched
+		https://example.com.evil.com and https://example.com@evil.com, which are other hosts.
+		"""
+		from urllib.parse import urlsplit
+
+		# Clean the URL as the browser does (WHATWG URL parsing): strip leading and trailing C0 controls and spaces,
+		# drop tabs and newlines, so the scheme check below sees the scheme the browser will load.
+		url = url.strip(''.join(map(chr, range(0x21)))).translate({9: None, 10: None, 13: None})
+		if url.split(':', 1)[0].lower() in ('http', 'https'):
+			# As the browser reads it: https://evil.com\\@example.com loads evil.com
+			url = url.replace('\\', '/')
+		try:
+			u, p = urlsplit(url), urlsplit(pattern)
+			if p.port is not None and u.port != p.port:
+				return False
+		except ValueError:
+			return False
+		if not p.hostname:
+			return url.startswith(pattern)  # no host to bound
+		if u.scheme != p.scheme or (u.hostname or '').rstrip('.') != p.hostname.rstrip('.'):
+			return False
+		prefix = (p.path or '/') + (f'?{p.query}' if p.query else '')
+		return prefix == '/' or ((u.path or '/') + (f'?{u.query}' if u.query else '')).startswith(prefix)
+
 	def _is_url_match(self, url: str, host: str, scheme: str, pattern: str) -> bool:
 		"""Check if a URL matches a pattern."""
 
@@ -283,7 +311,7 @@ class SecurityWatchdog(BaseWatchdog):
 			# Exact match
 			if '://' in pattern:
 				# Full URL pattern
-				if url.startswith(pattern):
+				if self._is_full_url_match(url, pattern):
 					return True
 			else:
 				# Domain-only pattern (case-insensitive comparison)

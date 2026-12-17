@@ -254,6 +254,45 @@ class TestUrlAllowlistSecurity:
 		assert watchdog._is_url_allowed('https://www.example.com') is False
 		assert watchdog._is_url_allowed('http://www.test.org') is False
 
+	def test_full_url_pattern_is_not_a_string_prefix(self):
+		"""A full URL pattern allows its own host only, not every URL that starts with the same characters (#6722)."""
+		from bubus import EventBus
+
+		from browser_use.browser.watchdogs.security_watchdog import SecurityWatchdog
+
+		browser_profile = BrowserProfile(
+			allowed_domains=['https://good.com', 'http://localhost:3000', 'https://docs.good.com/guide'],
+			headless=True,
+			user_data_dir=None,
+		)
+		browser_session = BrowserSession(browser_profile=browser_profile)
+		watchdog = SecurityWatchdog(browser_session=browser_session, event_bus=EventBus())
+
+		for url in (
+			'https://good.com.evil.com/phish',
+			'https://good.comevil.com/',
+			'https://good.com@evil.com/',
+			'https://good.com:443@evil.com/',
+			'https://evil.com\\@good.com/',  # the browser loads evil.com
+			' https://evil.com\\@good.com/',  # the browser strips leading spaces and controls
+			'\x01https://evil.com\\@good.com/',
+			'ht\ttps://evil.com\\@good.com/',  # and drops tabs and newlines anywhere
+			'http://localhost:30001/',
+			'https://docs.good.com/',
+			'https://docs.good.com.evil.com/guide',
+		):
+			assert watchdog._is_url_allowed(url) is False, url
+
+		for url in (
+			'https://good.com',
+			'https://good.com/path?q=1',
+			'https://GOOD.com/',
+			'https://user:pass@good.com/',
+			'http://localhost:3000/app',
+			'https://docs.good.com/guide/intro',
+		):
+			assert watchdog._is_url_allowed(url) is True, url
+
 	def test_is_root_domain_helper(self):
 		"""Test the _is_root_domain helper method logic."""
 		from bubus import EventBus
@@ -353,6 +392,7 @@ class TestUrlProhibitlistSecurity:
 		assert watchdog._is_url_allowed('http://wiki.org') is True
 		assert watchdog._is_url_allowed('https://wiki.org') is False
 		assert watchdog._is_url_allowed('https://wiki.org/path') is False
+		assert watchdog._is_url_allowed('https://WIKI.org/path') is False
 
 		# Internal URL prefix blocking
 		assert watchdog._is_url_allowed('brave://anything/') is False
