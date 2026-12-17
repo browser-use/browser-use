@@ -1,11 +1,12 @@
 """Regression tests for JSON Schema type arrays in MCP tool registration (#6278)."""
 
+from typing import Any, Never
 from unittest.mock import AsyncMock, MagicMock
 
 import jsonschema
 import pytest
 from mcp import types
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from browser_use import Tools
 from browser_use.mcp.client import MCPClient
@@ -730,3 +731,127 @@ async def test_execute_action_union_candidates_sharing_property_names_and_boolea
 	expected_first = {'payload': {'a': 'hi'}}
 	mock_call.assert_awaited_once_with('shared_union_echo', expected_first)
 	jsonschema.validate(instance=expected_first, schema=tool.input_schema, cls=jsonschema.Draft202012Validator)
+
+
+def test_boolean_false_and_all_false_unions_return_never_and_reject_registration():
+	"""Boolean False and unsatisfiable unions resolve to Never and are rejected during registration."""
+	client = _make_client()
+
+	assert client._json_schema_to_python_type(True) is Any
+	assert client._json_schema_to_python_type(False) is Never
+	assert client._json_schema_to_python_type({'anyOf': [False]}) is Never
+	assert client._json_schema_to_python_type({'anyOf': [False, False]}) is Never
+	assert client._json_schema_to_python_type({'anyOf': []}) is Never
+	assert client._json_schema_to_python_type({'oneOf': [False]}) is Never
+	assert client._json_schema_to_python_type({'oneOf': [False, False]}) is Never
+	assert client._json_schema_to_python_type({'oneOf': []}) is Never
+	assert client._json_schema_to_python_type({'oneOf': [True, True]}) is Never
+	assert client._json_schema_to_python_type({'oneOf': [True, True, {'type': 'string'}]}) is Never
+	assert client._json_schema_to_python_type({'oneOf': [True, False]}) is Any
+	assert client._json_schema_to_python_type({'oneOf': [False, {'type': 'string'}]}) is str
+	assert (
+		client._json_schema_to_python_type(
+			{'anyOf': [{'type': 'object', 'properties': {'x': False}, 'required': ['x']}, {'type': 'string'}]}
+		)
+		is str
+	)
+
+	invalid_schemas = [
+		{'type': 'object', 'properties': {'x': False}, 'required': ['x']},
+		{'type': 'object', 'properties': {'x': {'anyOf': [False, False]}}},
+		{'type': 'object', 'properties': {'x': {'oneOf': [True, True]}}},
+		{'type': 'object', 'properties': {'nested': {'type': 'object', 'properties': {'bad': False}, 'required': ['bad']}}},
+		{'type': 'object', 'properties': {'arr': {'type': 'array', 'items': False}}},
+	]
+	for idx, bad_schema in enumerate(invalid_schemas):
+		tools = Tools()
+		tool = types.Tool(name=f'bad_tool_{idx}', description='Unsatisfiable tool', input_schema=bad_schema)
+		with pytest.raises(ValueError, match='unsatisfiable'):
+			client._register_tool_as_action(tools.registry, f'bad_tool_{idx}', tool)
+
+
+@pytest.mark.asyncio
+async def test_oneof_exclusivity_with_true_variant_and_nullability():
+	"""oneOf enforces exclusivity when True variants are present across types, nullability, and serialization."""
+	client = _make_client()
+	mock_call = AsyncMock(return_value=types.CallToolResult(content=[types.TextContent(type='text', text='ok')]))
+	client.session.call_tool = mock_call  # type: ignore[union-attr]
+
+	assert client._schema_allows_null({'oneOf': [True, {'type': 'null'}]}) is False
+	assert client._schema_allows_null({'oneOf': [True, True]}) is False
+	assert client._schema_allows_null({'oneOf': [True, {'type': 'string'}]}) is True
+	assert client._schema_allows_null({'oneOf': [False, {'type': 'null'}]}) is True
+	assert client._schema_allows_null({'oneOf': [False, False]}) is False
+
+	oneof_obj_schema = {'oneOf': [True, {'type': 'object', 'properties': {'a': {'type': 'string'}}}]}
+	assert client._serialize_mcp_params({'a': None}, oneof_obj_schema) == {'a': None}
+
+	anyof_multi_obj_with_true = {
+		'anyOf': [
+			True,
+			{'type': 'object', 'properties': {'a': {'type': 'string'}}, 'required': ['a']},
+			{'type': 'object', 'properties': {'b': {'type': 'string'}}, 'required': ['b']},
+		]
+	}
+	assert client._serialize_mcp_params({'c': None}, anyof_multi_obj_with_true) == {'c': None}
+
+	oneof_arr_schema = {'oneOf': [True, {'type': 'array', 'items': {'type': 'object', 'properties': {'a': {'type': 'string'}}}}]}
+	assert client._serialize_mcp_params([{'a': None}], oneof_arr_schema) == [{'a': None}]
+
+	tools = Tools()
+	tool = types.Tool(
+		name='oneof_echo',
+		description='Echo tool testing oneOf exclusivity with True variants',
+		input_schema={
+			'type': 'object',
+			'properties': {
+				'val_not_str': {'oneOf': [True, {'type': 'string'}]},
+				'val_not_null': {'oneOf': [True, {'type': 'null'}]},
+				'opt_not_null': {'oneOf': [True, {'type': 'null'}]},
+				'obj_or_true': oneof_obj_schema,
+			},
+			'required': ['val_not_str', 'val_not_null'],
+		},
+	)
+	client._register_tool_as_action(tools.registry, 'oneof_echo', tool)
+	Action = tools.registry.create_action_model(include_actions=['oneof_echo'])
+
+	# oneOf: [True, {'type': 'string'}] must reject strings
+	with pytest.raises(ValidationError):
+		Action(oneof_echo={'val_not_str': 'hello', 'val_not_null': 'ok'})  # type: ignore[call-arg]
+
+	# oneOf: [True, {'type': 'null'}] must reject null when required
+	with pytest.raises(ValidationError):
+		Action(oneof_echo={'val_not_str': 123, 'val_not_null': None})  # type: ignore[call-arg]
+
+	# oneOf: [True, {'type': 'object', ...}] must reject objects matching the object variant
+	with pytest.raises(ValidationError):
+		Action(oneof_echo={'val_not_str': 123, 'val_not_null': 'ok', 'obj_or_true': {'a': 'hi'}})  # type: ignore[call-arg]
+
+	# Valid non-string, non-null, and non-matching object values succeed and validate against Draft 2020-12
+	action_valid = Action(
+		oneof_echo={  # type: ignore[call-arg]
+			'val_not_str': 123,
+			'val_not_null': 'ok',
+			'opt_not_null': None,
+			'obj_or_true': {'a': None},
+		}
+	)
+	res_valid = await tools.act(action_valid, browser_session=None)  # type: ignore[arg-type]
+	assert res_valid.error is None
+	expected_valid = {
+		'val_not_str': 123,
+		'val_not_null': 'ok',
+		'obj_or_true': {'a': None},
+	}
+	mock_call.assert_awaited_once_with('oneof_echo', expected_valid)
+	jsonschema.validate(instance=expected_valid, schema=tool.input_schema, cls=jsonschema.Draft202012Validator)
+
+	# Nullable True branch of oneOf: [True, {'type': 'string'}] accepts None
+	mock_call.reset_mock()
+	action_none = Action(oneof_echo={'val_not_str': None, 'val_not_null': 42})  # type: ignore[call-arg]
+	res_none = await tools.act(action_none, browser_session=None)  # type: ignore[arg-type]
+	assert res_none.error is None
+	expected_none = {'val_not_str': None, 'val_not_null': 42}
+	mock_call.assert_awaited_once_with('oneof_echo', expected_none)
+	jsonschema.validate(instance=expected_none, schema=tool.input_schema, cls=jsonschema.Draft202012Validator)

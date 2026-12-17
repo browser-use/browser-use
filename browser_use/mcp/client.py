@@ -26,10 +26,10 @@ import asyncio
 import logging
 import time
 import weakref
-from typing import Any, Literal
+from typing import Annotated, Any, Literal, Never, get_args
 
 from jsonschema import Draft202012Validator
-from pydantic import BaseModel, ConfigDict, Field, create_model
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, create_model
 
 from browser_use.agent.views import ActionResult
 from browser_use.telemetry import MCPClientTelemetryEvent, ProductTelemetry
@@ -259,7 +259,15 @@ class MCPClient:
 		# Parse tool parameters to create Pydantic model
 		param_fields = {}
 
+		if tool.input_schema is False:
+			raise ValueError(f"Unsupported unsatisfiable schema for tool '{tool.name}'")
+
 		if tool.input_schema:
+			if isinstance(tool.input_schema, dict) and not tool.input_schema.get('properties'):
+				top_type = self._json_schema_to_python_type(tool.input_schema, action_name)
+				if self._contains_never(top_type):
+					raise ValueError(f"Unsupported unsatisfiable schema for tool '{tool.name}'")
+
 			# MCP tools use JSON Schema for parameters
 			properties = tool.input_schema.get('properties', {})
 			required = set(tool.input_schema.get('required', []))
@@ -267,6 +275,8 @@ class MCPClient:
 			for param_name, param_schema in properties.items():
 				# Convert JSON Schema type to Python type
 				param_type = self._json_schema_to_python_type(param_schema, f'{action_name}_{param_name}')
+				if self._contains_never(param_type):
+					raise ValueError(f"Unsupported unsatisfiable schema for parameter '{param_name}' in tool '{tool.name}'")
 
 				# Determine if field is required and handle defaults
 				if param_name in required:
@@ -476,11 +486,19 @@ class MCPClient:
 			return True
 		if isinstance(schema.get('enum'), list) and None in schema['enum']:
 			return True
-		for key in ('anyOf', 'oneOf'):
-			variants = schema.get(key)
-			if isinstance(variants, list) and any(
-				variant is True or (isinstance(variant, dict) and MCPClient._schema_allows_null(variant)) for variant in variants
-			):
+		any_of = schema.get('anyOf')
+		if isinstance(any_of, list) and any(
+			variant is True or (isinstance(variant, dict) and MCPClient._schema_allows_null(variant)) for variant in any_of
+		):
+			return True
+		one_of = schema.get('oneOf')
+		if isinstance(one_of, list):
+			null_allowing_count = sum(
+				1
+				for variant in one_of
+				if variant is True or (isinstance(variant, dict) and MCPClient._schema_allows_null(variant))
+			)
+			if null_allowing_count == 1:
 				return True
 		all_of = schema.get('allOf')
 		if (
@@ -506,16 +524,30 @@ class MCPClient:
 			return [schema], False
 		candidates: list[dict[str, Any]] = []
 		has_true_variant = False
-		for key in ('anyOf', 'oneOf'):
-			variants = schema.get(key)
-			if isinstance(variants, list):
-				for variant in variants:
-					if variant is True:
-						has_true_variant = True
-					elif isinstance(variant, dict):
-						sub_candidates, sub_true = cls._collect_object_schemas(variant)
-						candidates.extend(sub_candidates)
-						has_true_variant = has_true_variant or sub_true
+		any_of = schema.get('anyOf')
+		if isinstance(any_of, list):
+			for variant in any_of:
+				if variant is True:
+					has_true_variant = True
+				elif isinstance(variant, dict):
+					sub_candidates, sub_true = cls._collect_object_schemas(variant)
+					candidates.extend(sub_candidates)
+					has_true_variant = has_true_variant or sub_true
+		one_of = schema.get('oneOf')
+		if isinstance(one_of, list):
+			true_count = sum(1 for v in one_of if v is True)
+			if true_count > 1:
+				return [], False
+			sub_results = [cls._collect_object_schemas(variant) for variant in one_of if isinstance(variant, dict)]
+			nested_true_count = true_count + sum(1 for _, sub_true in sub_results if sub_true)
+			if nested_true_count > 1:
+				return [], False
+			if nested_true_count == 1:
+				# With an unconstrained True branch in oneOf, sibling object variants cannot uniquely match.
+				has_true_variant = True
+			else:
+				for sub_candidates, _ in sub_results:
+					candidates.extend(sub_candidates)
 		return candidates, has_true_variant
 
 	@staticmethod
@@ -524,6 +556,29 @@ class MCPClient:
 			return Draft202012Validator(schema).is_valid(value)
 		except Exception:
 			return False
+
+	@classmethod
+	def _contains_never(cls, annotation: Any) -> bool:
+		if annotation is Never:
+			return True
+		return any(cls._contains_never(arg) for arg in get_args(annotation))
+
+	@classmethod
+	def _matches_schema_variant(cls, value: Any, variant: dict[str, Any]) -> bool:
+		check_value = value.model_dump(exclude_unset=True) if isinstance(value, BaseModel) else value
+		if check_value is None and cls._schema_allows_null(variant):
+			return True
+		return cls._is_valid_against_schema(check_value, variant)
+
+	@classmethod
+	def _make_oneof_true_exclusion_type(cls, excluded_variants: list[dict[str, Any]]) -> Any:
+		def _reject_excluded_variants(value: Any) -> Any:
+			for variant in excluded_variants:
+				if cls._matches_schema_variant(value, variant):
+					raise ValueError('Value matches multiple variants of oneOf schema with true branch')
+			return value
+
+		return Annotated[Any, BeforeValidator(_reject_excluded_variants)]
 
 	@classmethod
 	def _resolve_object_schema(
@@ -556,6 +611,8 @@ class MCPClient:
 				return valid_candidates[0]
 			if valid_candidates:
 				candidates = valid_candidates
+			elif has_true_variant:
+				return None
 		matching = [
 			c
 			for c in candidates
@@ -579,18 +636,30 @@ class MCPClient:
 		json_type = schema.get('type')
 		if json_type == 'array' or (isinstance(json_type, list) and 'array' in json_type) or 'items' in schema:
 			return schema
-		for key in ('anyOf', 'oneOf'):
-			variants = schema.get(key)
-			if isinstance(variants, list):
-				for variant in variants:
-					if isinstance(variant, dict):
-						resolved = cls._resolve_array_schema(variant)
-						if resolved is not None and (
-							resolved.get('type') == 'array'
-							or (isinstance(resolved.get('type'), list) and 'array' in resolved['type'])
-							or 'items' in resolved
-						):
-							return resolved
+		any_of = schema.get('anyOf')
+		if isinstance(any_of, list):
+			for variant in any_of:
+				if isinstance(variant, dict):
+					resolved = cls._resolve_array_schema(variant)
+					if resolved is not None and (
+						resolved.get('type') == 'array'
+						or (isinstance(resolved.get('type'), list) and 'array' in resolved['type'])
+						or 'items' in resolved
+					):
+						return resolved
+		one_of = schema.get('oneOf')
+		if isinstance(one_of, list):
+			if any(v is True for v in one_of):
+				return None
+			for variant in one_of:
+				if isinstance(variant, dict):
+					resolved = cls._resolve_array_schema(variant)
+					if resolved is not None and (
+						resolved.get('type') == 'array'
+						or (isinstance(resolved.get('type'), list) and 'array' in resolved['type'])
+						or 'items' in resolved
+					):
+						return resolved
 		return schema
 
 	@classmethod
@@ -684,27 +753,63 @@ class MCPClient:
 		Returns:
 			Python type corresponding to the schema
 		"""
-		if not isinstance(schema, dict):
+		if schema is True:
 			return Any
+		if schema is False:
+			return Never
+		if not isinstance(schema, dict):
+			raise ValueError(f'Unsupported JSON schema: {schema!r}')
 
 		if 'type' not in schema and 'enum' not in schema:
-			for union_key in ('anyOf', 'oneOf'):
-				variants = schema.get(union_key)
-				if isinstance(variants, list):
-					if any(v is True for v in variants):
+			any_of = schema.get('anyOf')
+			if isinstance(any_of, list):
+				if any(v is True for v in any_of):
+					return Any
+				members = []
+				for idx, variant in enumerate(any_of):
+					if isinstance(variant, dict):
+						member = self._json_schema_to_python_type(variant, f'{model_name}_{idx}')
+						if member is not Never:
+							members.append(member)
+				if not members:
+					return Never
+				if any(member is Any for member in members):
+					return Any
+				if bool(schema.get('nullable', False)) and type(None) not in members:
+					members.append(type(None))
+				resolved = members[0]
+				for member in members[1:]:
+					resolved = resolved | member
+				return resolved
+
+			one_of = schema.get('oneOf')
+			if isinstance(one_of, list):
+				true_count = sum(1 for v in one_of if v is True)
+				if true_count > 1:
+					return Never
+				evaluated_variants: list[tuple[dict[str, Any], Any]] = []
+				for idx, variant in enumerate(one_of):
+					if isinstance(variant, dict):
+						member = self._json_schema_to_python_type(variant, f'{model_name}_{idx}')
+						if member is not Never:
+							evaluated_variants.append((variant, member))
+				unconstrained_count = true_count + sum(1 for _, member in evaluated_variants if member is Any)
+				if unconstrained_count > 1:
+					return Never
+				if unconstrained_count == 1:
+					excluded_variants = [variant for variant, member in evaluated_variants if member is not Any]
+					if not excluded_variants:
 						return Any
-					dict_variants = [v for v in variants if isinstance(v, dict)]
-					if dict_variants:
-						members = [
-							self._json_schema_to_python_type(variant, f'{model_name}_{idx}')
-							for idx, variant in enumerate(dict_variants)
-						]
-						if bool(schema.get('nullable', False)) and type(None) not in members:
-							members.append(type(None))
-						resolved = members[0]
-						for member in members[1:]:
-							resolved = resolved | member
-						return resolved
+					return self._make_oneof_true_exclusion_type(excluded_variants)
+				members = [member for _, member in evaluated_variants]
+				if not members:
+					return Never
+				if bool(schema.get('nullable', False)) and type(None) not in members:
+					members.append(type(None))
+				resolved = members[0]
+				for member in members[1:]:
+					resolved = resolved | member
+				return resolved
 
 		default_type = (
 			'object'
@@ -731,10 +836,18 @@ class MCPClient:
 			non_null = [t for t in json_type if t != 'null']
 			is_nullable = 'null' in json_type or bool(schema.get('nullable', False))
 			if not non_null:
-				return type(None)
-			members = [self._json_schema_to_python_type({**schema, 'type': t, 'nullable': False}, model_name) for t in non_null]
+				return type(None) if is_nullable else Never
+			members = []
+			for t in non_null:
+				member = self._json_schema_to_python_type({**schema, 'type': t, 'nullable': False}, model_name)
+				if member is not Never:
+					members.append(member)
 			if is_nullable:
 				members.append(type(None))
+			if not members:
+				return Never
+			if any(member is Any for member in members):
+				return Any
 			resolved = members[0]
 			for member in members[1:]:
 				resolved = resolved | member
@@ -757,6 +870,8 @@ class MCPClient:
 				for prop_name, prop_schema in properties.items():
 					# Recursively process nested properties
 					prop_type = self._json_schema_to_python_type(prop_schema, f'{model_name}_{prop_name}')
+					if self._contains_never(prop_type):
+						return Never
 
 					# Determine if field is required and handle defaults
 					if prop_name in required_fields:
