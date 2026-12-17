@@ -373,3 +373,5 @@ async def test_truncated_summary_keeps_the_history_and_is_tried_again(tmp_path):
 	assert 'The first record contains' not in repr(agent_requests[3])
 	assert 'ran step1' in repr(agent_requests[3])
 	assert 'ran step1' in summarizer_requests[1][0].parts[0].content
+	# the rejected summary's tokens still count toward usage
+	assert result.usage == {'input': 10907, 'output': 12009, 'cache_read': 0, 'cache_write': 0, 'requests': 8}
