@@ -28,4 +28,11 @@ async def test_exec_reply_does_not_drop_output_when_cell_finishes_mid_read(monke
 
 	result = await server._exec_reply('pass', 0)
 	text = ''.join(block.text for block in result.content)
-	assert 'FINAL RESULT' in text or server._running
+	assert server._running, 'cell finishing mid-read must stay tracked for the next poll'
+
+	# A follow-up poll must deliver the buffered final output and then retire the cell.
+	monkeypatch.setattr(m._Cell, 'new_output', original_new_output)
+	followup = await server._exec_reply('', 0)
+	followup_text = ''.join(block.text for block in followup.content)
+	assert 'FINAL RESULT' in text or 'FINAL RESULT' in followup_text
+	assert not server._running
