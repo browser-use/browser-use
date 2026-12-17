@@ -387,7 +387,9 @@ class Agent:
 			# ChatOpenAI(base_url=...) to DeepSeek, OpenRouter, xAI: the price is the provider's at that URL, not OpenAI's
 			with contextlib.suppress(Exception):  # a backend genai-prices does not know: no price, cost_usd None
 				system = calc_price(RequestUsage(), model_ref=self._model_name, provider_api_url=base_url).provider.id
-		self._model_ref = f'{system}:{self._model_name}' if system and ':' not in self._model_name else self._model_name
+		# Always keep provider-first: usage_and_cost splits on the first colon, and model names
+		# themselves can contain colons (Bedrock '...-v1:0', OpenAI 'ft:...', OpenRouter ':thinking').
+		self._model_ref = f'{system}:{self._model_name}' if system else self._model_name
 		self._gateway = gateway_llm(model)  # any form: ChatBrowserUse, ChatOpenAI(base_url=gateway), pydantic_model()
 		if self._gateway:  # cost is only what the gateway charged (charge_usd), never a retail estimate
 			self._model_ref = f'browser-use:{self._model_name}'
