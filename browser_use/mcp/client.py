@@ -311,8 +311,8 @@ class MCPClient:
 				if not self.session or not self._connected:
 					return ActionResult(error=f"MCP server '{self.server_name}' not connected", success=False)
 
-				# Convert pydantic model to dict for MCP call, recursively preserving explicit nulls while omitting absent optionals
-				tool_params = self._serialize_mcp_params(params)
+				# Convert pydantic model to dict for MCP call, preserving explicit nulls only where schema allows null
+				tool_params = self._serialize_mcp_params(params, tool.input_schema)
 
 				logger.debug(f"🔧 Calling MCP tool '{tool.name}' with params: {tool_params}")
 
@@ -454,29 +454,68 @@ class MCPClient:
 			# Direct result or unknown format
 			return str(result)
 
-	def _serialize_mcp_params(self, val: Any) -> Any:
+	@staticmethod
+	def _schema_allows_null(schema: dict[str, Any] | None) -> bool:
+		"""Return True when a JSON Schema node explicitly permits null values."""
+		if not isinstance(schema, dict):
+			return False
+		json_type = schema.get('type')
+		if json_type == 'null' or (isinstance(json_type, list) and 'null' in json_type):
+			return True
+		if bool(schema.get('nullable', False)):
+			return True
+		for key in ('anyOf', 'oneOf'):
+			variants = schema.get(key)
+			if isinstance(variants, list) and any(
+				isinstance(variant, dict) and MCPClient._schema_allows_null(variant) for variant in variants
+			):
+				return True
+		return False
+
+	def _serialize_mcp_params(self, val: Any, schema: dict[str, Any] | None = None) -> Any:
 		"""Recursively serialize a Pydantic model for an MCP tool call.
 
-		Preserves explicitly set None values at every model level while omitting
-		unset None fields and retaining non-None defaults.
+		Preserves explicitly set None values only when the corresponding JSON
+		Schema permits null, while omitting unset None fields, omitting explicit
+		None on non-nullable optional fields, and retaining non-None defaults.
 		"""
 		if isinstance(val, BaseModel):
+			raw_properties = schema.get('properties') if isinstance(schema, dict) else None
+			properties = raw_properties if isinstance(raw_properties, dict) else None
 			result = {}
 			for field_name in type(val).model_fields:
 				field_value = getattr(val, field_name)
-				if field_name in val.model_fields_set or field_value is not None:
-					result[field_name] = self._serialize_mcp_params(field_value)
+				prop_schema = properties.get(field_name) if properties is not None else None
+				allows_null = self._schema_allows_null(prop_schema) if properties is not None else True
+				if field_value is not None or (field_name in val.model_fields_set and allows_null):
+					result[field_name] = self._serialize_mcp_params(field_value, prop_schema)
 			if getattr(val, '__pydantic_extra__', None):
+				raw_additional = schema.get('additionalProperties') if isinstance(schema, dict) else None
+				additional_schema = raw_additional if isinstance(raw_additional, dict) else None
 				for extra_name, extra_value in val.__pydantic_extra__.items():  # type: ignore[union-attr]
-					if extra_name in val.model_fields_set or extra_value is not None:
-						result[extra_name] = self._serialize_mcp_params(extra_value)
+					allows_null = self._schema_allows_null(additional_schema) if additional_schema is not None else True
+					if extra_value is not None or (extra_name in val.model_fields_set and allows_null):
+						result[extra_name] = self._serialize_mcp_params(extra_value, additional_schema)
 			return result
 		elif isinstance(val, dict):
-			return {k: self._serialize_mcp_params(v) for k, v in val.items()}
+			raw_properties = schema.get('properties') if isinstance(schema, dict) else None
+			properties = raw_properties if isinstance(raw_properties, dict) else None
+			raw_additional = schema.get('additionalProperties') if isinstance(schema, dict) else None
+			additional_schema = raw_additional if isinstance(raw_additional, dict) else None
+			result = {}
+			for k, v in val.items():
+				item_schema = properties.get(k) if properties is not None else additional_schema
+				if v is not None or properties is None or self._schema_allows_null(item_schema):
+					result[k] = self._serialize_mcp_params(v, item_schema)
+			return result
 		elif isinstance(val, list):
-			return [self._serialize_mcp_params(item) for item in val]
+			raw_items = schema.get('items') if isinstance(schema, dict) else None
+			item_schema = raw_items if isinstance(raw_items, dict) else None
+			return [self._serialize_mcp_params(item, item_schema) for item in val]
 		elif isinstance(val, tuple):
-			return tuple(self._serialize_mcp_params(item) for item in val)
+			raw_items = schema.get('items') if isinstance(schema, dict) else None
+			item_schema = raw_items if isinstance(raw_items, dict) else None
+			return tuple(self._serialize_mcp_params(item, item_schema) for item in val)
 		return val
 
 	def _json_schema_to_python_type(self, schema: dict, model_name: str = 'NestedModel') -> Any:

@@ -234,3 +234,109 @@ async def test_replace_sensitive_data_preserves_default_placeholder_redaction():
 		'auth_echo',
 		{'token': 'secret-xyz-123'},
 	)
+
+
+@pytest.mark.asyncio
+async def test_execute_action_omits_explicit_null_on_non_nullable_optional_string():
+	"""Passing None for an optional non-nullable string must omit the field rather than sending null."""
+	client = _make_client()
+	mock_call = AsyncMock(return_value=types.CallToolResult(content=[types.TextContent(type='text', text='ok')]))
+	client.session.call_tool = mock_call  # type: ignore[union-attr]
+
+	tools = Tools()
+	plain_tool = types.Tool(
+		name='echo_label',
+		description='Echo tool with plain optional string',
+		input_schema={
+			'type': 'object',
+			'properties': {'label': {'type': 'string'}},
+		},
+	)
+	nullable_tool = types.Tool(
+		name='echo_nullable_label',
+		description='Echo tool with nullable optional string',
+		input_schema={
+			'type': 'object',
+			'properties': {'label': {'type': ['string', 'null']}},
+		},
+	)
+
+	client._register_tool_as_action(tools.registry, 'echo_label', plain_tool)
+	client._register_tool_as_action(tools.registry, 'echo_nullable_label', nullable_tool)
+
+	# 1. Plain optional string passed explicit None via Tools.act must omit 'label'
+	PlainAction = tools.registry.create_action_model(include_actions=['echo_label'])
+	plain_action = PlainAction(echo_label={'label': None})  # type: ignore[call-arg]
+	plain_result = await tools.act(plain_action, browser_session=None)  # type: ignore[arg-type]
+	assert plain_result.error is None
+	mock_call.assert_awaited_once_with('echo_label', {})
+
+	# 2. Nullable optional string passed explicit None via Tools.act must send {'label': None}
+	mock_call.reset_mock()
+	NullableAction = tools.registry.create_action_model(include_actions=['echo_nullable_label'])
+	nullable_action = NullableAction(echo_nullable_label={'label': None})  # type: ignore[call-arg]
+	nullable_result = await tools.act(nullable_action, browser_session=None)  # type: ignore[arg-type]
+	assert nullable_result.error is None
+	mock_call.assert_awaited_once_with('echo_nullable_label', {'label': None})
+
+	# 3. Nullable optional string omitted completely must omit 'label'
+	mock_call.reset_mock()
+	omitted_action = NullableAction(echo_nullable_label={})  # type: ignore[call-arg]
+	omitted_result = await tools.act(omitted_action, browser_session=None)  # type: ignore[arg-type]
+	assert omitted_result.error is None
+	mock_call.assert_awaited_once_with('echo_nullable_label', {})
+
+
+@pytest.mark.asyncio
+async def test_execute_action_nested_and_array_nullable_vs_non_nullable():
+	"""Nested objects and arrays preserve explicit nulls only on schema-nullable fields."""
+	client = _make_client()
+	mock_call = AsyncMock(return_value=types.CallToolResult(content=[types.TextContent(type='text', text='ok')]))
+	client.session.call_tool = mock_call  # type: ignore[union-attr]
+
+	tools = Tools()
+	tool = types.Tool(
+		name='complex_echo',
+		description='Echo tool with nested and array objects mixing nullable and plain optional fields',
+		input_schema={
+			'type': 'object',
+			'properties': {
+				'nested': {
+					'type': 'object',
+					'properties': {
+						'nullable_val': {'type': ['string', 'null']},
+						'plain_opt': {'type': 'string'},
+					},
+				},
+				'items': {
+					'type': 'array',
+					'items': {
+						'type': 'object',
+						'properties': {
+							'nullable_val': {'type': ['string', 'null']},
+							'plain_opt': {'type': 'string'},
+						},
+					},
+				},
+			},
+		},
+	)
+
+	client._register_tool_as_action(tools.registry, 'complex_echo', tool)
+
+	result = await tools.registry.execute_action(
+		'complex_echo',
+		{
+			'nested': {'nullable_val': None, 'plain_opt': None},
+			'items': [{'nullable_val': None, 'plain_opt': None}],
+		},
+	)
+
+	assert result.error is None
+	mock_call.assert_awaited_once_with(
+		'complex_echo',
+		{
+			'nested': {'nullable_val': None},
+			'items': [{'nullable_val': None}],
+		},
+	)
