@@ -240,6 +240,11 @@ def test_host_glob_patterns_do_not_cross_domain_label_boundaries():
 	assert ok('https://sub1.example.com/', ['https://sub*.example.com'])
 	assert not ok('https://sub1.evil.example.com/', ['https://sub*.example.com'])
 	assert ok('https://sub.good.com/', ['*.good.com*']) and not ok('https://sub.good.com.evil.com/', ['*.good.com*'])
+	# '?'-wildcards inside *.domain suffixes remain active while *. still spans subdomains
+	assert ok('https://foo.example.com/', ['https://*.exa?ple.com'])
+	assert ok('https://a.b.example.com/', ['https://*.exa?ple.com'])
+	assert not ok('https://example.com/', ['https://*.exa?ple.com'])
+	assert not ok('https://foo.example.com.evil.com/', ['https://*.exa?ple.com'])
 	# Bare/scheme wildcard '*' still matches all non-file web URLs
 	assert ok('https://any.example.com/', ['*']) and ok('https://any.example.com/', ['https://*'])
 

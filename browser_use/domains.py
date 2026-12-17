@@ -139,7 +139,12 @@ def _host_matches(host: str, pattern: str) -> bool:
 	if pattern.strip('*') == '':
 		return True
 	if pattern.startswith('*.') and '*' not in pattern[2:]:
-		return host.endswith(f'.{canonical_host(pattern[2:])}')
+		suffix_labels = _glob(pattern[2:]).split('.')
+		host_labels = host.split('.')
+		return len(host_labels) > len(suffix_labels) and all(
+			fnmatchcase(host_label, pattern_label)
+			for host_label, pattern_label in zip(host_labels[-len(suffix_labels) :], suffix_labels)
+		)
 	host_labels = host.split('.')
 	pattern_labels = _glob(pattern).split('.')
 	return len(host_labels) == len(pattern_labels) and all(
