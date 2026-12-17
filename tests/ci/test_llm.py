@@ -1020,6 +1020,8 @@ def test_model_strings_keep_colons_in_the_model_name(monkeypatch):
 	assert model_ref('ollama/llama3.1:8b') == 'ollama:llama3.1:8b'
 	assert model_ref('openrouter/meta-llama/llama-3.1-8b-instruct:free') == ('openrouter:meta-llama/llama-3.1-8b-instruct:free')
 	assert model_ref('ollama:llama3.1:8b') == 'ollama:llama3.1:8b'
+	assert model_ref('openrouter:meta-llama/llama-3.1-8b-instruct:free') == ('openrouter:meta-llama/llama-3.1-8b-instruct:free')
+	assert model_ref('gateway/openai:gpt-5') == 'gateway/openai:gpt-5'
 	ollama, _ = resolve_model('ollama/llama3.1:8b')
 	assert ollama.model_name == 'llama3.1:8b'
 	router, _ = resolve_model('openrouter/meta-llama/llama-3.1-8b-instruct:free')
