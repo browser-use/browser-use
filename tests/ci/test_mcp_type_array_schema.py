@@ -855,3 +855,135 @@ async def test_oneof_exclusivity_with_true_variant_and_nullability():
 	expected_none = {'val_not_str': None, 'val_not_null': 42}
 	mock_call.assert_awaited_once_with('oneof_echo', expected_none)
 	jsonschema.validate(instance=expected_none, schema=tool.input_schema, cls=jsonschema.Draft202012Validator)
+
+
+@pytest.mark.asyncio
+async def test_oneof_non_true_exclusivity_array_resolution_allof_and_nullable_containers():
+	"""Non-True oneOf exclusivity, nested/multi-array resolution, allOf, and nullable object/array schemas."""
+	client = _make_client()
+	mock_call = AsyncMock(return_value=types.CallToolResult(content=[types.TextContent(type='text', text='ok')]))
+	client.session.call_tool = mock_call  # type: ignore[union-attr]
+
+	# 1. Nested unconstrained anyOf([True, ...]) inside oneOf must not strip nulls via sibling array schema
+	nested_true_arr_oneof = {
+		'oneOf': [
+			{'anyOf': [True, {'type': 'string'}]},
+			{'type': 'array', 'items': {'type': 'object', 'properties': {'a': {'type': 'string'}}}},
+		]
+	}
+	assert client._serialize_mcp_params([{'a': None}], nested_true_arr_oneof) == [{'a': None}]
+	jsonschema.validate(instance=[{'a': None}], schema=nested_true_arr_oneof, cls=jsonschema.Draft202012Validator)
+
+	# 2. Multiple array variants in oneOf pick the matching candidate instead of blindly picking index 0
+	multi_arr_oneof = {
+		'oneOf': [
+			{'type': 'array', 'items': {'type': 'object', 'properties': {'a': {'type': 'string'}}, 'required': ['a']}},
+			{'type': 'array', 'items': {'type': 'object', 'properties': {'a': {'type': ['string', 'null']}}, 'required': ['a']}},
+		]
+	}
+	assert client._serialize_mcp_params([{'a': None}], multi_arr_oneof) == [{'a': None}]
+	jsonschema.validate(instance=[{'a': None}], schema=multi_arr_oneof, cls=jsonschema.Draft202012Validator)
+
+	# 3. anyOf with True and an array variant keeps non-matching array items intact
+	anyof_true_arr = {'anyOf': [True, {'type': 'array', 'items': {'type': 'object', 'properties': {'a': {'type': 'string'}}}}]}
+	assert client._serialize_mcp_params([{'a': None}], anyof_true_arr) == [{'a': None}]
+
+	# 4. allOf with False and top-level combinator with properties reject registration
+	assert client._json_schema_to_python_type({'allOf': [False, {'type': 'string'}]}) is Never
+	for idx, bad_schema in enumerate(
+		[
+			{'type': 'object', 'properties': {'a': {'type': 'string'}}, 'allOf': [False]},
+			{'type': 'object', 'properties': {'a': {'type': 'string'}}, 'oneOf': [True, True]},
+		]
+	):
+		bad_tools = Tools()
+		bad_tool = types.Tool(name=f'bad_top_{idx}', description='Bad top-level combinator', input_schema=bad_schema)
+		with pytest.raises(ValueError, match='unsatisfiable'):
+			client._register_tool_as_action(bad_tools.registry, f'bad_top_{idx}', bad_tool)
+
+	# 5. nullable: True on object and array schemas produces nullable Python types
+	assert client._json_schema_to_python_type({'type': 'object', 'nullable': True}) == (dict | None)
+	assert client._json_schema_to_python_type({'type': 'array', 'items': {'type': 'string'}, 'nullable': True}) == (
+		list[str] | None
+	)
+	nullable_obj_type = client._json_schema_to_python_type(
+		{'type': 'object', 'properties': {'a': {'type': 'string'}}, 'nullable': True},
+		'NullableObj',
+	)
+	assert type(None) in nullable_obj_type.__args__
+
+	# 6. Full tool registration + Tools.act() for non-True oneOf exclusivity, array-of-model oneOf, and allOf
+	tools = Tools()
+	tool = types.Tool(
+		name='advanced_schema_echo',
+		description='Echo tool for oneOf exclusivity, array oneOf, and allOf',
+		input_schema={
+			'type': 'object',
+			'properties': {
+				'nested_oneof': {'oneOf': [{'oneOf': [True, {'type': 'string'}]}, {'type': 'integer'}]},
+				'overlap_str': {'oneOf': [{'type': 'string'}, {'type': 'string', 'minLength': 3}]},
+				'arr_oneof': {
+					'oneOf': [
+						{
+							'type': 'array',
+							'items': {
+								'type': 'object',
+								'properties': {'a': {'type': 'string'}},
+								'required': ['a'],
+								'additionalProperties': False,
+							},
+						},
+						{
+							'type': 'array',
+							'items': {
+								'type': 'object',
+								'properties': {'b': {'type': 'integer'}},
+								'required': ['b'],
+								'additionalProperties': False,
+							},
+						},
+					]
+				},
+				'allof_obj': {
+					'allOf': [
+						{'type': 'object', 'properties': {'a': {'type': ['string', 'null']}, 'b': {'type': 'string'}}},
+						{'required': ['a']},
+					]
+				},
+			},
+			'required': ['nested_oneof', 'overlap_str', 'arr_oneof', 'allof_obj'],
+		},
+	)
+	client._register_tool_as_action(tools.registry, 'advanced_schema_echo', tool)
+	Action = tools.registry.create_action_model(include_actions=['advanced_schema_echo'])
+
+	valid_base = {
+		'nested_oneof': 12.5,
+		'overlap_str': 'hi',
+		'arr_oneof': [{'a': 'ok'}],
+		'allof_obj': {'a': None, 'b': None},
+	}
+
+	# Rejects 123 (matches both inner oneOf[True, str] and integer)
+	with pytest.raises(ValidationError):
+		Action(advanced_schema_echo={**valid_base, 'nested_oneof': 123})  # type: ignore[call-arg]
+
+	# Rejects 'abcd' (matches both string and minLength: 3)
+	with pytest.raises(ValidationError):
+		Action(advanced_schema_echo={**valid_base, 'overlap_str': 'abcd'})  # type: ignore[call-arg]
+
+	# Rejects missing required 'a' enforced by second allOf variant
+	with pytest.raises(ValidationError):
+		Action(advanced_schema_echo={**valid_base, 'allof_obj': {}})  # type: ignore[call-arg]
+
+	action_ok = Action(advanced_schema_echo=valid_base)  # type: ignore[call-arg]
+	res = await tools.act(action_ok, browser_session=None)  # type: ignore[arg-type]
+	assert res.error is None
+	expected = {
+		'nested_oneof': 12.5,
+		'overlap_str': 'hi',
+		'arr_oneof': [{'a': 'ok'}],
+		'allof_obj': {'a': None},
+	}
+	mock_call.assert_awaited_once_with('advanced_schema_echo', expected)
+	jsonschema.validate(instance=expected, schema=tool.input_schema, cls=jsonschema.Draft202012Validator)

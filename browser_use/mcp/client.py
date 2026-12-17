@@ -29,7 +29,7 @@ import weakref
 from typing import Annotated, Any, Literal, Never, get_args
 
 from jsonschema import Draft202012Validator
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, create_model
+from pydantic import AfterValidator, BaseModel, BeforeValidator, ConfigDict, Field, create_model
 
 from browser_use.agent.views import ActionResult
 from browser_use.telemetry import MCPClientTelemetryEvent, ProductTelemetry
@@ -263,10 +263,16 @@ class MCPClient:
 			raise ValueError(f"Unsupported unsatisfiable schema for tool '{tool.name}'")
 
 		if tool.input_schema:
-			if isinstance(tool.input_schema, dict) and not tool.input_schema.get('properties'):
-				top_type = self._json_schema_to_python_type(tool.input_schema, action_name)
-				if self._contains_never(top_type):
-					raise ValueError(f"Unsupported unsatisfiable schema for tool '{tool.name}'")
+			if isinstance(tool.input_schema, dict):
+				if not tool.input_schema.get('properties'):
+					top_type = self._json_schema_to_python_type(tool.input_schema, action_name)
+					if self._contains_never(top_type):
+						raise ValueError(f"Unsupported unsatisfiable schema for tool '{tool.name}'")
+				elif any(k in tool.input_schema for k in ('anyOf', 'oneOf', 'allOf')):
+					combinator_schema = {k: tool.input_schema[k] for k in ('anyOf', 'oneOf', 'allOf') if k in tool.input_schema}
+					combinator_type = self._json_schema_to_python_type(combinator_schema, action_name)
+					if self._contains_never(combinator_type):
+						raise ValueError(f"Unsupported unsatisfiable schema for tool '{tool.name}'")
 
 			# MCP tools use JSON Schema for parameters
 			properties = tool.input_schema.get('properties', {})
@@ -548,6 +554,13 @@ class MCPClient:
 			else:
 				for sub_candidates, _ in sub_results:
 					candidates.extend(sub_candidates)
+		all_of = schema.get('allOf')
+		if isinstance(all_of, list) and not any(v is False for v in all_of):
+			for variant in all_of:
+				if isinstance(variant, dict):
+					sub_candidates, sub_true = cls._collect_object_schemas(variant)
+					candidates.extend(sub_candidates)
+					has_true_variant = has_true_variant or sub_true
 		return candidates, has_true_variant
 
 	@staticmethod
@@ -570,6 +583,21 @@ class MCPClient:
 			return True
 		return cls._is_valid_against_schema(check_value, variant)
 
+	def _to_validation_value(self, value: Any) -> Any:
+		if isinstance(value, BaseModel):
+			return self._serialize_mcp_params(value)
+		if isinstance(value, list | tuple):
+			return [self._to_validation_value(item) for item in value]
+		if isinstance(value, dict):
+			return {k: self._to_validation_value(v) for k, v in value.items()}
+		return value
+
+	def _matches_serialized_variant(self, value: Any, variant: dict[str, Any]) -> bool:
+		check_value = self._to_validation_value(value)
+		if check_value is None and self._schema_allows_null(variant):
+			return True
+		return self._is_valid_against_schema(check_value, variant)
+
 	@classmethod
 	def _make_oneof_true_exclusion_type(cls, excluded_variants: list[dict[str, Any]]) -> Any:
 		def _reject_excluded_variants(value: Any) -> Any:
@@ -579,6 +607,34 @@ class MCPClient:
 			return value
 
 		return Annotated[Any, BeforeValidator(_reject_excluded_variants)]
+
+	def _make_oneof_exclusivity_type(
+		self, resolved_type: Any, variants: list[dict[str, Any]], allow_outer_null: bool = False
+	) -> Any:
+		if len(variants) <= 1:
+			return resolved_type
+
+		def _check_oneof_exclusivity(value: Any) -> Any:
+			if value is None and allow_outer_null:
+				return value
+			match_count = sum(1 for variant in variants if self._matches_serialized_variant(value, variant))
+			if match_count != 1:
+				raise ValueError(f'Value must match exactly one variant of oneOf schema (matched {match_count})')
+			return value
+
+		return Annotated[resolved_type, AfterValidator(_check_oneof_exclusivity)]
+
+	def _make_allof_validation_type(self, base_type: Any, all_of_variants: list[dict[str, Any]]) -> Any:
+		combined_schema = {'allOf': all_of_variants}
+
+		def _check_allof(value: Any) -> Any:
+			check_value = self._to_validation_value(value)
+			if not self._is_valid_against_schema(check_value, combined_schema):
+				raise ValueError('Value does not satisfy all variants of allOf schema')
+			return value
+
+		validator = BeforeValidator(_check_allof) if base_type is Any else AfterValidator(_check_allof)
+		return Annotated[base_type, validator]
 
 	@classmethod
 	def _resolve_object_schema(
@@ -629,38 +685,73 @@ class MCPClient:
 			return exact_prop_matches[0]
 		return pool[0]
 
-	@classmethod
-	def _resolve_array_schema(cls, schema: dict[str, Any] | None) -> dict[str, Any] | None:
-		if not isinstance(schema, dict):
-			return None
+	@staticmethod
+	def _is_array_schema(schema: dict[str, Any]) -> bool:
 		json_type = schema.get('type')
-		if json_type == 'array' or (isinstance(json_type, list) and 'array' in json_type) or 'items' in schema:
-			return schema
+		return json_type == 'array' or (isinstance(json_type, list) and 'array' in json_type) or 'items' in schema
+
+	@classmethod
+	def _collect_array_schemas(cls, schema: dict[str, Any]) -> tuple[list[dict[str, Any]], bool]:
+		if cls._is_array_schema(schema):
+			return [schema], False
+		candidates: list[dict[str, Any]] = []
+		has_true_variant = False
 		any_of = schema.get('anyOf')
 		if isinstance(any_of, list):
 			for variant in any_of:
-				if isinstance(variant, dict):
-					resolved = cls._resolve_array_schema(variant)
-					if resolved is not None and (
-						resolved.get('type') == 'array'
-						or (isinstance(resolved.get('type'), list) and 'array' in resolved['type'])
-						or 'items' in resolved
-					):
-						return resolved
+				if variant is True:
+					has_true_variant = True
+				elif isinstance(variant, dict):
+					sub_candidates, sub_true = cls._collect_array_schemas(variant)
+					candidates.extend(sub_candidates)
+					has_true_variant = has_true_variant or sub_true
 		one_of = schema.get('oneOf')
 		if isinstance(one_of, list):
-			if any(v is True for v in one_of):
-				return None
-			for variant in one_of:
+			true_count = sum(1 for v in one_of if v is True)
+			if true_count > 1:
+				return [], False
+			sub_results = [cls._collect_array_schemas(variant) for variant in one_of if isinstance(variant, dict)]
+			nested_true_count = true_count + sum(1 for _, sub_true in sub_results if sub_true)
+			if nested_true_count > 1:
+				return [], False
+			if nested_true_count == 1:
+				has_true_variant = True
+			else:
+				for sub_candidates, _ in sub_results:
+					candidates.extend(sub_candidates)
+		all_of = schema.get('allOf')
+		if isinstance(all_of, list) and not any(v is False for v in all_of):
+			for variant in all_of:
 				if isinstance(variant, dict):
-					resolved = cls._resolve_array_schema(variant)
-					if resolved is not None and (
-						resolved.get('type') == 'array'
-						or (isinstance(resolved.get('type'), list) and 'array' in resolved['type'])
-						or 'items' in resolved
-					):
-						return resolved
-		return schema
+					sub_candidates, sub_true = cls._collect_array_schemas(variant)
+					candidates.extend(sub_candidates)
+					has_true_variant = has_true_variant or sub_true
+		return candidates, has_true_variant
+
+	@classmethod
+	def _resolve_array_schema(cls, schema: dict[str, Any] | None, raw_list: list[Any] | None = None) -> dict[str, Any] | None:
+		if not isinstance(schema, dict):
+			return None
+		if cls._is_array_schema(schema):
+			return schema
+		candidates, has_true_variant = cls._collect_array_schemas(schema)
+		if has_true_variant and not candidates:
+			return None
+		if not candidates:
+			return schema
+		if len(candidates) == 1:
+			return (
+				None
+				if has_true_variant and raw_list is not None and not cls._is_valid_against_schema(raw_list, candidates[0])
+				else candidates[0]
+			)
+		if raw_list is not None:
+			valid_candidates = [c for c in candidates if cls._is_valid_against_schema(raw_list, c)]
+			if valid_candidates:
+				return valid_candidates[0]
+			if has_true_variant:
+				return None
+		return candidates[0]
 
 	@classmethod
 	def _resolve_key_schema(
@@ -732,12 +823,14 @@ class MCPClient:
 					result[k] = self._serialize_mcp_params(v, item_schema)
 			return result
 		elif isinstance(val, list):
-			effective_schema = self._resolve_array_schema(schema)
+			raw_list = [item.model_dump(exclude_unset=True) if isinstance(item, BaseModel) else item for item in val]
+			effective_schema = self._resolve_array_schema(schema, raw_list)
 			raw_items = effective_schema.get('items') if isinstance(effective_schema, dict) else None
 			item_schema = raw_items if isinstance(raw_items, dict) else None
 			return [self._serialize_mcp_params(item, item_schema) for item in val]
 		elif isinstance(val, tuple):
-			effective_schema = self._resolve_array_schema(schema)
+			raw_list = [item.model_dump(exclude_unset=True) if isinstance(item, BaseModel) else item for item in val]
+			effective_schema = self._resolve_array_schema(schema, raw_list)
 			raw_items = effective_schema.get('items') if isinstance(effective_schema, dict) else None
 			item_schema = raw_items if isinstance(raw_items, dict) else None
 			return tuple(self._serialize_mcp_params(item, item_schema) for item in val)
@@ -804,12 +897,44 @@ class MCPClient:
 				members = [member for _, member in evaluated_variants]
 				if not members:
 					return Never
-				if bool(schema.get('nullable', False)) and type(None) not in members:
+				allow_outer_null = bool(schema.get('nullable', False))
+				if allow_outer_null and type(None) not in members:
 					members.append(type(None))
 				resolved = members[0]
 				for member in members[1:]:
 					resolved = resolved | member
-				return resolved
+				return self._make_oneof_exclusivity_type(
+					resolved,
+					[variant for variant, _ in evaluated_variants],
+					allow_outer_null=allow_outer_null,
+				)
+
+			all_of = schema.get('allOf')
+			if isinstance(all_of, list):
+				if not all_of:
+					return Any
+				if any(v is False for v in all_of):
+					return Never
+				dict_variants = [v for v in all_of if isinstance(v, dict)]
+				structural_keys = ('type', 'enum', 'properties', 'additionalProperties', 'items', 'anyOf', 'oneOf', 'allOf')
+				structural_members = []
+				for idx, variant in enumerate(dict_variants):
+					if any(k in variant for k in structural_keys):
+						member = self._json_schema_to_python_type(variant, f'{model_name}_{idx}')
+						if self._contains_never(member):
+							return Never
+						if member is not Any:
+							structural_members.append(member)
+				if len(structural_members) == 1 and len(dict_variants) == 1:
+					resolved = structural_members[0]
+					if bool(schema.get('nullable', False)) and resolved is not type(None):
+						return resolved | None
+					return resolved
+				base_type = structural_members[0] if len(structural_members) == 1 else Any
+				validated_type = self._make_allof_validation_type(base_type, dict_variants)
+				if bool(schema.get('nullable', False)):
+					return validated_type | None
+				return validated_type
 
 		default_type = (
 			'object'
@@ -904,15 +1029,15 @@ class MCPClient:
 					# Create and return nested pydantic model
 					nested_model = create_model(model_name, __base__=ConfiguredBaseModel, **nested_fields)
 					_MODEL_SCHEMAS[nested_model] = schema
-					return nested_model
+					return nested_model | None if schema.get('nullable', False) else nested_model
 				except Exception as e:
 					logger.error(f'Failed to create nested model {model_name}: {e}')
 					logger.debug(f'Fields: {nested_fields}')
 					# Fallback to basic dict if model creation fails
-					return dict
+					return dict | None if schema.get('nullable', False) else dict
 			else:
 				# Object without properties - just return dict
-				return dict
+				return dict | None if schema.get('nullable', False) else dict
 
 		# Handle arrays with specific item types
 		if json_type == 'array':
@@ -920,10 +1045,11 @@ class MCPClient:
 				# Get the item type recursively
 				item_type = self._json_schema_to_python_type(schema['items'], f'{model_name}_item')
 				# Return properly typed list
-				return list[item_type]
+				array_type: Any = list[item_type]
 			else:
 				# Array without item type specification
-				return list
+				array_type = list
+			return array_type | None if schema.get('nullable', False) else array_type
 
 		# Get base type for non-object types
 		base_type = type_mapping.get(json_type, str)
