@@ -987,3 +987,95 @@ async def test_oneof_non_true_exclusivity_array_resolution_allof_and_nullable_co
 	}
 	mock_call.assert_awaited_once_with('advanced_schema_echo', expected)
 	jsonschema.validate(instance=expected, schema=tool.input_schema, cls=jsonschema.Draft202012Validator)
+
+
+@pytest.mark.asyncio
+async def test_root_combinators_nested_nullable_and_allof_with_sibling_type():
+	"""Multi-combinator root checks, root combinator validation, nested nullable: True, and allOf + type work end-to-end."""
+	client = _make_client()
+	mock_call = AsyncMock(return_value=types.CallToolResult(content=[types.TextContent(type='text', text='ok')]))
+	client.session.call_tool = mock_call  # type: ignore[union-attr]
+
+	# 1. Contradictory multi-combinator schemas (anyOf before allOf: [False]) resolve to Never and reject registration
+	assert client._json_schema_to_python_type({'anyOf': [{'type': 'string'}], 'allOf': [False]}) is Never
+	contradictory_root = types.Tool(
+		name='contradictory_root',
+		description='Contradictory root combinators',
+		input_schema={
+			'type': 'object',
+			'properties': {'a': {'type': 'string'}},
+			'anyOf': [{'required': ['a']}],
+			'allOf': [False],
+		},
+	)
+	with pytest.raises(ValueError, match='unsatisfiable'):
+		client._register_tool_as_action(Tools().registry, 'contradictory_root', contradictory_root)
+
+	# 2. Root allOf enforces required fields, nested nullable: True validates, and allOf + sibling type enforces constraints
+	tools = Tools()
+	tool = types.Tool(
+		name='root_combo_echo',
+		description='Echo tool testing root combinators, nested nullable: True, and allOf + type',
+		input_schema={
+			'type': 'object',
+			'properties': {
+				'a': {'type': 'string'},
+				'nested_nullable_oneof': {
+					'oneOf': [
+						{'type': 'object', 'properties': {'x': {'type': 'string', 'nullable': True}}, 'required': ['x']},
+						{'type': 'integer'},
+					]
+				},
+				'true_vs_nullable_obj': {
+					'oneOf': [
+						True,
+						{'type': 'object', 'properties': {'x': {'type': 'string', 'nullable': True}}, 'required': ['x']},
+					]
+				},
+				'allof_single_min': {'allOf': [{'type': 'string', 'minLength': 3}]},
+				'type_plus_allof': {'type': 'string', 'allOf': [{'minLength': 3}]},
+			},
+			'allOf': [{'required': ['a']}],
+		},
+	)
+	client._register_tool_as_action(tools.registry, 'root_combo_echo', tool)
+	Action = tools.registry.create_action_model(include_actions=['root_combo_echo'])
+
+	# Root allOf rejects missing/non-nullable-null 'a'
+	with pytest.raises(ValidationError):
+		Action(root_combo_echo={})  # type: ignore[call-arg]
+	with pytest.raises(ValidationError):
+		Action(root_combo_echo={'a': None})  # type: ignore[call-arg]
+
+	# Nested nullable: True inside oneOf[True, obj] rejects {'x': None} because it matches both True and obj
+	with pytest.raises(ValidationError):
+		Action(root_combo_echo={'a': 'ok', 'true_vs_nullable_obj': {'x': None}})  # type: ignore[call-arg]
+
+	# Single-variant allOf and type+allOf enforce minLength: 3
+	with pytest.raises(ValidationError):
+		Action(root_combo_echo={'a': 'ok', 'allof_single_min': 'ab'})  # type: ignore[call-arg]
+	with pytest.raises(ValidationError):
+		Action(root_combo_echo={'a': 'ok', 'type_plus_allof': 'ab'})  # type: ignore[call-arg]
+
+	# Nested nullable: True inside non-True oneOf accepts {'x': None}
+	action_ok = Action(
+		root_combo_echo={  # type: ignore[call-arg]
+			'a': 'ok',
+			'nested_nullable_oneof': {'x': None},
+			'true_vs_nullable_obj': {'x': 123},
+			'allof_single_min': 'abc',
+			'type_plus_allof': 'xyz',
+		}
+	)
+	res = await tools.act(action_ok, browser_session=None)  # type: ignore[arg-type]
+	assert res.error is None
+	expected = {
+		'a': 'ok',
+		'nested_nullable_oneof': {'x': None},
+		'true_vs_nullable_obj': {'x': 123},
+		'allof_single_min': 'abc',
+		'type_plus_allof': 'xyz',
+	}
+	mock_call.assert_awaited_once_with('root_combo_echo', expected)
+	normalized_schema = client._normalize_nullable_schema(tool.input_schema)
+	jsonschema.validate(instance=expected, schema=normalized_schema, cls=jsonschema.Draft202012Validator)

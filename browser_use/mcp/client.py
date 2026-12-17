@@ -29,7 +29,7 @@ import weakref
 from typing import Annotated, Any, Literal, Never, get_args
 
 from jsonschema import Draft202012Validator
-from pydantic import AfterValidator, BaseModel, BeforeValidator, ConfigDict, Field, create_model
+from pydantic import AfterValidator, BaseModel, BeforeValidator, ConfigDict, Field, create_model, model_validator
 
 from browser_use.agent.views import ActionResult
 from browser_use.telemetry import MCPClientTelemetryEvent, ProductTelemetry
@@ -268,11 +268,14 @@ class MCPClient:
 					top_type = self._json_schema_to_python_type(tool.input_schema, action_name)
 					if self._contains_never(top_type):
 						raise ValueError(f"Unsupported unsatisfiable schema for tool '{tool.name}'")
-				elif any(k in tool.input_schema for k in ('anyOf', 'oneOf', 'allOf')):
-					combinator_schema = {k: tool.input_schema[k] for k in ('anyOf', 'oneOf', 'allOf') if k in tool.input_schema}
-					combinator_type = self._json_schema_to_python_type(combinator_schema, action_name)
-					if self._contains_never(combinator_type):
-						raise ValueError(f"Unsupported unsatisfiable schema for tool '{tool.name}'")
+				else:
+					for combinator_key in ('anyOf', 'oneOf', 'allOf'):
+						if combinator_key in tool.input_schema:
+							combinator_type = self._json_schema_to_python_type(
+								{combinator_key: tool.input_schema[combinator_key]}, action_name
+							)
+							if self._contains_never(combinator_type):
+								raise ValueError(f"Unsupported unsatisfiable schema for tool '{tool.name}'")
 
 			# MCP tools use JSON Schema for parameters
 			properties = tool.input_schema.get('properties', {})
@@ -308,10 +311,21 @@ class MCPClient:
 			extra_mode: Literal['allow', 'forbid'] = (
 				'allow' if (raw_additional is True or isinstance(raw_additional, dict)) else 'forbid'
 			)
+			root_schema = tool.input_schema if isinstance(tool.input_schema, dict) else None
+			has_root_combinators = root_schema is not None and any(k in root_schema for k in ('anyOf', 'oneOf', 'allOf'))
+			client_ref = self
 
 			# Create a BaseModel class with proper configuration
 			class ConfiguredBaseModel(BaseModel):
 				model_config = ConfigDict(extra=extra_mode, validate_by_name=True, validate_by_alias=True)
+
+				@model_validator(mode='after')
+				def _validate_root_combinators(self) -> 'ConfiguredBaseModel':
+					if has_root_combinators and root_schema is not None:
+						payload = client_ref._serialize_mcp_params(self, root_schema)
+						if not client_ref._is_valid_against_schema(payload, root_schema):
+							raise ValueError(f"Parameters do not satisfy root schema constraints for tool '{tool.name}'")
+					return self
 
 			param_model = create_model(f'{action_name}_Params', __base__=ConfiguredBaseModel, **param_fields)
 		else:
@@ -563,10 +577,49 @@ class MCPClient:
 					has_true_variant = has_true_variant or sub_true
 		return candidates, has_true_variant
 
-	@staticmethod
-	def _is_valid_against_schema(value: Any, schema: dict[str, Any]) -> bool:
+	@classmethod
+	def _normalize_nullable_schema(cls, schema: Any) -> Any:
+		if not isinstance(schema, dict):
+			return schema
+		normalized: dict[str, Any] = {}
+		for key, val in schema.items():
+			if key == 'nullable':
+				continue
+			if key == 'properties' and isinstance(val, dict):
+				normalized[key] = {k: cls._normalize_nullable_schema(v) for k, v in val.items()}
+			elif key in ('additionalProperties', 'items') and isinstance(val, dict):
+				normalized[key] = cls._normalize_nullable_schema(val)
+			elif key in ('anyOf', 'oneOf', 'allOf') and isinstance(val, list):
+				normalized[key] = [cls._normalize_nullable_schema(v) for v in val]
+			elif key in ('$defs', 'definitions') and isinstance(val, dict):
+				normalized[key] = {k: cls._normalize_nullable_schema(v) for k, v in val.items()}
+			else:
+				normalized[key] = val
+
+		if bool(schema.get('nullable', False)):
+			if 'const' in normalized and normalized['const'] is not None:
+				return {'anyOf': [normalized, {'type': 'null'}]}
+			handled = False
+			if 'type' in normalized:
+				json_type = normalized['type']
+				if isinstance(json_type, str) and json_type != 'null':
+					normalized['type'] = [json_type, 'null']
+				elif isinstance(json_type, list) and 'null' not in json_type:
+					normalized['type'] = [*json_type, 'null']
+				handled = True
+			if 'enum' in normalized and isinstance(normalized['enum'], list):
+				if None not in normalized['enum']:
+					normalized['enum'] = [*normalized['enum'], None]
+				handled = True
+			if not handled:
+				return {'anyOf': [normalized, {'type': 'null'}]}
+		return normalized
+
+	@classmethod
+	def _is_valid_against_schema(cls, value: Any, schema: dict[str, Any]) -> bool:
 		try:
-			return Draft202012Validator(schema).is_valid(value)
+			normalized = cls._normalize_nullable_schema(schema)
+			return Draft202012Validator(normalized).is_valid(value)
 		except Exception:
 			return False
 
@@ -624,16 +677,16 @@ class MCPClient:
 
 		return Annotated[resolved_type, AfterValidator(_check_oneof_exclusivity)]
 
-	def _make_allof_validation_type(self, base_type: Any, all_of_variants: list[dict[str, Any]]) -> Any:
-		combined_schema = {'allOf': all_of_variants}
-
-		def _check_allof(value: Any) -> Any:
+	def _make_schema_validation_type(self, base_type: Any, full_schema: dict[str, Any], allow_outer_null: bool = False) -> Any:
+		def _check_schema(value: Any) -> Any:
+			if value is None and allow_outer_null:
+				return value
 			check_value = self._to_validation_value(value)
-			if not self._is_valid_against_schema(check_value, combined_schema):
-				raise ValueError('Value does not satisfy all variants of allOf schema')
+			if not self._is_valid_against_schema(check_value, full_schema):
+				raise ValueError('Value does not satisfy JSON schema constraints')
 			return value
 
-		validator = BeforeValidator(_check_allof) if base_type is Any else AfterValidator(_check_allof)
+		validator = BeforeValidator(_check_schema) if base_type is Any else AfterValidator(_check_schema)
 		return Annotated[base_type, validator]
 
 	@classmethod
@@ -853,88 +906,115 @@ class MCPClient:
 		if not isinstance(schema, dict):
 			raise ValueError(f'Unsupported JSON schema: {schema!r}')
 
-		if 'type' not in schema and 'enum' not in schema:
-			any_of = schema.get('anyOf')
-			if isinstance(any_of, list):
-				if any(v is True for v in any_of):
-					return Any
-				members = []
-				for idx, variant in enumerate(any_of):
-					if isinstance(variant, dict):
-						member = self._json_schema_to_python_type(variant, f'{model_name}_{idx}')
-						if member is not Never:
-							members.append(member)
-				if not members:
-					return Never
-				if any(member is Any for member in members):
-					return Any
-				if bool(schema.get('nullable', False)) and type(None) not in members:
-					members.append(type(None))
-				resolved = members[0]
-				for member in members[1:]:
-					resolved = resolved | member
-				return resolved
+		combinators = [k for k in ('anyOf', 'oneOf', 'allOf') if k in schema and isinstance(schema[k], list)]
+		if combinators:
+			first_combinator_type: Any = None
+			for combinator_key in combinators:
+				if combinator_key == 'anyOf':
+					any_of = schema['anyOf']
+					if any(v is True for v in any_of):
+						combinator_type: Any = Any
+					else:
+						members = []
+						for idx, variant in enumerate(any_of):
+							if isinstance(variant, dict):
+								member = self._json_schema_to_python_type(variant, f'{model_name}_{idx}')
+								if member is not Never:
+									members.append(member)
+						if not members:
+							return Never
+						if any(member is Any for member in members):
+							combinator_type = Any
+						else:
+							if bool(schema.get('nullable', False)) and type(None) not in members:
+								members.append(type(None))
+							resolved = members[0]
+							for member in members[1:]:
+								resolved = resolved | member
+							combinator_type = resolved
+				elif combinator_key == 'oneOf':
+					one_of = schema['oneOf']
+					true_count = sum(1 for v in one_of if v is True)
+					if true_count > 1:
+						return Never
+					evaluated_variants: list[tuple[dict[str, Any], Any]] = []
+					for idx, variant in enumerate(one_of):
+						if isinstance(variant, dict):
+							member = self._json_schema_to_python_type(variant, f'{model_name}_{idx}')
+							if member is not Never:
+								evaluated_variants.append((variant, member))
+					unconstrained_count = true_count + sum(1 for _, member in evaluated_variants if member is Any)
+					if unconstrained_count > 1:
+						return Never
+					if unconstrained_count == 1:
+						excluded_variants = [variant for variant, member in evaluated_variants if member is not Any]
+						if not excluded_variants:
+							combinator_type = Any
+						else:
+							combinator_type = self._make_oneof_true_exclusion_type(excluded_variants)
+					else:
+						members = [member for _, member in evaluated_variants]
+						if not members:
+							return Never
+						allow_outer_null = bool(schema.get('nullable', False))
+						if allow_outer_null and type(None) not in members:
+							members.append(type(None))
+						resolved = members[0]
+						for member in members[1:]:
+							resolved = resolved | member
+						combinator_type = self._make_oneof_exclusivity_type(
+							resolved,
+							[variant for variant, _ in evaluated_variants],
+							allow_outer_null=allow_outer_null,
+						)
+				else:  # allOf
+					all_of = schema['allOf']
+					if any(v is False for v in all_of):
+						return Never
+					dict_variants = [v for v in all_of if isinstance(v, dict)]
+					structural_keys = ('type', 'enum', 'properties', 'additionalProperties', 'items', 'anyOf', 'oneOf', 'allOf')
+					structural_members = []
+					for idx, variant in enumerate(dict_variants):
+						if any(k in variant for k in structural_keys):
+							member = self._json_schema_to_python_type(variant, f'{model_name}_{idx}')
+							if self._contains_never(member):
+								return Never
+							if member is not Any:
+								structural_members.append(member)
+					if not all_of and not (set(schema.keys()) - {'allOf', 'nullable', 'description', 'default', 'title'}):
+						combinator_type = Any
+					else:
+						base_allof_type = structural_members[0] if len(structural_members) == 1 else Any
+						validated_type = self._make_schema_validation_type(
+							base_allof_type, schema, allow_outer_null=bool(schema.get('nullable', False))
+						)
+						combinator_type = validated_type | None if bool(schema.get('nullable', False)) else validated_type
 
-			one_of = schema.get('oneOf')
-			if isinstance(one_of, list):
-				true_count = sum(1 for v in one_of if v is True)
-				if true_count > 1:
+				if self._contains_never(combinator_type):
 					return Never
-				evaluated_variants: list[tuple[dict[str, Any], Any]] = []
-				for idx, variant in enumerate(one_of):
-					if isinstance(variant, dict):
-						member = self._json_schema_to_python_type(variant, f'{model_name}_{idx}')
-						if member is not Never:
-							evaluated_variants.append((variant, member))
-				unconstrained_count = true_count + sum(1 for _, member in evaluated_variants if member is Any)
-				if unconstrained_count > 1:
-					return Never
-				if unconstrained_count == 1:
-					excluded_variants = [variant for variant, member in evaluated_variants if member is not Any]
-					if not excluded_variants:
-						return Any
-					return self._make_oneof_true_exclusion_type(excluded_variants)
-				members = [member for _, member in evaluated_variants]
-				if not members:
-					return Never
-				allow_outer_null = bool(schema.get('nullable', False))
-				if allow_outer_null and type(None) not in members:
-					members.append(type(None))
-				resolved = members[0]
-				for member in members[1:]:
-					resolved = resolved | member
-				return self._make_oneof_exclusivity_type(
-					resolved,
-					[variant for variant, _ in evaluated_variants],
-					allow_outer_null=allow_outer_null,
+				if first_combinator_type is None:
+					first_combinator_type = combinator_type
+
+			if 'type' not in schema and 'enum' not in schema and len(combinators) == 1:
+				if combinators[0] == 'allOf':
+					return first_combinator_type
+				extra_keys = set(schema.keys()) - {combinators[0], 'nullable', 'description', 'default', 'title'}
+				if not extra_keys:
+					return first_combinator_type
+				return self._make_schema_validation_type(
+					first_combinator_type, schema, allow_outer_null=bool(schema.get('nullable', False))
 				)
 
-			all_of = schema.get('allOf')
-			if isinstance(all_of, list):
-				if not all_of:
-					return Any
-				if any(v is False for v in all_of):
+			if 'type' in schema or 'enum' in schema:
+				base_schema = {k: v for k, v in schema.items() if k not in ('anyOf', 'oneOf', 'allOf')}
+				base_type = self._json_schema_to_python_type(base_schema, model_name)
+				if self._contains_never(base_type):
 					return Never
-				dict_variants = [v for v in all_of if isinstance(v, dict)]
-				structural_keys = ('type', 'enum', 'properties', 'additionalProperties', 'items', 'anyOf', 'oneOf', 'allOf')
-				structural_members = []
-				for idx, variant in enumerate(dict_variants):
-					if any(k in variant for k in structural_keys):
-						member = self._json_schema_to_python_type(variant, f'{model_name}_{idx}')
-						if self._contains_never(member):
-							return Never
-						if member is not Any:
-							structural_members.append(member)
-				if len(structural_members) == 1 and len(dict_variants) == 1:
-					resolved = structural_members[0]
-					if bool(schema.get('nullable', False)) and resolved is not type(None):
-						return resolved | None
-					return resolved
-				base_type = structural_members[0] if len(structural_members) == 1 else Any
-				validated_type = self._make_allof_validation_type(base_type, dict_variants)
-				if bool(schema.get('nullable', False)):
-					return validated_type | None
-				return validated_type
+				return self._make_schema_validation_type(base_type, schema, allow_outer_null=bool(schema.get('nullable', False)))
+
+			return self._make_schema_validation_type(
+				first_combinator_type, schema, allow_outer_null=bool(schema.get('nullable', False))
+			)
 
 		default_type = (
 			'object'
