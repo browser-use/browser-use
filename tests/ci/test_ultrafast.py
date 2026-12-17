@@ -28,6 +28,9 @@ PAGES = {
 <div style="opacity:0">Secret success</div>
 <a href="/next">Next page</a>""",
 	'/next': '<title>Next</title><p>Second page</p>',
+	'/schedule': """<input type=datetime-local aria-label="Departure"
+oninput="events.push('input:' + this.value)" onchange="events.push('change:' + this.value)">
+<script>window.events = []</script>""",
 	'/locked': """<title>Locked</title><select id=a disabled><option>A<option>B</select>
 <fieldset disabled><input id=b type=date></fieldset><div inert><select id=c><option>A<option>B</select></div>
 <select id=d style="display:none"><option>A<option>B</select><span aria-disabled=true><input id=e type=time></span>""",
@@ -315,6 +318,20 @@ async def test_type_select_date_and_clear(repl, site):
 	assert 'Invalid native date/time value; use its ISO format' in err
 	out, err = await cell(repl, "bu.type(idof('City'), 5)")
 	assert 'TypeError: type needs a string.' in err
+
+
+async def test_type_accepts_normalized_local_datetime(repl, site):
+	await cell(repl, f"new_tab('{site}/schedule'); wait_for_load()" + IDOF)
+	out, err = await cell(repl, "bu.type(idof('Departure'), '2026-10-14T09:30:00')")
+	assert err is None, err
+	assert 'DateTime "Departure" = "2026-10-14T09:30"' in out.splitlines()[0], out
+	_, err = await cell(repl, "bu.type(idof('Departure'), '2026-02-30T09:30')")
+	assert err and 'Invalid native date/time value' in err
+	out, err = await cell(repl, """print(js("[document.querySelector('input').value, ...window.events]"))""")
+	assert err is None, err
+	assert out.splitlines()[0] == "['2026-10-14T09:30', 'input:2026-10-14T09:30', 'change:2026-10-14T09:30']", out
+	out, err = await cell(repl, """bu.type(idof('Departure'), ''); print(js("document.querySelector('input').value === ''"))""")
+	assert err is None and 'True' in out.splitlines(), (out, err)
 
 
 async def test_type_refuses_disabled_inert_and_hidden_native_controls(repl, site):
