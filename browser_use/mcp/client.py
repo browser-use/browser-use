@@ -25,7 +25,7 @@ Example usage:
 import asyncio
 import logging
 import time
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, create_model
 
@@ -285,9 +285,14 @@ class MCPClient:
 
 		# Create Pydantic model for the tool parameters
 		if param_fields:
+			raw_additional = tool.input_schema.get('additionalProperties') if isinstance(tool.input_schema, dict) else None
+			extra_mode: Literal['allow', 'forbid'] = (
+				'allow' if (raw_additional is True or isinstance(raw_additional, dict)) else 'forbid'
+			)
+
 			# Create a BaseModel class with proper configuration
 			class ConfiguredBaseModel(BaseModel):
-				model_config = ConfigDict(extra='forbid', validate_by_name=True, validate_by_alias=True)
+				model_config = ConfigDict(extra=extra_mode, validate_by_name=True, validate_by_alias=True)
 
 			param_model = create_model(f'{action_name}_Params', __base__=ConfiguredBaseModel, **param_fields)
 		else:
@@ -464,13 +469,114 @@ class MCPClient:
 			return True
 		if bool(schema.get('nullable', False)):
 			return True
+		if 'const' in schema and schema.get('const') is None:
+			return True
+		if isinstance(schema.get('enum'), list) and None in schema['enum']:
+			return True
 		for key in ('anyOf', 'oneOf'):
 			variants = schema.get(key)
 			if isinstance(variants, list) and any(
-				isinstance(variant, dict) and MCPClient._schema_allows_null(variant) for variant in variants
+				variant is True or (isinstance(variant, dict) and MCPClient._schema_allows_null(variant)) for variant in variants
 			):
 				return True
+		all_of = schema.get('allOf')
+		if (
+			isinstance(all_of, list)
+			and all_of
+			and all(
+				variant is True or (isinstance(variant, dict) and MCPClient._schema_allows_null(variant)) for variant in all_of
+			)
+		):
+			return True
 		return False
+
+	@staticmethod
+	def _is_object_schema(schema: dict[str, Any]) -> bool:
+		json_type = schema.get('type')
+		if json_type == 'object' or (isinstance(json_type, list) and 'object' in json_type):
+			return True
+		return 'properties' in schema or 'additionalProperties' in schema
+
+	@classmethod
+	def _collect_object_schemas(cls, schema: dict[str, Any]) -> list[dict[str, Any]]:
+		if cls._is_object_schema(schema):
+			return [schema]
+		candidates: list[dict[str, Any]] = []
+		for key in ('anyOf', 'oneOf'):
+			variants = schema.get(key)
+			if isinstance(variants, list):
+				for variant in variants:
+					if isinstance(variant, dict):
+						candidates.extend(cls._collect_object_schemas(variant))
+		return candidates
+
+	@classmethod
+	def _resolve_object_schema(cls, schema: dict[str, Any] | None, keys: set[str]) -> dict[str, Any] | None:
+		if not isinstance(schema, dict):
+			return None
+		if cls._is_object_schema(schema):
+			return schema
+		candidates = cls._collect_object_schemas(schema)
+		if not candidates:
+			return schema
+		if len(candidates) == 1:
+			return candidates[0]
+		matching = [
+			c
+			for c in candidates
+			if set(c.get('required', [])) <= keys
+			and (
+				c.get('additionalProperties') is not False
+				or not isinstance(c.get('properties'), dict)
+				or keys <= set(c['properties'].keys())
+			)
+		]
+		pool = matching or candidates
+		exact_prop_matches = [c for c in pool if isinstance(c.get('properties'), dict) and keys <= set(c['properties'].keys())]
+		if exact_prop_matches:
+			return exact_prop_matches[0]
+		return pool[0]
+
+	@classmethod
+	def _resolve_array_schema(cls, schema: dict[str, Any] | None) -> dict[str, Any] | None:
+		if not isinstance(schema, dict):
+			return None
+		json_type = schema.get('type')
+		if json_type == 'array' or (isinstance(json_type, list) and 'array' in json_type) or 'items' in schema:
+			return schema
+		for key in ('anyOf', 'oneOf'):
+			variants = schema.get(key)
+			if isinstance(variants, list):
+				for variant in variants:
+					if isinstance(variant, dict):
+						resolved = cls._resolve_array_schema(variant)
+						if resolved is not None and (
+							resolved.get('type') == 'array'
+							or (isinstance(resolved.get('type'), list) and 'array' in resolved['type'])
+							or 'items' in resolved
+						):
+							return resolved
+		return schema
+
+	@classmethod
+	def _resolve_key_schema(
+		cls,
+		key: Any,
+		properties: dict[str, Any] | None,
+		effective_schema: dict[str, Any] | None,
+		raw_additional: Any,
+		additional_schema: dict[str, Any] | None,
+	) -> tuple[dict[str, Any] | None, bool]:
+		if properties is not None and key in properties:
+			raw_prop_schema = properties[key]
+			item_schema = raw_prop_schema if isinstance(raw_prop_schema, dict) else None
+			allows_null = raw_prop_schema is True or cls._schema_allows_null(item_schema)
+			return item_schema, allows_null
+		if effective_schema is None:
+			return None, True
+		if additional_schema is not None:
+			return additional_schema, cls._schema_allows_null(additional_schema)
+		return None, raw_additional is None or raw_additional is True
 
 	def _serialize_mcp_params(self, val: Any, schema: dict[str, Any] | None = None) -> Any:
 		"""Recursively serialize a Pydantic model for an MCP tool call.
@@ -480,52 +586,53 @@ class MCPClient:
 		None on non-nullable optional fields, and retaining non-None defaults.
 		"""
 		if isinstance(val, BaseModel):
-			raw_properties = schema.get('properties') if isinstance(schema, dict) else None
+			val_keys = set(type(val).model_fields.keys())
+			extra_dict = getattr(val, '__pydantic_extra__', None)
+			if isinstance(extra_dict, dict):
+				val_keys |= {str(k) for k in extra_dict.keys()}
+			effective_schema = self._resolve_object_schema(schema, val_keys)
+			raw_properties = effective_schema.get('properties') if isinstance(effective_schema, dict) else None
 			properties = raw_properties if isinstance(raw_properties, dict) else None
+			raw_additional = effective_schema.get('additionalProperties') if isinstance(effective_schema, dict) else None
+			additional_schema = raw_additional if isinstance(raw_additional, dict) else None
 			result = {}
 			for field_name in type(val).model_fields:
 				field_value = getattr(val, field_name)
-				prop_schema = properties.get(field_name) if properties is not None else None
-				allows_null = self._schema_allows_null(prop_schema) if properties is not None else True
+				prop_schema, allows_null = self._resolve_key_schema(
+					field_name, properties, effective_schema, raw_additional, additional_schema
+				)
 				if field_value is not None or (field_name in val.model_fields_set and allows_null):
 					result[field_name] = self._serialize_mcp_params(field_value, prop_schema)
-			if getattr(val, '__pydantic_extra__', None):
-				raw_additional = schema.get('additionalProperties') if isinstance(schema, dict) else None
-				additional_schema = raw_additional if isinstance(raw_additional, dict) else None
-				for extra_name, extra_value in val.__pydantic_extra__.items():  # type: ignore[union-attr]
-					if additional_schema is not None:
-						allows_null = self._schema_allows_null(additional_schema)
-					else:
-						allows_null = raw_additional is None or raw_additional is True
+			if isinstance(extra_dict, dict):
+				for extra_name, extra_value in extra_dict.items():
+					item_schema, allows_null = self._resolve_key_schema(
+						extra_name, properties, effective_schema, raw_additional, additional_schema
+					)
 					if extra_value is not None or (extra_name in val.model_fields_set and allows_null):
-						result[extra_name] = self._serialize_mcp_params(extra_value, additional_schema)
+						result[extra_name] = self._serialize_mcp_params(extra_value, item_schema)
 			return result
 		elif isinstance(val, dict):
-			raw_properties = schema.get('properties') if isinstance(schema, dict) else None
+			effective_schema = self._resolve_object_schema(schema, {str(k) for k in val.keys()})
+			raw_properties = effective_schema.get('properties') if isinstance(effective_schema, dict) else None
 			properties = raw_properties if isinstance(raw_properties, dict) else {}
-			raw_additional = schema.get('additionalProperties') if isinstance(schema, dict) else None
+			raw_additional = effective_schema.get('additionalProperties') if isinstance(effective_schema, dict) else None
 			additional_schema = raw_additional if isinstance(raw_additional, dict) else None
 			result = {}
 			for k, v in val.items():
-				if k in properties:
-					raw_prop_schema = properties[k]
-					item_schema = raw_prop_schema if isinstance(raw_prop_schema, dict) else None
-					allows_null = raw_prop_schema is True or self._schema_allows_null(item_schema)
-				else:
-					item_schema = additional_schema
-					if additional_schema is not None:
-						allows_null = self._schema_allows_null(additional_schema)
-					else:
-						allows_null = raw_additional is None or raw_additional is True
+				item_schema, allows_null = self._resolve_key_schema(
+					k, properties, effective_schema, raw_additional, additional_schema
+				)
 				if v is not None or allows_null:
 					result[k] = self._serialize_mcp_params(v, item_schema)
 			return result
 		elif isinstance(val, list):
-			raw_items = schema.get('items') if isinstance(schema, dict) else None
+			effective_schema = self._resolve_array_schema(schema)
+			raw_items = effective_schema.get('items') if isinstance(effective_schema, dict) else None
 			item_schema = raw_items if isinstance(raw_items, dict) else None
 			return [self._serialize_mcp_params(item, item_schema) for item in val]
 		elif isinstance(val, tuple):
-			raw_items = schema.get('items') if isinstance(schema, dict) else None
+			effective_schema = self._resolve_array_schema(schema)
+			raw_items = effective_schema.get('items') if isinstance(effective_schema, dict) else None
 			item_schema = raw_items if isinstance(raw_items, dict) else None
 			return tuple(self._serialize_mcp_params(item, item_schema) for item in val)
 		return val
@@ -540,7 +647,31 @@ class MCPClient:
 		Returns:
 			Python type corresponding to the schema
 		"""
-		json_type = schema.get('type', 'string')
+		if 'type' not in schema and 'enum' not in schema:
+			for union_key in ('anyOf', 'oneOf'):
+				variants = schema.get(union_key)
+				if isinstance(variants, list):
+					dict_variants = [v for v in variants if isinstance(v, dict)]
+					if dict_variants:
+						members = [
+							self._json_schema_to_python_type(variant, f'{model_name}_{idx}')
+							for idx, variant in enumerate(dict_variants)
+						]
+						if bool(schema.get('nullable', False)) and type(None) not in members:
+							members.append(type(None))
+						resolved = members[0]
+						for member in members[1:]:
+							resolved = resolved | member
+						return resolved
+
+		default_type = (
+			'object'
+			if ('properties' in schema or 'additionalProperties' in schema)
+			else 'array'
+			if 'items' in schema
+			else 'string'
+		)
+		json_type = schema.get('type', default_type)
 
 		# Basic type mapping
 		type_mapping = {
@@ -569,7 +700,7 @@ class MCPClient:
 
 		# Handle enums (they're still strings)
 		if 'enum' in schema:
-			if schema.get('nullable', False):
+			if schema.get('nullable', False) or (isinstance(schema.get('enum'), list) and None in schema['enum']):
 				return str | None
 			return str
 
@@ -604,8 +735,13 @@ class MCPClient:
 					nested_fields[prop_name] = (prop_type, Field(default, **field_kwargs))
 
 				# Create a BaseModel class with proper configuration
+				raw_additional = schema.get('additionalProperties')
+				extra_mode: Literal['allow', 'forbid'] = (
+					'allow' if (raw_additional is True or isinstance(raw_additional, dict)) else 'forbid'
+				)
+
 				class ConfiguredBaseModel(BaseModel):
-					model_config = ConfigDict(extra='forbid', validate_by_name=True, validate_by_alias=True)
+					model_config = ConfigDict(extra=extra_mode, validate_by_name=True, validate_by_alias=True)
 
 				try:
 					# Create and return nested pydantic model

@@ -2,8 +2,10 @@
 
 from unittest.mock import AsyncMock, MagicMock
 
+import jsonschema
 import pytest
 from mcp import types
+from pydantic import BaseModel
 
 from browser_use import Tools
 from browser_use.mcp.client import MCPClient
@@ -441,6 +443,8 @@ async def test_execute_action_map_additional_properties_with_and_without_empty_p
 		result = await tools.act(action, browser_session=None)  # type: ignore[arg-type]
 		assert result.error is None
 		mock_call.assert_awaited_once_with(tool_name, {'labels': expected_labels})
+		sent_payload = mock_call.call_args.args[1]
+		jsonschema.validate(instance=sent_payload, schema=tool.input_schema, cls=jsonschema.Draft202012Validator)
 
 
 def test_serialize_mcp_params_dict_properties_lookup_and_additional_properties_modes():
@@ -482,3 +486,182 @@ def test_serialize_mcp_params_dict_properties_lookup_and_additional_properties_m
 		{'known_nullable': None, 'known_plain': None, 'extra': None, 'extra_str': 'ok'},
 		mixed_schema_strict_extra,
 	) == {'known_nullable': None, 'extra_str': 'ok'}
+
+
+@pytest.mark.asyncio
+async def test_execute_action_anyof_oneof_schemas_preserve_and_omit_nulls():
+	"""anyOf/oneOf schemas resolve Python types and unwrap object/array schemas during serialization."""
+	client = _make_client()
+	mock_call = AsyncMock(return_value=types.CallToolResult(content=[types.TextContent(type='text', text='ok')]))
+	client.session.call_tool = mock_call  # type: ignore[union-attr]
+
+	tools = Tools()
+	tool = types.Tool(
+		name='anyof_echo',
+		description='Echo tool using anyOf/oneOf schemas',
+		input_schema={
+			'type': 'object',
+			'properties': {
+				'nullable_str': {'anyOf': [{'type': 'string'}, {'type': 'null'}]},
+				'strict_map': {
+					'anyOf': [
+						{'type': 'object', 'properties': {}, 'additionalProperties': {'type': 'string'}},
+						{'type': 'null'},
+					]
+				},
+				'nullable_map': {
+					'anyOf': [
+						{
+							'type': 'object',
+							'properties': {},
+							'required': ['clear'],
+							'additionalProperties': {'type': ['string', 'null']},
+						},
+						{'type': 'null'},
+					]
+				},
+				'union_obj': {
+					'oneOf': [
+						{'type': 'object', 'properties': {'a': {'type': 'string'}}, 'required': ['a']},
+						{'type': 'object', 'properties': {'b': {'type': ['string', 'null']}}, 'required': ['b']},
+					]
+				},
+				'items': {
+					'anyOf': [
+						{
+							'type': 'array',
+							'items': {
+								'type': 'object',
+								'properties': {
+									'keep': {'type': ['string', 'null']},
+									'drop': {'type': 'string'},
+								},
+							},
+						},
+						{'type': 'null'},
+					]
+				},
+			},
+			'required': ['nullable_str', 'strict_map', 'nullable_map', 'union_obj', 'items'],
+		},
+	)
+	client._register_tool_as_action(tools.registry, 'anyof_echo', tool)
+	Action = tools.registry.create_action_model(include_actions=['anyof_echo'])
+	action = Action(
+		anyof_echo={  # type: ignore[call-arg]
+			'nullable_str': None,
+			'strict_map': {'clear': None, 'tag': 'ok'},
+			'nullable_map': {'clear': None},
+			'union_obj': {'b': None},
+			'items': [{'keep': None, 'drop': None}],
+		}
+	)
+	result = await tools.act(action, browser_session=None)  # type: ignore[arg-type]
+	assert result.error is None
+	expected = {
+		'nullable_str': None,
+		'strict_map': {'tag': 'ok'},
+		'nullable_map': {'clear': None},
+		'union_obj': {'b': None},
+		'items': [{'keep': None}],
+	}
+	mock_call.assert_awaited_once_with('anyof_echo', expected)
+	jsonschema.validate(instance=expected, schema=tool.input_schema, cls=jsonschema.Draft202012Validator)
+
+
+@pytest.mark.asyncio
+async def test_execute_action_mixed_properties_and_additional_properties_with_sensitive_data():
+	"""Objects combining properties and additionalProperties allow extra keys and filter nulls."""
+	client = _make_client()
+	mock_call = AsyncMock(return_value=types.CallToolResult(content=[types.TextContent(type='text', text='ok')]))
+	client.session.call_tool = mock_call  # type: ignore[union-attr]
+
+	tools = Tools()
+	tool = types.Tool(
+		name='mixed_map_echo',
+		description='Echo tool with mixed properties and additionalProperties',
+		input_schema={
+			'type': 'object',
+			'properties': {
+				'nullable_labels': {
+					'type': 'object',
+					'properties': {
+						'known_nullable': {'type': ['string', 'null']},
+						'known_plain': {'type': 'string'},
+					},
+					'required': ['clear'],
+					'additionalProperties': {'type': ['string', 'null']},
+				},
+				'strict_labels': {
+					'type': 'object',
+					'properties': {
+						'known_nullable': {'type': ['string', 'null']},
+					},
+					'additionalProperties': {'type': 'string'},
+				},
+			},
+			'required': ['nullable_labels', 'strict_labels'],
+		},
+	)
+	client._register_tool_as_action(tools.registry, 'mixed_map_echo', tool)
+	Action = tools.registry.create_action_model(include_actions=['mixed_map_echo'])
+	action = Action(
+		mixed_map_echo={  # type: ignore[call-arg]
+			'nullable_labels': {
+				'known_nullable': None,
+				'known_plain': None,
+				'clear': None,
+				'secret_key': '<secret>api_key</secret>',
+			},
+			'strict_labels': {
+				'known_nullable': None,
+				'extra_drop': None,
+				'extra_keep': 'val',
+			},
+		}
+	)
+	result = await tools.act(action, browser_session=None, sensitive_data={'api_key': 'top-secret'})  # type: ignore[arg-type]
+	assert result.error is None
+	expected = {
+		'nullable_labels': {
+			'known_nullable': None,
+			'clear': None,
+			'secret_key': 'top-secret',
+		},
+		'strict_labels': {
+			'known_nullable': None,
+			'extra_keep': 'val',
+		},
+	}
+	mock_call.assert_awaited_once_with('mixed_map_echo', expected)
+	jsonschema.validate(instance=expected, schema=tool.input_schema, cls=jsonschema.Draft202012Validator)
+
+
+def test_serialize_mcp_params_basemodel_boolean_property_and_additional_fallback():
+	"""BaseModel serialization handles boolean property schemas and falls back to additionalProperties."""
+	client = _make_client()
+
+	class SampleModel(BaseModel):
+		allowed_true: str | None = None
+		extra_like: str | None = None
+
+	m = SampleModel(allowed_true=None, extra_like=None)
+	assert client._serialize_mcp_params(
+		m,
+		{
+			'type': 'object',
+			'properties': {'allowed_true': True},
+			'additionalProperties': {'type': ['string', 'null']},
+		},
+	) == {'allowed_true': None, 'extra_like': None}
+	assert (
+		client._serialize_mcp_params(
+			m,
+			{
+				'type': 'object',
+				'properties': {'allowed_true': False},
+				'additionalProperties': {'type': 'string'},
+			},
+		)
+		== {}
+	)

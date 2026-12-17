@@ -522,7 +522,16 @@ class Registry(Generic[Context]):
 				for field_name in type(target).model_fields:
 					if hasattr(source, field_name):
 						_restore_fields_set(getattr(target, field_name), getattr(source, field_name))
+				target_extra = getattr(target, '__pydantic_extra__', None)
+				source_extra = getattr(source, '__pydantic_extra__', None)
+				if isinstance(target_extra, dict) and isinstance(source_extra, dict):
+					for extra_name in target_extra:
+						if extra_name in source_extra:
+							_restore_fields_set(target_extra[extra_name], source_extra[extra_name])
 			elif isinstance(target, list) and isinstance(source, list):
+				for t_item, s_item in zip(target, source):
+					_restore_fields_set(t_item, s_item)
+			elif isinstance(target, tuple) and isinstance(source, tuple):
 				for t_item, s_item in zip(target, source):
 					_restore_fields_set(t_item, s_item)
 			elif isinstance(target, dict) and isinstance(source, dict):
