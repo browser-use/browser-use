@@ -274,6 +274,9 @@ class TestUrlAllowlistSecurity:
 			'https://good.com@evil.com/',
 			'https://good.com:443@evil.com/',
 			'https://evil.com\\@good.com/',  # the browser loads evil.com
+			' https://evil.com\\@good.com/',  # the browser strips leading spaces and controls
+			'\x01https://evil.com\\@good.com/',
+			'ht\ttps://evil.com\\@good.com/',  # and drops tabs and newlines anywhere
 			'http://localhost:30001/',
 			'https://docs.good.com/',
 			'https://docs.good.com.evil.com/guide',

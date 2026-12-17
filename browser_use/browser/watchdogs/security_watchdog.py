@@ -258,6 +258,9 @@ class SecurityWatchdog(BaseWatchdog):
 		"""
 		from urllib.parse import urlsplit
 
+		# Clean the URL as the browser does (WHATWG URL parsing): strip leading and trailing C0 controls and spaces,
+		# drop tabs and newlines, so the scheme check below sees the scheme the browser will load.
+		url = url.strip(''.join(map(chr, range(0x21)))).translate({9: None, 10: None, 13: None})
 		if url.split(':', 1)[0].lower() in ('http', 'https'):
 			# As the browser reads it: https://evil.com\\@example.com loads evil.com
 			url = url.replace('\\', '/')
