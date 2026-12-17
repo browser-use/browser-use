@@ -1014,6 +1014,18 @@ def test_model_strings_pass_through(monkeypatch):
 	assert isinstance(model, OpenAIResponsesModel) and model.model_name == 'gpt-6-luna'
 
 
+def test_model_strings_keep_colons_in_the_model_name(monkeypatch):
+	monkeypatch.setenv('OLLAMA_BASE_URL', 'http://localhost:11434/v1')
+	monkeypatch.setenv('OPENROUTER_API_KEY', 'test-key')
+	assert model_ref('ollama/llama3.1:8b') == 'ollama:llama3.1:8b'
+	assert model_ref('openrouter/meta-llama/llama-3.1-8b-instruct:free') == ('openrouter:meta-llama/llama-3.1-8b-instruct:free')
+	assert model_ref('ollama:llama3.1:8b') == 'ollama:llama3.1:8b'
+	ollama, _ = resolve_model('ollama/llama3.1:8b')
+	assert ollama.model_name == 'llama3.1:8b'
+	router, _ = resolve_model('openrouter/meta-llama/llama-3.1-8b-instruct:free')
+	assert router.model_name == 'meta-llama/llama-3.1-8b-instruct:free'
+
+
 @pytest.mark.parametrize(
 	('name', 'hint'),
 	[
