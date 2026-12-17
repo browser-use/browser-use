@@ -229,6 +229,26 @@ def test_scheme_patterns_compare_hosts_not_string_prefixes():
 	assert ok('https://a.example.com/x', glob) and not ok('https://evil.com/.example.com/', glob)
 
 
+def test_host_glob_patterns_do_not_cross_domain_label_boundaries():
+	"""GHSA-w387-79jc-x7c7 (#6723): '*' in host globs must not match across '.' label boundaries."""
+	assert ok('https://good.com/', ['https://good.com*'])
+	assert not ok('https://good.com.evil.com/', ['https://good.com*'])
+	assert not ok('https://good.com.evil.com/phish', ['https://good.com*/*'])
+	assert ok('https://good.com/', ['good.com*']) and not ok('https://good.com.evil.com/', ['good.com*'])
+	assert ok('https://good.com/', ['goo*.com']) and not ok('https://good.evil.com/', ['goo*.com'])
+	assert not ok('https://goo.evil.com/', ['https://goo*.com'])
+	assert ok('https://sub1.example.com/', ['https://sub*.example.com'])
+	assert not ok('https://sub1.evil.example.com/', ['https://sub*.example.com'])
+	assert ok('https://sub.good.com/', ['*.good.com*']) and not ok('https://sub.good.com.evil.com/', ['*.good.com*'])
+	# '?'-wildcards inside *.domain suffixes remain active while *. still spans subdomains
+	assert ok('https://foo.example.com/', ['https://*.exa?ple.com'])
+	assert ok('https://a.b.example.com/', ['https://*.exa?ple.com'])
+	assert not ok('https://example.com/', ['https://*.exa?ple.com'])
+	assert not ok('https://foo.example.com.evil.com/', ['https://*.exa?ple.com'])
+	# Bare/scheme wildcard '*' still matches all non-file web URLs
+	assert ok('https://any.example.com/', ['*']) and ok('https://any.example.com/', ['https://*'])
+
+
 def test_dot_segments_cannot_escape_a_path_prefix():
 	"""cubic: 'https://example.com/docs' matched https://example.com/docs/../admin, which the browser loads as /admin."""
 	a = ['https://example.com/docs']
