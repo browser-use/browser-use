@@ -1,130 +1,99 @@
-"""MCP configuration and initial active tab selection."""
+"""Initial selection on an explicitly configured MCP connection."""
 
-import asyncio
 import json
+from unittest.mock import Mock
 
 import pytest
-from mcp import types
+from browser_harness import admin, helpers
 
-from browser_use.browser import BrowserSession
-from browser_use.browser.watchdogs.local_browser_watchdog import LocalBrowserWatchdog
-from browser_use.config import load_browser_use_config
-from browser_use.mcp.server import BrowserUseServer
+from browser_use.mcp import cli_mcp
+
+
+@pytest.mark.parametrize('own', [True, False])
+def test_active_requires_external_endpoint(monkeypatch, own):
+	monkeypatch.setenv('BROWSER_USE_INITIAL_TAB', 'active')
+	monkeypatch.delenv('BU_CDP_WS', raising=False)
+	monkeypatch.delenv('BU_CDP_URL', raising=False)
+	if own:
+		monkeypatch.setenv('BU_CDP_URL', 'http://localhost:9222')
+	server = cli_mcp.CLIMCPServer(own_browser=own)
+	monkeypatch.setattr(cli_mcp, '_no_chrome_here', lambda: pytest.fail('tried fallback'))
+	with pytest.raises(RuntimeError, match='BROWSER_USE_INITIAL_TAB'):
+		server._attach()
+
+
+@pytest.mark.chrome
+@pytest.mark.parametrize('endpoint', ['ws', 'http'])
+async def test_initial_active_tab(chrome, daemon, monkeypatch, endpoint):
+	from mcp import types
+	from websockets.sync.client import connect
+
+	monkeypatch.setattr(admin, 'NAME', daemon['BU_NAME'])
+	monkeypatch.setattr(helpers, 'NAME', daemon['BU_NAME'])
+	monkeypatch.setenv('BU_NAME', daemon['BU_NAME'])
+	monkeypatch.delenv('BU_CDP_WS', raising=False)
+	monkeypatch.delenv('BU_CDP_URL', raising=False)
+	monkeypatch.setenv('BU_CDP_WS' if endpoint == 'ws' else 'BU_CDP_URL', chrome[endpoint])
+	monkeypatch.setenv('BROWSER_USE_INITIAL_TAB', 'active')
+	server = cli_mcp.CLIMCPServer()
+	handler = server.server._request_handlers['tools/call'].handler
+
+	async def run(code):
+		r = await handler(Mock(), types.CallToolRequestParams(name='browser_exec', arguments={'code': code}))
+		assert isinstance(r, types.CallToolResult)
+		assert not r.is_error, r.content
+		assert isinstance(r.content[0], types.TextContent)
+		return r.content[0].text.strip()
+
+	with connect(chrome['ws']) as ws:
+
+		def call(method, **params):
+			ws.send(json.dumps({'id': 1, 'method': method, 'params': params}))
+			return json.loads(ws.recv(timeout=5))['result']
+
+		a = call('Target.createTarget', url='about:blank')['targetId']
+		b = call('Target.createTarget', url='about:blank')['targetId']
+		before = {t['targetId'] for t in call('Target.getTargets')['targetInfos']}
+		call('Target.activateTarget', targetId=a)
+		current = 'print(current_tab()["targetId"])'
+		assert await run(current) == a
+		call('Target.activateTarget', targetId=b)
+		assert await run(current) == a
+		assert await run(f'switch_tab("{b}"); {current}') == b
+		assert {t['targetId'] for t in call('Target.getTargets')['targetInfos']} == before
 
 
 @pytest.mark.parametrize(
-	'saved,override,expected', [('active', None, 'active'), ('first', 'active', 'active'), ('active', 'first', 'first')]
+	'states', [[], [(True, False)], [(False, True), (False, True)], [(True, True), (True, True)], TimeoutError('secret')]
 )
-def test_initial_tab_override_does_not_rewrite_saved_profile(monkeypatch, tmp_path, saved, override, expected):
-	path = tmp_path / 'config.json'
-	monkeypatch.setenv('BROWSER_USE_CONFIG_PATH', str(path))
-	monkeypatch.delenv('BROWSER_USE_INITIAL_TAB', raising=False)
-	load_browser_use_config()
-	stored = json.loads(path.read_text())
-	profile = next(profile for profile in stored['browser_profile'].values() if profile.get('default'))
-	profile['initial_tab'] = saved
-	path.write_text(json.dumps(stored))
-	if override is not None:
-		monkeypatch.setenv('BROWSER_USE_INITIAL_TAB', override)
-	assert load_browser_use_config()['browser_profile']['initial_tab'] == expected
-	assert json.loads(path.read_text()) == stored
+def test_failed_selection_retries_without_switching(monkeypatch, states):
+	from browser_use.mcp import initial_tab
+
+	monkeypatch.setenv('BROWSER_USE_INITIAL_TAB', 'active')
+	monkeypatch.setenv('BU_CDP_URL', 'http://localhost:9222')
+	monkeypatch.setattr(cli_mcp.harness_cloud, 'ensure_daemon', Mock())
+	server = cli_mcp.CLIMCPServer()
+	tabs = [{'targetId': str(i), 'owner': None} for i in range(2)]
+	count = len(states) if isinstance(states, list) else 2
+	monkeypatch.setattr(helpers, 'list_tabs', Mock(side_effect=[tabs[:count], tabs]))
+	switch = Mock()
+	monkeypatch.setattr(helpers, 'switch_tab', switch)
+	probe = Mock(side_effect=[states, [(True, False), (False, True)]])
+	monkeypatch.setattr(initial_tab, '_probe', probe)
+	with pytest.raises(RuntimeError, match='Cannot determine') as exc:
+		server._attach()
+	assert 'secret' not in str(exc.value)
+	switch.assert_not_called()
+	server._attach()
+	server._attach()
+	switch.assert_called_once_with(tabs[1])
+	assert probe.call_count == 2
 
 
-@pytest.mark.integration
-async def test_real_mcp_selects_active_existing_tab_and_preserves_browser(monkeypatch, tmp_path, httpserver):
-	"""Exercise real startup, CDP focus detection, MCP tool calls and detach."""
-	executable = LocalBrowserWatchdog._find_installed_browser_path()
-	if executable is None:
-		pytest.skip('Chrome/Chromium is required for CDP integration coverage')
-	monkeypatch.setenv('BROWSER_USE_CONFIG_PATH', str(tmp_path / 'config.json'))
-	monkeypatch.delenv('BROWSER_USE_INITIAL_TAB', raising=False)
-	for name in ['a', 'b']:
-		httpserver.expect_request(f'/{name}').respond_with_data(
-			f'<html><head><title>Page {name}</title></head><body>Existing page {name}</body></html>', content_type='text/html'
-		)
-	owner = BrowserSession(
-		headless=True,
-		executable_path=executable,
-		user_data_dir=tmp_path / 'chrome',
-		enable_default_extensions=False,
-		keep_alive=True,
-	)
-	servers = []
+def test_taken_tab_is_never_probed(monkeypatch):
+	from browser_use.mcp import initial_tab
 
-	def make_server(policy):
-		server = BrowserUseServer()
-		server.config['browser_profile'].update(
-			cdp_url=owner.cdp_url,
-			initial_tab=policy,
-			enable_default_extensions=False,
-			file_system_path=str(tmp_path / 'files'),
-			downloads_path=str(tmp_path / 'downloads'),
-		)
-		servers.append(server)
-		return server
-
-	async def call(server: BrowserUseServer, name: str) -> str:
-		handler = server.server.get_request_handler('tools/call')
-		assert handler is not None
-		result = await handler.handler(None, types.CallToolRequestParams(name=name, arguments={}))  # type: ignore[arg-type]
-		assert isinstance(result, types.CallToolResult)
-		assert not result.is_error, result.content
-		return '\n'.join(part.text for part in result.content if isinstance(part, types.TextContent))
-
-	try:
-		await owner.start()
-		first = await owner.get_or_create_cdp_session()
-		await first.cdp_client.send.Page.navigate(params={'url': httpserver.url_for('/a')}, session_id=first.session_id)
-		created = await owner.cdp_client.send.Target.createTarget(params={'url': httpserver.url_for('/b'), 'background': True})
-		second = await owner.get_or_create_cdp_session(created['targetId'], focus=False)
-		for page in [first, second]:
-			for _ in range(100):
-				ready = await page.cdp_client.send.Runtime.evaluate(
-					params={'expression': 'document.title.startsWith("Page ")', 'returnByValue': True}, session_id=page.session_id
-				)
-				if ready['result'].get('value') is True:
-					break
-				await asyncio.sleep(0.05)
-			else:
-				pytest.fail('Local test page did not load')
-
-		# Discover which tab the unchanged first-page policy would choose.
-		default_server = make_server('first')
-		await call(default_server, 'browser_get_html')
-		default_session = default_server.browser_session
-		assert default_session is not None
-		default_id = default_session.agent_focus_target_id
-		assert default_id is not None
-		target_ids = {first.target_id, second.target_id}
-		active_id = next(target_id for target_id in target_ids if target_id != default_id)
-		await default_server._close_session(default_session.id)
-		await owner.cdp_client.send.Target.activateTarget(params={'targetId': active_id})
-
-		# Keep real-browser focus coverage within one window. Headless Chromium
-		# differs across platforms in whether a second window retains document focus;
-		# ambiguous focus combinations are covered by test_initial_active_tab.py.
-		server = make_server('active')
-		html = await call(server, 'browser_get_html')
-		session = server.browser_session
-		assert session is not None
-		assert session.agent_focus_target_id == active_id
-		assert session.session_manager.get_all_page_targets()[0].target_id != active_id
-		assert {tab.target_id for tab in await session.get_tabs()} == target_ids
-		expected_page = 'a' if active_id == first.target_id else 'b'
-		assert f'Existing page {expected_page}' in html
-
-		# Subsequent user focus changes must not silently redirect tool calls.
-		await owner.cdp_client.send.Target.activateTarget(params={'targetId': default_id})
-		assert await call(server, 'browser_get_html') == html
-		assert server.browser_session is session
-		await server._close_session(session.id)
-		assert server.browser_session is None
-		assert server.active_sessions == {}
-		assert {tab.target_id for tab in await owner.get_tabs()} == target_ids
-	finally:
-		for server in servers:
-			# Failed initialization is not tracked on main; release its event bus too.
-			if server.browser_session is not None:
-				await server.browser_session.stop()
-			await server._close_all_sessions()
-		await owner.kill()
+	monkeypatch.setattr(helpers, 'list_tabs', lambda: [{'owner': 'taken'}])
+	monkeypatch.setattr(initial_tab, '_probe', lambda *_: pytest.fail('probed another agent’s tab'))
+	with pytest.raises(RuntimeError, match='another agent'):
+		initial_tab.select_active_tab('ws://localhost')
