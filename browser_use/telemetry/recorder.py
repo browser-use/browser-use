@@ -320,10 +320,10 @@ class RunRecorder:
 		without its provider prefix."""
 		if not name or not MODEL_NAME.fullmatch(name):
 			return 'other' if name else ''
-		if self.gateway:
-			return name
 		if CREDENTIAL.search(name):
 			return 'other'
+		if self.gateway:
+			return name
 		segment = self.model.rsplit('/', 1)[-1]
 		base = segment.split(':', 1)[-1]
 		return name if base and (name == segment or name.startswith(base)) else 'other'

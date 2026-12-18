@@ -1891,6 +1891,7 @@ def test_model_names_and_provider_codes_never_carry_free_text():
 	assert rec._model_name('/home/jane/models/acme-payroll.gguf') == 'other'
 	assert rec._model_name('llama-3-70b') == 'other'  # a different model than configured: a custom endpoint's text
 	assert RunRecorder(model='bu-auto', gateway=True)._model_name('claude-opus-5') == 'claude-opus-5'
+	assert RunRecorder(model='bu-auto', gateway=True)._model_name('gsk_' + 'z' * 20) == 'other'
 
 
 def test_a_colon_tagged_model_keeps_its_name():
