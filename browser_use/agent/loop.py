@@ -73,7 +73,7 @@ from browser_use.ax import AX_PROMPT
 from browser_use.llm import gateway_llm, model_ref, skip_responses_transform
 from browser_use.logging_config import printable
 from browser_use.repl import Repl, check_mode, redact
-from browser_use.repl.session import SECRET_PLACEHOLDER, redact_forms, secret_forms
+from browser_use.repl.session import SECRET_PLACEHOLDER, SecretForm, redact_forms, secret_forms
 from browser_use.search import parse_usd
 from browser_use.telemetry.recorder import CURRENT, RunRecorder, now
 from browser_use.telemetry.stats import RunStats
@@ -1614,7 +1614,7 @@ async def run(
 	return AgentHistoryList(status, text, output, steps, duration, usage, cost, partial, error, messages, success)
 
 
-def redact_part(part: Any, forms: list[tuple[str, str]]) -> Any:
+def redact_part(part: Any, forms: Sequence[tuple[SecretForm, str]]) -> Any:
 	# content of text, thinking, retry and tool-return parts (str, or a list of str, error dicts and images), tool-call args
 	fields = ('content', 'args')
 	return replace(
