@@ -1891,6 +1891,18 @@ def test_model_names_and_provider_codes_never_carry_free_text():
 	assert rec._model_name('/home/jane/models/acme-payroll.gguf') == 'other'
 	assert rec._model_name('llama-3-70b') == 'other'  # a different model than configured: a custom endpoint's text
 	assert RunRecorder(model='bu-auto', gateway=True)._model_name('claude-opus-5') == 'claude-opus-5'
+	assert RunRecorder(model='bu-auto', gateway=True)._model_name('gsk_' + 'z' * 20) == 'other'
+
+
+def test_a_colon_tagged_model_keeps_its_name():
+	from browser_use.telemetry.recorder import RunRecorder
+
+	assert RunRecorder(model='llama3.1:8b')._model_name('llama3.1:8b') == 'llama3.1:8b'
+	assert RunRecorder(model='ollama:qwen2.5:32b')._model_name('qwen2.5:32b') == 'qwen2.5:32b'
+	assert RunRecorder(model='llama3.1:8b')._model_name('llama3.1:8b-private-text') == 'other'
+	assert RunRecorder(model='openai:')._model_name('openai:gpt-4.1') == 'other'
+	key = 'abc:sk-' + 'w' * 20
+	assert RunRecorder(model=key)._model_name(key) == 'other'
 
 
 async def test_delivery_repairs_and_retries_are_counted_at_their_raise_sites(sent, tmp_path, monkeypatch):
