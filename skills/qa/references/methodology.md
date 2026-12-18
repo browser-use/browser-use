@@ -31,6 +31,8 @@ command -v cloudflared                         # fallback that needs no account/
 
 **1. Tunnel the local port — with host-header rewrite.** ngrok is the default (already on `$PATH`); cloudflared is a friction-free alternative if installed. **Use `--host-header=rewrite`:** modern dev servers (Vite, Next, webpack, CRA) reject requests whose `Host` is an unknown public domain with a `403 Blocked request / host not allowed` (Vite's `server.allowedHosts`). Rewriting the Host to `localhost:PORT` makes the dev server see a local request. Start it in the background and read the assigned URL from ngrok's agent API — don't scrape stdout.
 
+Run the background example in a long-lived shell you will keep through cleanup. `TUNNEL_PID` is local to that shell; separate tool calls that start fresh shells cannot recover it. If a persistent shell is unavailable, have the tunnel operator keep a dedicated terminal open instead.
+
 ```bash
 # dev server is on, say, http://localhost:3000
 ngrok http 3000 --host-header=rewrite --log=stdout > /tmp/qa-ngrok.log 2>&1 &
@@ -41,8 +43,9 @@ PUBLIC_URL=$(curl -s http://localhost:4040/api/tunnels \
 echo "$PUBLIC_URL" | tee /tmp/qa-public-url.txt
 # Verify the tunnel reaches the APP, not a 403/interstitial, before spending a cloud browser:
 curl -s -H "ngrok-skip-browser-warning: true" "$PUBLIC_URL" | head -c 200
-# cloudflared alternative (no account, no interstitial): cloudflared tunnel --url http://localhost:3000
 ```
+
+If the operator uses the foreground `cloudflared` alternative, keep it in a separate terminal. Continue browser setup separately with its URL. The operator stops it from that same terminal after all dependent flows exit; do not expect a `TUNNEL_PID` for this path.
 
 For a **public** target, or when the parent supplies a reachable URL for this flow, skip tunnel setup and use that URL directly in step 2. A supplied URL is borrowed: leave its tunnel to its owner.
 
@@ -68,7 +71,7 @@ The bash `PUBLIC_URL` and the `browser-use` Python heredoc are separate processe
 
 **3. Run the QA loop below** with the same `BU_NAME` on every `browser-use` call. Replace the example name `qa` throughout with the unique name assigned to your flow, including when starting, restarting, and stopping the browser.
 
-**4. Tear down when done.** Stop only the cloud browser you started, using `stop_remote_daemon(name)` with your flow's own `BU_NAME` (not `stop_daemon`). If you started a tunnel, retain its process handle and use it to stop only that process; do not match processes by command line or port. A parent sharing one tunnel across flows waits until all dependent workers have exited, including after cancellation, before closing it. Workers given a URL never stop its tunnel.
+**4. Tear down when done.** Stop only the cloud browser you started, using `stop_remote_daemon(name)` with your flow's own `BU_NAME` (not `stop_daemon`). For a background tunnel, stop only the child you started from the same shell that holds `TUNNEL_PID`; for the manual foreground alternative, leave teardown to the operator in its dedicated terminal. Do not match processes by command line or port. A parent sharing one tunnel across flows waits until all dependent workers have exited, including after cancellation, before closing it. Workers given a URL never stop its tunnel.
 
 Gotchas specific to this path (all field-hit — don't relearn them live):
 - **`403 host not allowed` → use `--host-header=rewrite`** (see step 1). The most common first failure against a Vite/Next/webpack dev server.
