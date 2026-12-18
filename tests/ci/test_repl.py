@@ -546,6 +546,58 @@ def test_a_secret_name_with_backslashes_stays_literal_in_the_placeholder():
 	assert redact('pin 9 end', {'pin\\1': '9'}) == 'pin <secret:pin\\1> end'
 
 
+def test_nested_form_encoded_secret_is_redacted():
+	"""A form value carried inside another URL is encoded twice, and the inner form encoding writes
+	the space as '+', which the outer encoder then writes as %2B: 'p@ss w/rd!' travels as
+	'p%2540ss%2Bw%252Frd%2521'. The twice-encoding pattern covered %20 spaces only, so the nested
+	form value walked past redaction."""
+	from browser_use.repl.session import redact
+
+	secrets = {'pw': 'p@ss w/rd!'}
+	assert redact('u=/cb?pw=p%2540ss%2Bw%252Frd%2521', secrets) == 'u=/cb?pw=<secret:pw>'
+	assert redact('u=/cb?pw=p%2540ss%252Bw%252Frd%2521', secrets) == 'u=/cb?pw=<secret:pw>'  # the %2B itself encoded again
+	assert redact('u=/cb?pw=p%40ss%2Bw%2Frd%21', secrets) == 'u=/cb?pw=<secret:pw>'  # encoding depth is per character
+
+
+def test_a_secret_that_looks_like_a_url_form_marker_is_redacted_literally():
+	"""The URL-encoded form used to be marked by a '\\x00url\\x00' string prefix, so a secret value
+	beginning with that prefix was itself read as a pattern: '\\x00url\\x00abc[' aborted redaction
+	with a regex error, and '\\x00url\\x00a.c' redacted any 'a?c' text. Forms are told apart by
+	type now, never by their text."""
+	from browser_use.repl.session import redact
+
+	assert redact('leak \x00url\x00abc[ end', {'pw': '\x00url\x00abc['}) == 'leak <secret:pw> end'
+	assert redact('axc', {'pw': '\x00url\x00a.c'}) == 'axc'
+	assert redact('x \x00url\x00a.c y', {'pw': '\x00url\x00a.c'}) == 'x <secret:pw> y'
+
+
+def test_the_streaming_redactor_holds_back_only_the_longest_matchable_secret_text(tmp_path):
+	"""_pump holds back the tail that could still grow into a secret. The URL form's regex source is
+	some twenty times the text it can match, and using its length as the hold-back kept that much
+	output buffered, so a large secret held back a disproportionate tail. The hold-back is the
+	longest text any form can match: five characters per secret byte, the twice-encoded form."""
+	import os
+	import threading
+	import time
+
+	from browser_use.repl.worker import _pump
+
+	rfd, wfd = os.pipe()
+	path = tmp_path / 'cell.txt'
+	pump = threading.Thread(target=_pump, args=(rfd, path, [('pw', 'hunter2-Zq9')]), daemon=True)
+	pump.start()
+	try:
+		os.write(wfd, b'a' * 10_000)
+		deadline = time.time() + 10
+		while time.time() < deadline and (not path.exists() or path.stat().st_size < 10_000 - 54):
+			time.sleep(0.02)
+		assert path.stat().st_size >= 10_000 - 54  # at most 5 * 11 - 1 = 54 characters held back
+	finally:
+		os.close(wfd)
+		pump.join(timeout=10)
+	assert path.read_text(encoding='utf-8') == 'a' * 10_000
+
+
 async def test_close_kills_cell_processes_after_the_worker_died(tmp_path):
 	"""Roast r2-4: close() killed the process tree only while the worker was alive; after a worker crash a process a
 	cell started kept running (and could keep driving the browser)."""

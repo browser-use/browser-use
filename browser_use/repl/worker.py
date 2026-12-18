@@ -51,6 +51,7 @@ from browser_use.repl.page_info import install as install_page_info
 from browser_use.repl.session import (
 	MAX_OUTPUT_CHARS,
 	SECRET_PLACEHOLDER,
+	_UrlForm,
 	clip,
 	domain_matches,
 	redact,
@@ -1168,8 +1169,10 @@ def _pump(rfd: int, path: Path, secrets: list, mode: str = 'w') -> None:
 	"""Copy a cell's output pipe into its file, redacting on the way, so secret values never reach the disk even
 	when the cell is killed. Holds back only the tail that could be the start of a secret."""
 	forms = secret_forms(secrets)
-	keep = max((len(f) for f, _ in forms), default=1) - 1
-	by_line = not any('\n' in f for f, _ in forms)  # then a secret never spans a newline
+	keep = max((f.max_len if isinstance(f, _UrlForm) else len(f) for f, _ in forms), default=1) - 1
+	by_line = not any(
+		f.newline if isinstance(f, _UrlForm) else '\n' in f for f, _ in forms
+	)  # then a secret never spans a newline
 	decoder, buf = codecs.getincrementaldecoder('utf-8')('replace'), ''
 	with open(path, mode, encoding='utf-8', newline='') as out:  # Windows: the cell already wrote \r\n; no \r\r\n
 		while True:

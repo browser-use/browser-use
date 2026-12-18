@@ -31,9 +31,9 @@ import sys
 import time
 import urllib.parse
 import weakref
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable, Sequence
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, NamedTuple, cast
 
 from browser_use import search as web
 
@@ -155,12 +155,13 @@ def _base64_cores(b: bytes) -> list[str]:
 	return cores
 
 
-def secret_forms(values: Secrets) -> list[tuple[str, str]]:
+def secret_forms(values: Secrets) -> list[tuple[SecretForm, str]]:
 	"""(form, name) for each secret value; its JSON-, repr()- and HTML-escaped forms (a value with quotes, backslashes,
 	newlines, & or < no longer matches once serialized); its lower- and upper-case forms (a site shows an email
 	lowercased); and its reversed, base64 (also inside a longer base64 string), hex and URL-encoded forms. Longest
-	first."""
+	matchable text first."""
 	forms: dict[str, str] = {}
+	url_forms: dict[str, tuple[_UrlForm, str]] = {}  # pattern source -> (form, name): one pattern per distinct value
 	for name, value, _ in scoped_secrets(values):
 		if not value:
 			continue
@@ -177,14 +178,17 @@ def secret_forms(values: Secrets) -> list[tuple[str, str]]:
 			# leaves them literal, form posts keep * but escape ~ and !), so listing encoder outputs
 			# never closes: a partially encoded value, or one encoded twice inside a redirect target,
 			# walked past redaction. The URL form is one pattern matching on what the text decodes to
-			# (_url_encoded_pattern), marked so redact_forms can tell it from a literal form.
-			for form in (value[::-1], b64, b64.rstrip('='), base64.urlsafe_b64encode(b).decode(), b.hex(), b.hex().upper(), _URL_FORM_MARKER + _url_encoded_pattern(value)):  # fmt: skip
+			# (_url_encoded_pattern), kept as a _UrlForm apart from the literal forms.
+			for form in (value[::-1], b64, b64.rstrip('='), base64.urlsafe_b64encode(b).decode(), b.hex(), b.hex().upper()):  # fmt: skip
 				forms.setdefault(form, name)
+			url_form = _url_encoded_pattern(value)
+			url_forms.setdefault(url_form.pattern.pattern, (url_form, name))
 		if len(value) >= 6:  # shorter values give cores of 4-6 characters, which occur by chance in any base64 blob
 			for text in dict.fromkeys((value, escaped[0])):  # as is, and as it sits in base64 of JSON
 				for form in _base64_cores(text.encode()):
 					forms.setdefault(form, name)
-	return sorted(forms.items(), key=lambda kv: -len(kv[0]))
+	combined: list[tuple[SecretForm, str]] = [*forms.items(), *url_forms.values()]
+	return sorted(combined, key=lambda kv: -(kv[0].max_len if isinstance(kv[0], _UrlForm) else len(kv[0])))
 
 
 def redact(text: Any, values: Secrets) -> Any:
@@ -193,13 +197,25 @@ def redact(text: Any, values: Secrets) -> Any:
 	return redact_forms(text, secret_forms(values))
 
 
-_URL_FORM_MARKER = '\x00url\x00'  # prefixes the one URL-encoded form in secret_forms: a pattern, not literal text
+class _UrlForm(NamedTuple):
+	"""A secret's URL-encoded form: a pattern over what the text decodes to, kept apart from the literal
+	forms by type so no secret value can be mistaken for one. max_len is the longest text the pattern
+	can match (the twice-encoded form: five characters per UTF-8 byte), which is what the streaming
+	redactor holds back, never the pattern's own length."""
+
+	pattern: re.Pattern[str]
+	max_len: int
+	newline: bool  # a match can span a newline: the value holds one
 
 
-def _url_encoded_pattern(value: str) -> str:
-	"""value as a regex matching every percent-encoding of it: each character literal or as %xx of its
-	UTF-8 bytes (either hex case, once or twice encoded), a space also as '+'. It only matches text
-	that decodes to value, so it cannot redact anything the literal value would not."""
+SecretForm = str | _UrlForm  # a literal form, or the URL-encoded pattern form
+
+
+def _url_encoded_pattern(value: str) -> _UrlForm:
+	"""value as a pattern matching every percent-encoding of it: each character literal or as %xx of its
+	UTF-8 bytes (either hex case, once or twice encoded), a space also as '+' or as the '+' an outer
+	encoder made of a form post's '+' (%2B, itself once or twice encoded). It only matches text that
+	decodes to value, so it cannot redact anything the literal value would not."""
 
 	def hex_case(byte: int) -> str:
 		return ''.join(f'[{c.lower()}{c.upper()}]' if c.isalpha() else c for c in f'{byte:02X}')
@@ -208,12 +224,12 @@ def _url_encoded_pattern(value: str) -> str:
 	for ch in value:
 		alts = [re.escape(ch), ''.join('%(?:25)?' + hex_case(byte) for byte in ch.encode())]
 		if ch == ' ':
-			alts.append(r'\+')
+			alts.extend((r'\+', r'%(?:25)?2[Bb]'))
 		out.append('(?:' + '|'.join(alts) + ')')
-	return ''.join(out)
+	return _UrlForm(re.compile(''.join(out)), 5 * len(value.encode()), '\n' in value)
 
 
-def redact_forms(text: Any, forms: list[tuple[str, str]]) -> Any:
+def redact_forms(text: Any, forms: Sequence[tuple[SecretForm, str]]) -> Any:
 	"""redact() with precomputed secret_forms()."""
 	if isinstance(text, list):
 		return [redact_forms(t, forms) for t in text]
@@ -225,10 +241,10 @@ def redact_forms(text: Any, forms: list[tuple[str, str]]) -> Any:
 		placeholder = f'<secret:{name}>'
 		# A callable replacement, never the placeholder as a template: a secret name holding a backslash
 		# group reference (pw\g<0>) would otherwise put the matched secret back into the output.
-		if len(form) < SHORT_SECRET:  # a 1-3 character value only as a whole word: '9' must not turn 2019 into 201<secret>
+		if isinstance(form, _UrlForm):  # the URL-encoded form: a pattern over what the text decodes to
+			text = form.pattern.sub(lambda _m, placeholder=placeholder: placeholder, text)
+		elif len(form) < SHORT_SECRET:  # a 1-3 character value only as a whole word: '9' must not turn 2019 into 201<secret>
 			text = re.sub(rf'(?<![^\W_]){re.escape(form)}(?![^\W_])', lambda _m, placeholder=placeholder: placeholder, text)
-		elif form.startswith(_URL_FORM_MARKER):  # the URL-encoded form: a pattern over what the text decodes to
-			text = re.sub(form[len(_URL_FORM_MARKER) :], lambda _m, placeholder=placeholder: placeholder, text)
 		else:
 			text = text.replace(form, placeholder)
 	return text

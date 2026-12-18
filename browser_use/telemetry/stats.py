@@ -16,15 +16,18 @@ import sys
 import sysconfig
 import warnings
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from functools import cache, lru_cache
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path, PurePath
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import quote, quote_plus
 
 from browser_use.domains import parse_url
+
+if TYPE_CHECKING:
+	from browser_use.repl.session import SecretForm
 
 MAX_KEYS = 50  # per map or list: a run that visits 10k hosts sends the 50 most frequent
 MAX_NAME = 64  # characters per name
@@ -210,7 +213,7 @@ def scrub_secrets(value: Any) -> Any:
 
 
 def scrub(
-	text: Any, forms: list[tuple[str, str]], limit: int, task: str | list[str] = '', typed: list[str] | tuple = ()
+	text: Any, forms: Sequence[tuple[SecretForm, str]], limit: int, task: str | list[str] = '', typed: list[str] | tuple = ()
 ) -> str | None:
 	"""Text as sent: the task text (or each of the agent's tasks) quoted whole, and each run of TASK_WORDS of its
 	words, as <task>; the run's secrets as <secret:name> (redact_forms with its secret_forms); text the agent typed
@@ -227,7 +230,18 @@ def scrub(
 	text = str(text)
 	tasks = tuple(t for t in ([task] if isinstance(task, str) else task) if t)
 	typed = tuple(dict.fromkeys(t for t in (str(t).strip() for t in typed if t) if len(t) >= MIN_TYPED))  # 'q\n' submits q
-	window = 64 * limit + max([0, *map(len, tasks), *(3 * len(t) for t in typed), *(len(f) for f, _ in forms)]) + 64
+	window = (
+		64 * limit
+		+ max(
+			[
+				0,
+				*map(len, tasks),
+				*(3 * len(t) for t in typed),
+				*((len(f) if isinstance(f, str) else f.max_len) for f, _ in forms),
+			]
+		)
+		+ 64
+	)
 	if len(text) > window:
 		head = _scrub(text[:window], forms, tasks, typed)
 		if len(head) >= 2 * limit + window // 2:  # what is sent ends well before what was cut
@@ -235,7 +249,7 @@ def scrub(
 	return _scrub(text, forms, tasks, typed)[:limit]
 
 
-def _scrub(text: str, forms: list[tuple[str, str]], tasks: tuple[str, ...], typed: tuple[str, ...]) -> str:
+def _scrub(text: str, forms: Sequence[tuple[SecretForm, str]], tasks: tuple[str, ...], typed: tuple[str, ...]) -> str:
 	from browser_use.repl.session import redact_forms
 
 	out = text
@@ -307,7 +321,7 @@ def _word(w: str) -> str:
 
 
 @lru_cache(maxsize=4)  # one event scrubs up to 71 texts with the same tasks
-def _task_grams(tasks: tuple[str, ...], forms: tuple[tuple[str, str], ...]) -> frozenset[int]:
+def _task_grams(tasks: tuple[str, ...], forms: tuple[tuple[SecretForm, str], ...]) -> frozenset[int]:
 	"""Hashes of every TASK_WORDS-word run (a hash, not the words: 50 typed texts of 64k characters are 600k runs; a
 	collision only scrubs an extra run)."""
 	from browser_use.repl.session import redact_forms
@@ -320,7 +334,7 @@ def _task_grams(tasks: tuple[str, ...], forms: tuple[tuple[str, str], ...]) -> f
 	return frozenset(grams)
 
 
-def _task_runs(text: str, tasks: tuple[str, ...], forms: list[tuple[str, str]], placeholder: str = '<task>') -> str:
+def _task_runs(text: str, tasks: tuple[str, ...], forms: Sequence[tuple[SecretForm, str]], placeholder: str = '<task>') -> str:
 	"""Each run of TASK_WORDS or more of a task's words in a row (case and edge punctuation aside) as one <task>: a
 	result that quotes most of the task, or the task without its last sentence, still never sends it. Typed texts the
 	same way, as <typed>."""
