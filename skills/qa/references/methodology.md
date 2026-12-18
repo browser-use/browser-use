@@ -34,6 +34,7 @@ command -v cloudflared                         # fallback that needs no account/
 ```bash
 # dev server is on, say, http://localhost:3000
 ngrok http 3000 --host-header=rewrite --log=stdout > /tmp/qa-ngrok.log 2>&1 &
+TUNNEL_PID=$!  # Keep the PID of this run's tunnel for teardown.
 sleep 3
 PUBLIC_URL=$(curl -s http://localhost:4040/api/tunnels \
   | python3 -c 'import sys,json; print(json.load(sys.stdin)["tunnels"][0]["public_url"])')
@@ -43,7 +44,7 @@ curl -s -H "ngrok-skip-browser-warning: true" "$PUBLIC_URL" | head -c 200
 # cloudflared alternative (no account, no interstitial): cloudflared tunnel --url http://localhost:3000
 ```
 
-For a **public** target, skip the tunnel — just use the URL directly in step 2.
+For a **public** target, or when the parent supplies a reachable URL for this flow, skip tunnel setup and use that URL directly in step 2. A supplied URL is borrowed: leave its tunnel to its owner.
 
 **2. Spin up a cloud browser — with the BU proxy DISABLED — and drive the public URL.** `start_remote_daemon` creates the cloud browser and wires the daemon to `BU_NAME`; with `BH_OPEN_LIVE_URL=1` it also prints its `liveUrl` and opens it locally so the user can watch (off by default in `browser-use`: the URL grants control of the browser). **Pass `proxyCountryCode=None`:** Browser Use's default residential proxy mangles ngrok's TLS, so the cloud browser lands on `chrome-error://` / `ERR_SSL_PROTOCOL_ERROR` even though `curl` and other sites work fine. Disabling the proxy fixes it.
 
@@ -65,9 +66,9 @@ PY
 
 The bash `PUBLIC_URL` and the `browser-use` Python heredoc are separate processes — interpolate the URL into the heredoc (note the **unquoted** `<<PY` above so `$PUBLIC_URL` expands), or read it from the temp file. On the cloud browser there's no user tab to clobber, so `goto_url` is fine. If you must change browser options later (e.g. toggle the proxy), `stop_remote_daemon("qa")` first — `start_remote_daemon` errors if a daemon for that name is already running.
 
-**3. Run the QA loop below** with `BU_NAME=qa` on every `browser-use` call.
+**3. Run the QA loop below** with the same `BU_NAME` on every `browser-use` call. Replace the example name `qa` throughout with the unique name assigned to your flow, including when starting, restarting, and stopping the browser.
 
-**4. Tear down when done.** Kill the tunnel (`pkill -f "ngrok http 3000"`) and stop the cloud browser — it bills until its timeout. Call **`stop_remote_daemon("qa")`** (that's the function name — *not* `stop_daemon`); it stops the browser `browser-use` recorded for that name, even if its daemon died. Only touch the daemon/browser **you** created: stale numbered daemons or sockets from prior runs (`bu-qa1…`) may belong to other sessions — pick a clean, unique `BU_NAME` and don't stop browsers you didn't start.
+**4. Tear down when done.** Stop only the cloud browser you started, using `stop_remote_daemon(name)` with your flow's own `BU_NAME` (not `stop_daemon`). If you started a tunnel, retain its process handle and use it to stop only that process; do not match processes by command line or port. A parent sharing one tunnel across flows waits until all dependent workers have exited, including after cancellation, before closing it. Workers given a URL never stop its tunnel.
 
 Gotchas specific to this path (all field-hit — don't relearn them live):
 - **`403 host not allowed` → use `--host-header=rewrite`** (see step 1). The most common first failure against a Vite/Next/webpack dev server.
@@ -76,7 +77,7 @@ Gotchas specific to this path (all field-hit — don't relearn them live):
 - **Dev-instance config is not the app's fault.** A dev server may point at a staging/test backend via `.env` (e.g. `VITE_BU_API_BASE`), so a prod credential 401s. Confirm *which backend* the instance targets before scoring an auth failure as a bug — the app may be faithfully rendering a legitimate upstream error.
 - **The interstitial is not your app — and the skip header is per-tab.** `Network.setExtraHTTPHeaders` applies only to the *current* target, so any **new tab the app opens** (clicking a tile, `target=_blank`, OAuth popups, `window.open`) starts without it and lands on ngrok's `ERR_NGROK_6024` "You are about to visit" page. Re-apply `cdp("Network.setExtraHTTPHeaders", headers={"ngrok-skip-browser-warning":"true"})` on each new target before reading it — or sidestep the whole class by tunneling with **cloudflared**, which has no interstitial. Either way, don't QA the warning page.
 - **Latency is added.** Tunnel + cloud-browser adds round-trips; don't score raw load time harshly unless it's egregiously slow.
-- **Parallel targets:** one port → one tunnel → one `start_remote_daemon(name)` with a distinct `BU_NAME` each, run as separate subagents (the browser-use skill, `browser-use skill show`, covers the remote-browser fan-out pattern).
+- **Parallel flows:** one owned tunnel per local target, not per flow. Each flow uses a separate browser session and a distinct `BU_NAME`, including when several flows share the same tunnel.
 
 ## The loop
 
