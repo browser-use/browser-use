@@ -2570,10 +2570,8 @@ class DefaultActionWatchdog(BaseWatchdog):
 					await self._dispatch_key_event(cdp_session, 'keyDown', mod)
 
 				# Chrome on macOS only runs Cmd editing shortcuts when the key event names the command
-				commands = None
-				if 'Meta' in modifiers and await self._is_macos_browser(cdp_session):
-					command = _MACOS_META_EDITING_COMMANDS.get((frozenset(modifiers), main_key.lower()))
-					commands = [command] if command else None
+				command = _MACOS_META_EDITING_COMMANDS.get((frozenset(modifiers), main_key.lower()))
+				commands = [command] if command and await self._is_macos_browser(cdp_session) else None
 
 				# Press main key with modifiers bitmask
 				await self._dispatch_key_event(cdp_session, 'keyDown', main_key, modifier_value, commands=commands)
