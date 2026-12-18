@@ -1893,6 +1893,13 @@ def test_model_names_and_provider_codes_never_carry_free_text():
 	assert RunRecorder(model='bu-auto', gateway=True)._model_name('claude-opus-5') == 'claude-opus-5'
 
 
+def test_a_colon_tagged_model_keeps_its_name():
+	from browser_use.telemetry.recorder import RunRecorder
+
+	assert RunRecorder(model='llama3.1:8b')._model_name('llama3.1:8b') == 'llama3.1:8b'
+	assert RunRecorder(model='ollama:qwen2.5:32b')._model_name('qwen2.5:32b') == 'qwen2.5:32b'
+
+
 async def test_delivery_repairs_and_retries_are_counted_at_their_raise_sites(sent, tmp_path, monkeypatch):
 	no_browser(monkeypatch)
 	model, _ = script(

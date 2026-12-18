@@ -316,11 +316,12 @@ class RunRecorder:
 
 	def _model_name(self, name: str) -> str:
 		"""The model a response named, when it cannot be a local path or text a custom endpoint made up: through the
-		gateway, or a name that starts with the configured model's last path segment."""
+		gateway, or a name that starts with the configured model's last path segment, with or without a provider prefix."""
 		if not name or not MODEL_NAME.fullmatch(name):
 			return 'other' if name else ''
-		base = self.model.rsplit('/', 1)[-1].rsplit(':', 1)[-1]
-		return name if self.gateway or (base and name.startswith(base)) else 'other'
+		segment = self.model.rsplit('/', 1)[-1]
+		bases = tuple(base for base in (segment, segment.split(':', 1)[-1]) if base)
+		return name if self.gateway or name.startswith(bases) else 'other'
 
 
 def _code(code: Any) -> str:
