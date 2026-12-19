@@ -71,8 +71,10 @@ def set_files(cdp, object_id: str, path, remote: bool) -> int:
 			arguments=[{'value': a} for a in args],
 			returnByValue=True,
 		)
-		if r.get('exceptionDetails'):
-			raise RuntimeError(f'upload_file: {r["exceptionDetails"].get("text", "the page refused the files")}')
+		if details := r.get('exceptionDetails'):
+			exc_desc = (details.get('exception') or {}).get('description')
+			message = exc_desc or details.get('text') or 'the page refused the files'
+			raise RuntimeError(f'upload_file: {message}')
 		return r.get('result', {}).get('value')
 
 	if not remote:
