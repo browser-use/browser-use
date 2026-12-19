@@ -161,6 +161,14 @@ def test_redact_longest_first():
 	assert redact(None, {'a': 'b'}) is None
 
 
+def test_a_secret_with_a_lone_surrogate_is_redacted_not_a_crash():
+	"""A secret from JSON or surrogateescape can hold a lone surrogate: encoding it for the base64 and hex forms raised
+	UnicodeEncodeError, which ended the run at delivery."""
+	secret = 'hunter2-\ud800-Zq9'
+	assert redact(f'before {secret} after', {'pw': secret}) == 'before <secret:pw> after'
+	assert redact({'k': secret}, {'pw': secret}) == {'k': '<secret:pw>'}
+
+
 @pytest.mark.parametrize('mode', ['bad'])
 def test_bad_mode_raises(tmp_path, mode):
 	with pytest.raises(ValueError):
