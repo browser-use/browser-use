@@ -14,6 +14,11 @@ _RELEASE = 'aqua:Mattbusel/throng@0.5.20'
 
 
 async def _run(*cmd: str, data: bytes = b'') -> bytes:
+	if sys.platform == 'win32':
+		import ctypes
+
+		from browser_use.repl.session import _job_for, _kill_tree
+
 	process = await asyncio.create_subprocess_exec(
 		*cmd,
 		stdin=asyncio.subprocess.PIPE,
@@ -21,14 +26,25 @@ async def _run(*cmd: str, data: bytes = b'') -> bytes:
 		stderr=asyncio.subprocess.DEVNULL,
 		start_new_session=sys.platform != 'win32',
 	)
+	job = _job_for(process.pid) if sys.platform == 'win32' else None
 	try:
-		output, _ = await process.communicate(data)
+		try:
+			output, _ = await process.communicate(data)
+		finally:
+			# Close the kill-on-close job before waiting on any inherited pipes.
+			if sys.platform == 'win32' and job is not None:
+				ctypes.windll.kernel32.CloseHandle(job)
 	except BaseException:
 		# A check can keep stdout open even after its direct parent exits.
 		with suppress(ProcessLookupError):
 			if sys.platform != 'win32':
 				os.killpg(process.pid, signal.SIGKILL)
-			elif process.returncode is None:
+			elif job is None and process.returncode is None:
+				# Job assignment can be denied by the host. Try taskkill /T
+				# while this process still owns its PID, then fall back to kill.
+				with suppress(OSError):
+					await asyncio.to_thread(_kill_tree, process.pid)
+			if process.returncode is None:
 				process.kill()
 		await process.wait()
 		raise

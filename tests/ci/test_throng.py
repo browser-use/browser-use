@@ -50,6 +50,7 @@ async def test_failed_judgement_overrides_agent_success_without_forwarding_page_
 	answer = await plan_regression(result, scenario='--yes\ncart missing', repo=tmp_path, install=True)
 	assert answer == 'Check the cart.'
 	assert run.await_args_list[0].args == ('mise', '--no-config', 'install', 'aqua:Mattbusel/throng@0.5.20')
+	assert run.await_args is not None
 	assert run.await_args.args == (binary, '--repo', str(tmp_path.resolve()), '--mode', 'plan', '--json', '-p', '-')
 	task = run.await_args.kwargs['data']
 	assert b'cart missing' in task and b'judge rejected' in task and b'secret' not in task
@@ -61,13 +62,15 @@ async def test_incomplete_plan_is_never_forwarded(result, tmp_path, monkeypatch)
 	monkeypatch.setattr('browser_use.agent.throng._run', run)
 	with pytest.raises(RuntimeError, match='complete regression plan'):
 		await plan_regression(result, scenario='review', repo=tmp_path)
-	assert run.await_count == 1 and run.await_args.args[0] == 'throng'
+	assert run.await_count == 1 and run.await_args is not None and run.await_args.args[0] == 'throng'
 
 
-@pytest.mark.skipif(os.name != 'posix', reason='POSIX process groups')
 async def test_throng_cancellation_stops_descendants(tmp_path):
-	import fcntl
 	import sys
+
+	if sys.platform == 'win32':
+		pytest.skip('POSIX process groups')
+	import fcntl
 
 	from browser_use.agent.throng import _run
 
@@ -99,3 +102,41 @@ async def test_throng_cancellation_stops_descendants(tmp_path):
 					break
 				except BlockingIOError:
 					await asyncio.sleep(0.01)
+
+
+@pytest.mark.skipif(os.name != 'nt', reason='Windows job objects')
+async def test_throng_cancellation_stops_windows_descendant_after_parent_exits(tmp_path):
+	import sys
+
+	from browser_use.agent.throng import _run
+
+	# An inherited stdout handle can outlive the CLI. Windows prevents deletion
+	# of this file until the child closes its handle or exits.
+	lock = tmp_path / 'lock'
+	child = "import sys, time; f = open(sys.argv[1], 'w'); f.write('ready'); f.flush(); time.sleep(5)"
+	task = asyncio.create_task(
+		_run(
+			sys.executable,
+			'-c',
+			'import subprocess, sys; subprocess.Popen(sys.argv[1:])',
+			sys.executable,
+			'-c',
+			child,
+			str(lock),
+		)
+	)
+	try:
+		async with asyncio.timeout(4):
+			while not lock.exists() or not lock.read_text():  # noqa: ASYNC110 - wait for the child to hold the file
+				await asyncio.sleep(0.01)
+	finally:
+		task.cancel()
+		with pytest.raises(asyncio.CancelledError):
+			await task
+	async with asyncio.timeout(1):
+		while True:
+			try:
+				lock.unlink()
+				break
+			except PermissionError:
+				await asyncio.sleep(0.01)
