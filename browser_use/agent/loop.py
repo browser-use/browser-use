@@ -1249,7 +1249,7 @@ async def _compact(s: Session, messages: list[ModelMessage], request_context: Mo
 	archive = {'version': 1, 'summary': response.text, 'covered_messages': cut, 'messages': plain}
 	path.write_text(json.dumps(redact(archive, s.repl.secrets), ensure_ascii=False), encoding='utf-8')
 	users = [p.content for m in messages[:cut] if isinstance(m, ModelRequest) for p in m.parts if isinstance(p, UserPromptPart)]
-	text = CHECKPOINT.format(path=json.dumps(str(path)), summary=json.dumps(response.text), users=json.dumps(users, default=str))
+	text = CHECKPOINT.format(path=_js(str(path)), summary=_js(response.text), users=_js(users))
 	checkpoint = ModelRequest(parts=[UserPromptPart(text)])
 	if _chars([checkpoint, *messages[cut:]]) >= _chars(_projected(s, messages)):
 		raise ValueError('it did not reduce the context; the original evidence was retained')
