@@ -838,7 +838,11 @@ class StreamedRequest(WrapperModel):
 				if not (item := _unreadable_compaction(e, messages, guessed)):
 					raise
 				if s:
-					retries = (model_settings or {}).get('max_retries', self.client.max_retries)
+					retries = (model_settings or {}).get('max_retries')
+					if retries is None:
+						retries = getattr(getattr(self, 'client', None), 'max_retries', 0)
+					if retries is None:
+						retries = 0
 					_charge(s, e, retries)
 					s.rejected_items.add(item)
 					model_settings = {
