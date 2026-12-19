@@ -1234,3 +1234,44 @@ async def test_a_none_delivered_for_a_nullable_schema_is_the_result(tmp_path):
 	result = await run(build_agent(model, output_type=_Authors | None), 'task', session, 'function:x')
 	assert (len(seen), result.status, result.output, result.text, result.success) == (3, 'completed', None, 'null', False)
 	assert result.partial == {'authors': ['partial']}  # still there to read, never the result
+
+
+def test_wrapped_models_preserve_model_kind_settings_and_deadlines(tmp_path):
+	"""WrapperModel (such as ConcurrencyLimitedModel) should not fall into the 'other' model branch."""
+	from pydantic_ai.models.concurrency import ConcurrencyLimitedModel
+	from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
+	from pydantic_ai.models.openrouter import OpenRouterModel
+	from pydantic_ai.providers.openai import OpenAIProvider
+	from pydantic_ai.providers.openrouter import OpenRouterProvider
+
+	provider = OpenAIProvider(api_key='sk-test')
+	responses = ConcurrencyLimitedModel(OpenAIResponsesModel('gpt-5', provider=provider), limiter=2)
+	chat = ConcurrencyLimitedModel(OpenAIChatModel('gpt-6-luna', provider=provider), limiter=2)
+	openrouter = ConcurrencyLimitedModel(
+		OpenRouterModel('anthropic/claude-sonnet-4-6', provider=OpenRouterProvider(api_key='or-test')),
+		limiter=2,
+	)
+
+	assert loop.model_kind(responses) == 'responses'
+	assert loop.model_kind(chat) == 'chat'
+	assert loop.model_kind(openrouter) == 'chat'
+
+	responses_agent = build_agent(responses)
+	assert responses_agent.model_settings is not None
+	assert responses_agent.model_settings.get('openai_store') is False
+	assert 'thinking' not in responses_agent.model_settings
+	assert isinstance(loop.StreamResponses().get_wrapper_model(responses), loop.StreamedRequest)
+
+	chat_agent = build_agent(chat)
+	assert chat_agent.model_settings is not None
+	assert chat_agent.model_settings.get('openai_reasoning_effort') == 'none'
+	assert 'thinking' not in chat_agent.model_settings
+
+	openrouter_agent = build_agent(openrouter)
+	assert openrouter_agent.model_settings is not None
+	assert openrouter_agent.model_settings.get('cache') is True
+
+	deadlines: dict[str, object] = {}
+	loop._deadlines(Session(repl=FakeRepl(tmp_path)), deadlines, responses, loop.MODEL_TIMEOUT_S)
+	assert 'first_event_timeout' in deadlines
+	assert deadlines['request_timeout'] == loop.STREAM_TIMEOUT_S
