@@ -1,3 +1,5 @@
+import asyncio
+import os
 from unittest.mock import AsyncMock
 
 import pytest
@@ -60,3 +62,40 @@ async def test_incomplete_plan_is_never_forwarded(result, tmp_path, monkeypatch)
 	with pytest.raises(RuntimeError, match='complete regression plan'):
 		await plan_regression(result, scenario='review', repo=tmp_path)
 	assert run.await_count == 1 and run.await_args.args[0] == 'throng'
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='POSIX process groups')
+async def test_throng_cancellation_stops_descendants(tmp_path):
+	import fcntl
+	import sys
+
+	from browser_use.agent.throng import _run
+
+	# The child inherits stdout and holds the lock after its parent exits.
+	lock = tmp_path / 'lock'
+	child = (
+		"import fcntl, sys, time; f = open(sys.argv[1], 'w'); "
+		"fcntl.flock(f, fcntl.LOCK_EX); f.write('ready'); f.flush(); time.sleep(15)"
+	)
+	command = [
+		sys.executable,
+		'-c',
+		'import subprocess, sys; subprocess.Popen(sys.argv[1:])',
+		sys.executable,
+		'-c',
+		child,
+		str(lock),
+	]
+	async with asyncio.timeout(5):
+		async with asyncio.TaskGroup() as group:
+			task = group.create_task(_run(*command))
+			while not lock.exists() or not lock.read_text():  # noqa: ASYNC110 - file written by a separate process
+				await asyncio.sleep(0.01)
+			task.cancel()
+		with lock.open() as stream:
+			while True:
+				try:
+					fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+					break
+				except BlockingIOError:
+					await asyncio.sleep(0.01)

@@ -2,6 +2,10 @@
 
 import asyncio
 import json
+import os
+import signal
+import sys
+from contextlib import suppress
 from pathlib import Path
 
 from browser_use.agent.views import AgentHistoryList
@@ -11,13 +15,21 @@ _RELEASE = 'aqua:Mattbusel/throng@0.5.20'
 
 async def _run(*cmd: str, data: bytes = b'') -> bytes:
 	process = await asyncio.create_subprocess_exec(
-		*cmd, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL
+		*cmd,
+		stdin=asyncio.subprocess.PIPE,
+		stdout=asyncio.subprocess.PIPE,
+		stderr=asyncio.subprocess.DEVNULL,
+		start_new_session=sys.platform != 'win32',
 	)
 	try:
 		output, _ = await process.communicate(data)
 	except BaseException:
-		if process.returncode is None:
-			process.kill()
+		# A check can keep stdout open even after its direct parent exits.
+		with suppress(ProcessLookupError):
+			if sys.platform != 'win32':
+				os.killpg(process.pid, signal.SIGKILL)
+			elif process.returncode is None:
+				process.kill()
 		await process.wait()
 		raise
 	if process.returncode:
