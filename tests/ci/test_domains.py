@@ -176,6 +176,15 @@ def test_invalid_urls_are_blocked():
 		assert not ok(url, ['example.com']), url
 
 
+def test_a_host_with_a_numeric_last_label_and_a_non_ascii_character_is_not_an_ipv4_address():
+	"""canonical_host read any host ending in a number as IPv4, and socket.inet_aton raises UnicodeEncodeError for a
+	lone surrogate (a JSON escape Python decoded) and ValueError for a NUL byte: parse_url crashed for both."""
+	assert not ok('https://\ud800.1/', ['example.com'])
+	assert not ok('https://a\x00b.3/', ['example.com'])
+	assert not ok('https://example.com/', ['\ud800.1'])
+	assert ok('https://0x7f.1/', ['127.0.0.1'])  # the IPv4 forms still normalize
+
+
 # Fixed or added in 1.0
 
 

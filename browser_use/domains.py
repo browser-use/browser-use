@@ -65,8 +65,8 @@ def canonical_host(host: str) -> str:
 	with contextlib.suppress(ValueError):
 		return str(ipaddress.ip_address(h))
 	labels = h.split('.')
-	if re.fullmatch(r'\d+|0x[0-9a-f]*', labels[-1]):  # WHATWG: a host ending in a number is an IPv4 address
-		with contextlib.suppress(OSError):
+	if h.isascii() and re.fullmatch(r'\d+|0x[0-9a-f]*', labels[-1]):  # WHATWG: a host ending in a number is an IPv4 address
+		with contextlib.suppress(OSError, ValueError):  # inet_aton: a NUL byte raises ValueError, not OSError
 			return socket.inet_ntoa(socket.inet_aton(h))
 	if not h.isascii():
 		with contextlib.suppress(idna.IDNAError, UnicodeError):
