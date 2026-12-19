@@ -435,14 +435,19 @@ def _outputs(output_type: Any) -> list[Any]:
 	]
 
 
+def _unwrap_model(model: Any) -> Any:
+	while isinstance(model, WrapperModel):
+		model = model.wrapped
+	return model
+
+
 def strict_tools(model: Any, tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
 	"""Pydantic AI (2.66) sends "strict": true on every tool of an OpenAI-API model whose profile schema transformer only
 	inlines $defs (OpenRouter amazon/, qwen/, meta-llama/, z-ai/glm-5.3): that transformer never finds a schema strict-
 	incompatible. Bedrock enforces strict mode, so 'openrouter:amazon/ergo-1.0' 400ed on finish's optional success. There a
 	tool OpenAI's rules reject goes out without strict and with its schema unchanged, as on openai/ models. Every other
 	model's tools are untouched. Delete once Pydantic AI stops inferring strict there."""
-	while isinstance(model, WrapperModel):
-		model = model.wrapped
+	model = _unwrap_model(model)
 	transformer = model.profile.get('json_schema_transformer')
 	if not (
 		isinstance(model, (OpenAIChatModel, OpenAIResponsesModel))
@@ -464,9 +469,7 @@ def strict_tools(model: Any, tool_defs: list[ToolDefinition]) -> list[ToolDefini
 
 def _uses_openai_sdk(model: Model) -> bool:
 	# The error hook can see a wrapper (streaming, concurrency limits, instrumentation).
-	while isinstance(model, WrapperModel):
-		model = model.wrapped
-	return isinstance(model, (OpenAIChatModel, OpenAIResponsesModel))
+	return isinstance(_unwrap_model(model), (OpenAIChatModel, OpenAIResponsesModel))
 
 
 def _sdk_retries(request: ModelRequestContext) -> int:
@@ -810,7 +813,7 @@ class StreamResponses(AbstractCapability[Session]):
 		return StreamResponses(ctx.deps)
 
 	def get_wrapper_model(self, model: Model) -> Model | None:
-		if isinstance(model, OpenAIResponsesModel):
+		if isinstance(_unwrap_model(model), OpenAIResponsesModel) and not isinstance(model, StreamedRequest):
 			wrapper = StreamedRequest(model)
 			wrapper.session = self.session
 			return wrapper
@@ -942,7 +945,7 @@ def _deadlines(s: Session, settings: dict[str, Any], model: Model, wait_s: float
 	StreamResponses). A non-streamed request gets wait_s in all; a streamed one gets wait_s until its first event, then
 	STREAM_TIMEOUT_S in all. bu-pi deadlineStream: neither holds the run past the delivery turn's start."""
 	left = max(1.0, s.time_left())
-	if isinstance(model, OpenAIResponsesModel):
+	if isinstance(_unwrap_model(model), OpenAIResponsesModel):
 		settings['first_event_timeout'] = min(settings.get('first_event_timeout') or wait_s, left)
 		wait_s = STREAM_TIMEOUT_S
 	settings['request_timeout'] = min(settings.get('request_timeout') or wait_s, left)
@@ -1236,7 +1239,9 @@ async def _compact(s: Session, messages: list[ModelMessage], request_context: Mo
 			settings[key] = 'low'
 	prompt = f'<conversation>\n{json.dumps(plain, ensure_ascii=False)}\n</conversation>\n\n{SUMMARY_PROMPT}'
 	response = await model_request(
-		StreamedRequest(model) if isinstance(model, OpenAIResponsesModel) else model,  # as StreamResponses
+		StreamedRequest(model)
+		if isinstance(_unwrap_model(model), OpenAIResponsesModel) and not isinstance(model, StreamedRequest)
+		else model,  # as StreamResponses
 		[ModelRequest(parts=[UserPromptPart(prompt)], instructions=SUMMARY_SYSTEM)],
 		model_settings=cast(Any, settings),
 	)
@@ -1319,6 +1324,7 @@ def _prune_images(messages: list[ModelMessage]) -> list[ModelMessage] | None:
 def model_kind(model: Any) -> str:
 	"""'responses' (OpenAI Responses: evaluated settings + compaction), 'chat' (OpenAI-compatible chat completions:
 	no OpenAI-only settings) or 'other' (Anthropic, Google, ...: unified thinking setting)."""
+	model = _unwrap_model(model)
 	if isinstance(model, OpenAIResponsesModel) or (isinstance(model, str) and model.startswith(('openai:', 'openai-responses:'))):
 		return 'responses'
 	if isinstance(model, OpenAIChatModel) or (isinstance(model, str) and model.startswith('openai-chat:')):
@@ -1418,7 +1424,7 @@ def build_agent(
 		# OpenAI's own reasoning models turn reasoning on by default on chat completions and then reject function tools
 		# (400 "use /v1/responses or set reasoning_effort to 'none'")
 		settings = {'openai_reasoning_effort': 'none'} if _openai_reasoning_on_chat(model) else {}
-		if _wants_cache(model, 'openrouter' if isinstance(model, OpenRouterModel) else 'chat', model_settings):
+		if _wants_cache(model, 'openrouter' if isinstance(_unwrap_model(model), OpenRouterModel) else 'chat', model_settings):
 			settings['cache'] = True
 		capabilities = [Compaction(compact_at_tokens, max_context_chars), BrowserLoop(), Recording()]
 	else:  # other providers: unified thinking (dropped where the profile has none), the provider's own max_tokens
