@@ -248,6 +248,9 @@ def test_lookalikes_case_trailing_dot_backslash_and_idn():
 		assert not ok(url, a), url
 	assert ok('HTTPS://EXAMPLE.COM/A', a) and ok('https://example.com./', a) and ok('https://ex%61mple.com/', a)
 	assert not ok('https://example.com./', prohibited=a)  # the trailing dot is the same host for a blocklist too
+	assert ok('https://www.example.com/', ['example.com.']) and ok(
+		'https://www.example.com/', ['example。com']
+	)  # the pattern's trailing/full-width dot is the same host, www included
 	assert ok('https://xn--mnchen-3ya.de/', ['münchen.de']) and ok('https://münchen.de/', ['xn--mnchen-3ya.de'])
 	assert ok('https://MÜNCHEN.de/', ['*.münchen.de']) and not ok('https://xn--mnchen-3ya.de.evil/', ['münchen.de'])
 
