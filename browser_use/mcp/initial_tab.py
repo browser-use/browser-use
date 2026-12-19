@@ -10,7 +10,7 @@ from browser_use.browser.browser import _ws_url
 from browser_use.utils import tls_context
 
 
-def _probe(url: str, tabs: list[dict]) -> list[tuple[bool, bool]]:
+def _probe(url: str, tabs: list[dict]) -> list[tuple[bool, bool]] | None:
 	# helpers.js(target_id=...) claims the tab. Use a short-lived CDP connection instead.
 	ws = _ws_url(url)
 	with connect(ws, open_timeout=5, close_timeout=1, ssl=tls_context() if ws.startswith('wss:') else None) as client:
@@ -29,6 +29,11 @@ def _probe(url: str, tabs: list[dict]) -> list[tuple[bool, bool]]:
 				if reply.get('id') == seq:
 					return reply['result']
 			raise TimeoutError
+
+		# The same CDP URL can now route to a different browser than the daemon's open connection.
+		targets = {t['targetId'] for t in call('Target.getTargets')['targetInfos']}
+		if any(tab['targetId'] not in targets for tab in tabs):
+			return None
 
 		states = []
 		for tab in tabs:
@@ -60,6 +65,11 @@ def select_active_tab(url: str) -> None:
 		raise RuntimeError(
 			'Cannot determine the active tab: a page could not be inspected. Retry or unset BROWSER_USE_INITIAL_TAB.'
 		) from None
+	if states is None:
+		raise RuntimeError(
+			'Cannot determine the active tab: the CDP endpoint is missing tabs listed by the daemon. '
+			'Retry if tabs changed. If the browser changed, restart MCP with a new BU_NAME'
+		)
 	visible = [tab for tab, (_, shown) in zip(tabs, states, strict=True) if shown]
 	focused = [tab for tab, state in zip(tabs, states, strict=True) if state == (True, True)]
 	candidates = focused or visible

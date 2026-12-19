@@ -22,12 +22,7 @@ def test_active_requires_external_endpoint(monkeypatch, own):
 		server._attach()
 
 
-@pytest.mark.chrome
-@pytest.mark.parametrize('endpoint', ['ws', 'http'])
-async def test_initial_active_tab(chrome, daemon, monkeypatch, endpoint):
-	from mcp import types
-	from websockets.sync.client import connect
-
+def _active_server(chrome, daemon, monkeypatch, endpoint):
 	monkeypatch.setattr(admin, 'NAME', daemon['BU_NAME'])
 	monkeypatch.setattr(helpers, 'NAME', daemon['BU_NAME'])
 	monkeypatch.setenv('BU_NAME', daemon['BU_NAME'])
@@ -35,7 +30,16 @@ async def test_initial_active_tab(chrome, daemon, monkeypatch, endpoint):
 	monkeypatch.delenv('BU_CDP_URL', raising=False)
 	monkeypatch.setenv('BU_CDP_WS' if endpoint == 'ws' else 'BU_CDP_URL', chrome[endpoint])
 	monkeypatch.setenv('BROWSER_USE_INITIAL_TAB', 'active')
-	server = cli_mcp.CLIMCPServer()
+	return cli_mcp.CLIMCPServer()
+
+
+@pytest.mark.chrome
+@pytest.mark.parametrize('endpoint', ['ws', 'http'])
+async def test_initial_active_tab(chrome, daemon, monkeypatch, endpoint):
+	from mcp import types
+	from websockets.sync.client import connect
+
+	server = _active_server(chrome, daemon, monkeypatch, endpoint)
 	handler = server.server._request_handlers['tools/call'].handler
 
 	async def run(code):
@@ -61,6 +65,28 @@ async def test_initial_active_tab(chrome, daemon, monkeypatch, endpoint):
 		assert await run(current) == a
 		assert await run(f'switch_tab("{b}"); {current}') == b
 		assert {t['targetId'] for t in call('Target.getTargets')['targetInfos']} == before
+
+
+@pytest.mark.chrome
+def test_active_tab_rejects_rerouted_endpoint(chrome, daemon, chrome_binary, monkeypatch):
+	"""The same /json/version URL can return another browser while the daemon stays connected."""
+	from browser_use.browser.local import LocalBrowser
+	from browser_use.mcp import initial_tab
+
+	server = _active_server(chrome, daemon, monkeypatch, 'http')
+	switch = Mock(wraps=helpers.switch_tab)
+	monkeypatch.setattr(helpers, 'switch_tab', switch)
+	other = LocalBrowser()
+	try:
+		ws = other.start(headless=True, executable_path=chrome_binary)
+		monkeypatch.setattr(initial_tab, '_ws_url', Mock(side_effect=[ws, chrome['ws']]))
+		with pytest.raises(RuntimeError, match='CDP endpoint.*BU_NAME'):
+			server._attach()
+		switch.assert_not_called()
+		server._attach()
+		switch.assert_called_once()
+	finally:
+		other.stop()
 
 
 @pytest.mark.parametrize(
