@@ -172,7 +172,7 @@ def pattern_matches(pattern: str, u: Url, subdomains: bool = False) -> bool:
 	h = canonical_host(p_host)
 	if subdomains:
 		return u.host == h or u.host.endswith(f'.{h}')
-	return u.host == h or (p_host.count('.') == 1 and u.host == f'www.{h}')  # 0.x _is_root_domain: www for a.b only
+	return u.host == h or (h.count('.') == 1 and u.host == f'www.{h}')  # 0.x _is_root_domain: www for a.b only; count on the canonical host so 'example.com.' and 'example。com' still qualify
 
 
 def is_ip(host: str) -> bool:
