@@ -13,7 +13,7 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from browser_use import Agent, Browser, ChatBrowserUse, ChatOpenAI
 from browser_use.agent.loop import build_agent
 from browser_use.agent.prompt import SYSTEM_PROMPT
-from browser_use.ax import AX_PROMPT
+from browser_use.ax import AX_PROMPT, AxHelpers
 from browser_use.llm import GATEWAY_URL
 from browser_use.repl import Repl
 
@@ -165,6 +165,25 @@ def test_default_prompt_unchanged():
 	assert static_instructions(build_agent(mode='ultrafast')) == [(SYSTEM_PROMPT + AX_PROMPT).rstrip()]
 	assert static_instructions(build_agent(mode='ultrafast', instructions='X')) == [f'{SYSTEM_PROMPT}{AX_PROMPT}\nX']
 	assert build_agent(mode='ultrafast').model_settings == build_agent().model_settings
+
+
+def test_ax_point_covered_without_hit_backend_node_id():
+	calls: list[str] = []
+
+	def fake_cdp(method: str, session_id: str | None = None, **params):
+		calls.append(method)
+		if method == 'DOM.resolveNode':
+			return {'object': {'objectId': 'obj-1'}}
+		if method == 'Runtime.callFunctionOn':
+			return {'result': {'value': {'x': 10, 'y': 20, 'covered': True}}}
+		if method == 'DOM.getNodeForLocation':
+			return {'frameId': 'main'}  # truthy hit dict missing backendNodeId (e.g. non-DOM/anonymous hit)
+		return {}
+
+	helper = AxHelpers(fake_cdp)
+	with pytest.raises(RuntimeError, match='Target covered by another element; nothing was clicked'):
+		helper._point(42)
+	assert 'Accessibility.getPartialAXTree' not in calls
 
 
 async def test_default_worker_has_no_bu(daemon, tmp_path, monkeypatch):
