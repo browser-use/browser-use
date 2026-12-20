@@ -1390,6 +1390,12 @@ def test_scrub_sends_five_task_words_in_a_row_and_typed_text_as_placeholders():
 		assert scrub(url, [], 200, typed=[typed]).endswith(out), url
 
 
+def test_scrub_handles_typed_text_with_a_lone_surrogate():
+	"""A page or the model can type a lone surrogate (half an emoji); quoting it for the URL forms raised UnicodeEncodeError."""
+	assert scrub('x', [], 300, typed=['ab\ud800cd']) == 'x'
+	assert scrub('say ab\ud800cd now', [], 300, typed=['ab\ud800cd']) == 'say <typed> now'
+
+
 @pytest.mark.parametrize(
 	'url, out',
 	[

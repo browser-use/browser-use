@@ -293,7 +293,7 @@ def _typed_forms(text: str) -> set[str]:
 	"""Typed text as a page quotes it, and as a URL path does: Maps' /search/pizza+near+me, Zillow's
 	/homes/123-Main-St-Springfield-IL_rb, Wikipedia's /wiki/Albert_Einstein."""
 	words = re.findall(r'[^\W_]+', text)
-	forms = {text, quote(text), quote_plus(text)}
+	forms = {text, quote(text, errors='surrogatepass'), quote_plus(text, errors='surrogatepass')}
 	if len(words) > 1:
 		forms |= {sep.join(words) for sep in ('-', '+', '_', '%20')}
 	return {f for f in forms if len(f) >= MIN_TYPED}
