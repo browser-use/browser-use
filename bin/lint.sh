@@ -192,7 +192,8 @@ if ! wait_for_job $RUFF_FORMAT_PID "ruff format" "$TEMP_DIR/ruff-format.log" $RU
     FAILED=1
     FAILED_CHECKS="$FAILED_CHECKS ruff-format"
     if [ $FAIL_FAST -eq 1 ]; then
-        kill $RUFF_CHECK_PID $PYRIGHT_PID $OTHER_PID 2>/dev/null
+        kill $RUFF_CHECK_PID $OTHER_PID 2>/dev/null
+        [ $PYRIGHT_PID -ne -1 ] && kill $PYRIGHT_PID 2>/dev/null
         wait $RUFF_CHECK_PID $PYRIGHT_PID $OTHER_PID 2>/dev/null
         echo ""
         echo "❌ Fast-fail: Exiting early due to ruff format failure"
@@ -206,7 +207,8 @@ if ! wait_for_job $RUFF_CHECK_PID "ruff check" "$TEMP_DIR/ruff-check.log" $RUFF_
     FAILED=1
     FAILED_CHECKS="$FAILED_CHECKS ruff-check"
     if [ $FAIL_FAST -eq 1 ]; then
-        kill $PYRIGHT_PID $OTHER_PID 2>/dev/null
+        kill $OTHER_PID 2>/dev/null
+        [ $PYRIGHT_PID -ne -1 ] && kill $PYRIGHT_PID 2>/dev/null
         wait $PYRIGHT_PID $OTHER_PID 2>/dev/null
         echo ""
         echo "❌ Fast-fail: Exiting early due to ruff check failure"
@@ -220,7 +222,7 @@ if ! wait_for_job $OTHER_PID "other pre-commit hooks" "$TEMP_DIR/other-checks.lo
     FAILED=1
     FAILED_CHECKS="$FAILED_CHECKS pre-commit"
     if [ $FAIL_FAST -eq 1 ]; then
-        kill $PYRIGHT_PID 2>/dev/null
+        [ $PYRIGHT_PID -ne -1 ] && kill $PYRIGHT_PID 2>/dev/null
         wait $PYRIGHT_PID 2>/dev/null
         echo ""
         echo "❌ Fast-fail: Exiting early due to pre-commit hooks failure"
