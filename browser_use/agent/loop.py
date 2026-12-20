@@ -18,12 +18,12 @@ import time
 import uuid
 from collections.abc import AsyncGenerator, AsyncIterable, Awaitable, Callable, Iterator, Sequence
 from contextlib import AsyncExitStack
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, fields, is_dataclass, replace
 from typing import Annotated, Any, cast
 
 import httpx2
 from genai_prices import calc_price
-from pydantic import Field, TypeAdapter, ValidationError
+from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 from pydantic_ai import Agent, BinaryContent, ModelRetry, RunContext, TextOutput, Tool, ToolOutput, ToolReturn
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.direct import model_request
@@ -747,6 +747,8 @@ class BrowserLoop(AbstractCapability[Session]):
 		forms = secret_forms(secrets)
 		try:
 			result = _sendable(await handler(args))
+		except ModelRetry as e:  # an iterator raised while producing the action's result
+			raise ModelRetry(redact_forms(e.message, forms)) from None
 		except ToolRetryError as e:  # the tool's ModelRetry, already turned into the retry part
 			raise ToolRetryError(replace(e.tool_retry, content=redact_forms(e.tool_retry.content, forms))) from None
 		plain = result if isinstance(result, str) else to_jsonable_python(result, fallback=str)
@@ -774,13 +776,25 @@ class Recording(AbstractCapability[Session]):
 
 
 def _has_iterator(value: Any, seen: set[int]) -> bool:
-	"""In Python mode Pydantic leaves iterators lazy, including those inside models and dataclasses."""
+	"""Inspect the data without calling a serializer: even a Python-mode field serializer can consume rows."""
 	if isinstance(value, Iterator):
 		return True
-	if not isinstance(value, (dict, list, tuple)) or id(value) in seen:
+	if id(value) in seen:
+		return False
+	if isinstance(value, dict):
+		items = value.values()
+	elif isinstance(value, (list, tuple)):
+		items = value
+	elif isinstance(value, BaseModel):
+		data = vars(value)
+		items = [data[k] for k, f in type(value).model_fields.items() if not f.exclude and k in data]
+		items.extend((value.model_extra or {}).values())
+	elif is_dataclass(value) and not isinstance(value, type):
+		items = (getattr(value, f.name) for f in fields(value))
+	else:
 		return False
 	seen.add(id(value))
-	return any(_has_iterator(item, seen) for item in (value.values() if isinstance(value, dict) else value))
+	return any(_has_iterator(item, seen) for item in items)
 
 
 def _snapshot_rows(value: Any) -> Any:
@@ -788,12 +802,10 @@ def _snapshot_rows(value: Any) -> Any:
 	if isinstance(value, ToolReturn):
 		data = _snapshot_rows(value.return_value)
 		return value if data is value.return_value else replace(value, return_value=data)
-	if isinstance(value, Iterator):
-		value = list(value)
-	if not _has_iterator(tool_return_ta.dump_python(value), set()):
+	if not _has_iterator(value, set()):
 		return value
-	# Keep file parts in a mixed list as typed content for Pydantic AI.
-	if isinstance(value, list):
+	# Snapshot each row before advancing (e.g. groupby), keeping file parts typed for Pydantic AI.
+	if isinstance(value, (list, Iterator)):
 		return [
 			item if is_multi_modal_content(item) else tool_return_ta.dump_python(item, mode='json', by_alias=True, fallback=str)
 			for item in value
@@ -806,7 +818,7 @@ def _sendable(result: Any) -> Any:
 	client object) ended the run with PydanticSerializationError; MIGRATING promises the model sees any value: its str()."""
 	try:
 		result = _snapshot_rows(result)
-	except RemovedField:
+	except (RemovedField, ModelRetry):
 		raise
 	except Exception as e:  # a generator can fail while producing the rows, just like the action itself
 		return ActionResult(error=f'{type(e).__name__}: {e}')

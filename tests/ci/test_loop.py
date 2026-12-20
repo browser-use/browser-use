@@ -1111,6 +1111,9 @@ async def test_a_downloaded_file_named_in_the_answer_is_not_called_missing(tmp_p
 
 @pytest.mark.parametrize('secrets', [None, {'pw': 'hunter2-value'}])
 async def test_custom_tool_iterators_reach_the_model(tmp_path, secrets):
+	from itertools import groupby
+
+	from pydantic import field_serializer
 	from pydantic_ai import ToolReturn
 
 	from browser_use import ActionResult, Tools
@@ -1119,21 +1122,28 @@ async def test_custom_tool_iterators_reach_the_model(tmp_path, secrets):
 
 	@tools.action('List matching items')
 	def items():
-		return (sku for sku in ('A1', 'B2'))
+		return groupby(['A1', 'A1', 'B2'])
 
 	@tools.action('Read prices')
 	def prices():
 		return ToolReturn(return_value={'prices': iter([12, 34])})
 
+	class Quantities(ActionResult):
+		quantities: object
+
+		@field_serializer('quantities')
+		def serialize_quantities(self, value):
+			return list(value)
+
 	@tools.action('List quantities')
 	def quantities():
-		return ActionResult(quantities=map(int, ('3', '5')))
+		return Quantities(quantities=map(int, ('3', '5')))
 
 	model, seen = script(('items', {}), ('prices', {}), ('quantities', {}), ('finish', {'result': 'ok'}))
 	session = Session(repl=FakeRepl(tmp_path, secrets))
 	result = await run(build_agent(model, tools=tools.functions), 'task', session, 'function:x')
 	assert (result.status, result.error) == ('completed', None)
-	assert json.loads(seen[1][-1].parts[0].model_response_str()) == ['A1', 'B2']
+	assert json.loads(seen[1][-1].parts[0].model_response_str()) == [['A1', ['A1', 'A1']], ['B2', ['B2']]]
 	assert json.loads(seen[2][-1].parts[0].model_response_str()) == {'prices': [12, 34]}
 	assert json.loads(seen[3][-1].parts[0].model_response_str())['quantities'] == [3, 5]
 
