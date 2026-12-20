@@ -11,6 +11,7 @@ Any Pydantic AI model string ('openai:gpt-6-luna', 'anthropic:claude-...', 'goog
 
 from __future__ import annotations
 
+import http.client
 import json
 import logging
 import os
@@ -255,17 +256,19 @@ class ChatBrowserUse(_Chat):
 		request = urllib.request.Request(url, headers={'Authorization': f'Bearer {key}'})
 		try:
 			with urlopen_keyed(request, PREFLIGHT_TIMEOUT_S) as r:
-				listed = {m.get('id') for m in json.loads(r.read()).get('data') or [] if isinstance(m, dict)}
+				body = json.loads(r.read())
+				data = body.get('data') if isinstance(body, dict) else None  # [] or null: no model list, so it cannot be told
+				listed = {m.get('id') for m in data if isinstance(m, dict)} if isinstance(data, list) else set()
 		except urllib.error.HTTPError as e:
 			try:
 				error = json.loads(e.read()).get('error') or {}
-			except (ValueError, AttributeError):  # Go's plain-text 404
+			except (ValueError, AttributeError, OSError, http.client.HTTPException):  # Go's plain-text 404, a cut-short body
 				error = {}
 			error = error if isinstance(error, dict) else {}
 			return self._explain(e.code, error.get('code'), error.get('message')) or (
 				f'The Browser Use gateway at {self.base_url} answered HTTP {e.code}: {str(error.get("message") or e.reason)[:300]}'
 			)
-		except (OSError, ValueError) as e:  # refused, DNS, timeout, not JSON
+		except (OSError, ValueError, http.client.HTTPException) as e:  # refused, timeout, not JSON, BadStatusLine
 			return f'The Browser Use gateway at {self.base_url} is not reachable: {e}'
 		if not listed or self.model in listed or self.model.removeprefix('openai/') in listed:
 			return None
@@ -520,7 +523,7 @@ def provider_preflight(model: Any) -> str | None:
 	except urllib.error.HTTPError as e:
 		try:
 			error = json.loads(e.read()).get('error')
-		except (ValueError, AttributeError):
+		except (ValueError, AttributeError, OSError, http.client.HTTPException):  # not JSON, or the body broke off
 			error = None
 		error = error if isinstance(error, dict) else {'message': str(error or '')}
 		detail = str(error.get('message') or '')[:300].replace(key, '<api key>')
@@ -536,7 +539,7 @@ def provider_preflight(model: Any) -> str | None:
 		if e.code == 404:
 			return f'{name} is not a model this {system} key can use (404){said}. No browser was started.'
 		return None
-	except (OSError, ValueError):  # unreachable: the run itself will say
+	except (OSError, ValueError, http.client.HTTPException):  # unreachable (BadStatusLine, IncompleteRead are not OSError)
 		return None
 
 
