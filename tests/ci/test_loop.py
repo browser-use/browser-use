@@ -1110,6 +1110,35 @@ async def test_a_downloaded_file_named_in_the_answer_is_not_called_missing(tmp_p
 
 
 @pytest.mark.parametrize('secrets', [None, {'pw': 'hunter2-value'}])
+async def test_custom_tool_iterators_reach_the_model(tmp_path, secrets):
+	from pydantic_ai import ToolReturn
+
+	from browser_use import ActionResult, Tools
+
+	tools = Tools()
+
+	@tools.action('List matching items')
+	def items():
+		return (sku for sku in ('A1', 'B2'))
+
+	@tools.action('Read prices')
+	def prices():
+		return ToolReturn(return_value={'prices': iter([12, 34])})
+
+	@tools.action('List quantities')
+	def quantities():
+		return ActionResult(quantities=map(int, ('3', '5')))
+
+	model, seen = script(('items', {}), ('prices', {}), ('quantities', {}), ('finish', {'result': 'ok'}))
+	session = Session(repl=FakeRepl(tmp_path, secrets))
+	result = await run(build_agent(model, tools=tools.functions), 'task', session, 'function:x')
+	assert (result.status, result.error) == ('completed', None)
+	assert json.loads(seen[1][-1].parts[0].model_response_str()) == ['A1', 'B2']
+	assert json.loads(seen[2][-1].parts[0].model_response_str()) == {'prices': [12, 34]}
+	assert json.loads(seen[3][-1].parts[0].model_response_str())['quantities'] == [3, 5]
+
+
+@pytest.mark.parametrize('secrets', [None, {'pw': 'hunter2-value'}])
 async def test_a_custom_tool_returning_an_object_pydantic_cannot_serialize_does_not_end_the_run(tmp_path, secrets):
 	"""MIGRATING: an action may return any value and the model sees it. One returning an object pydantic cannot
 	serialize (an SDK response, a client object) ended the run after the browser started: 'PydanticSerializationError:

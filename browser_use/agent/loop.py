@@ -16,7 +16,7 @@ import random
 import re
 import time
 import uuid
-from collections.abc import AsyncGenerator, AsyncIterable, Awaitable, Callable, Sequence
+from collections.abc import AsyncGenerator, AsyncIterable, Awaitable, Callable, Iterator, Sequence
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field, replace
 from typing import Annotated, Any, cast
@@ -24,7 +24,7 @@ from typing import Annotated, Any, cast
 import httpx2
 from genai_prices import calc_price
 from pydantic import Field, TypeAdapter, ValidationError
-from pydantic_ai import Agent, BinaryContent, ModelRetry, RunContext, TextOutput, Tool, ToolOutput
+from pydantic_ai import Agent, BinaryContent, ModelRetry, RunContext, TextOutput, Tool, ToolOutput, ToolReturn
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.direct import model_request
 from pydantic_ai.exceptions import (
@@ -53,6 +53,7 @@ from pydantic_ai.messages import (
 	ToolCallPart,
 	ToolReturnPart,
 	UserPromptPart,
+	is_multi_modal_content,
 	tool_return_ta,
 )
 from pydantic_ai.models import Model, ModelRequestContext
@@ -772,9 +773,43 @@ class Recording(AbstractCapability[Session]):
 		raise error
 
 
+def _has_iterator(value: Any, seen: set[int]) -> bool:
+	"""In Python mode Pydantic leaves iterators lazy, including those inside models and dataclasses."""
+	if isinstance(value, Iterator):
+		return True
+	if not isinstance(value, (dict, list, tuple)) or id(value) in seen:
+		return False
+	seen.add(id(value))
+	return any(_has_iterator(item, seen) for item in (value.values() if isinstance(value, dict) else value))
+
+
+def _snapshot_rows(value: Any) -> Any:
+	"""The serialization check and the model both read the result. Consume one-shot rows only once."""
+	if isinstance(value, ToolReturn):
+		data = _snapshot_rows(value.return_value)
+		return value if data is value.return_value else replace(value, return_value=data)
+	if isinstance(value, Iterator):
+		value = list(value)
+	if not _has_iterator(tool_return_ta.dump_python(value), set()):
+		return value
+	# Keep file parts in a mixed list as typed content for Pydantic AI.
+	if isinstance(value, list):
+		return [
+			item if is_multi_modal_content(item) else tool_return_ta.dump_python(item, mode='json', by_alias=True, fallback=str)
+			for item in value
+		]
+	return tool_return_ta.dump_python(value, mode='json', by_alias=True, fallback=str)
+
+
 def _sendable(result: Any) -> Any:
 	"""A custom tool's result as Pydantic AI can send it to the model. An object it cannot serialize (an SDK response, a
 	client object) ended the run with PydanticSerializationError; MIGRATING promises the model sees any value: its str()."""
+	try:
+		result = _snapshot_rows(result)
+	except RemovedField:
+		raise
+	except Exception as e:  # a generator can fail while producing the rows, just like the action itself
+		return ActionResult(error=f'{type(e).__name__}: {e}')
 	try:
 		tool_return_ta.dump_json(result)
 	except (PydanticSerializationError, ValueError):  # ValueError: a value that contains itself (a parent link)
