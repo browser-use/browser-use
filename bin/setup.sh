@@ -21,6 +21,7 @@ cd "$SCRIPT_DIR"
 
 if [ -f "$SCRIPT_DIR/lint.sh" ]; then
     echo "[√] already inside a cloned browser-use repo"
+    cd "$SCRIPT_DIR/.."
 else
     echo "[+] Cloning browser-use repo into current directory: $SCRIPT_DIR"
     git clone https://github.com/browser-use/browser-use

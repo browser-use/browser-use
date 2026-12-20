@@ -97,6 +97,23 @@ def test_the_chrome_job_fails_when_google_chrome_is_missing(tmp_path):
 	assert r.returncode == 0, r.stderr
 
 
+@pytest.mark.skipif(sys.platform == 'win32' or shutil.which('bash') is None, reason='runs the script with bash')
+def test_the_setup_script_runs_uv_from_the_repo_root(tmp_path):
+	"""It changed into bin/, so `uv venv` made bin/.venv while bin/lint.sh and bin/test.sh use the repo's .venv."""
+	repo = tmp_path / 'repo'
+	(repo / 'bin').mkdir(parents=True)
+	(repo / 'bin' / 'lint.sh').write_text('')
+	shutil.copy(WORKFLOWS.parents[1] / 'bin' / 'setup.sh', repo / 'bin' / 'setup.sh')
+	stubs, calls = tmp_path / 'stubs', tmp_path / 'calls'
+	stubs.mkdir()
+	for name, script in (('curl', ''), ('git', ''), ('uv', f'echo "$PWD" >> "{calls}"\n')):
+		(stubs / name).write_text(f'#!/bin/sh\n{script}', newline='\n')
+		(stubs / name).chmod(0o755)
+	env = {**os.environ, 'PATH': f'{stubs}{os.pathsep}{os.environ["PATH"]}'}
+	subprocess.run(['bash', str(repo / 'bin' / 'setup.sh')], env=env, check=True, capture_output=True, timeout=60)
+	assert set(calls.read_text().splitlines()) == {str(repo)}
+
+
 def test_the_docker_smoke_script_runs_an_agent_on_local_chromium(chrome_binary):
 	"""docker/smoke.py, the image check above, passes against a real Chromium (here the test Chrome)."""
 	import os
