@@ -16,6 +16,7 @@ import random
 import re
 import time
 import uuid
+from collections import deque
 from collections.abc import AsyncGenerator, AsyncIterable, Awaitable, Callable, Iterator, Sequence
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field, fields, is_dataclass, replace
@@ -783,7 +784,7 @@ def _has_iterator(value: Any, seen: set[int]) -> bool:
 		return False
 	if isinstance(value, dict):
 		items = value.values()
-	elif isinstance(value, (list, tuple, set, frozenset)):
+	elif isinstance(value, (list, tuple, set, frozenset, deque)):
 		items = value
 	elif isinstance(value, BaseModel):
 		data = vars(value)
