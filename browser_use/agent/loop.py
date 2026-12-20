@@ -783,7 +783,7 @@ def _has_iterator(value: Any, seen: set[int]) -> bool:
 		return False
 	if isinstance(value, dict):
 		items = value.values()
-	elif isinstance(value, (list, tuple)):
+	elif isinstance(value, (list, tuple, set, frozenset)):
 		items = value
 	elif isinstance(value, BaseModel):
 		data = vars(value)
