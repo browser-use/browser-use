@@ -117,7 +117,7 @@ def _restrict_windows(path: Path) -> None:
 	acl = ctypes.create_string_buffer(8 + 8 + advapi32.GetLengthSid(sid))
 	if not advapi32.InitializeAcl(acl, len(acl), 2):  # ACL_REVISION
 		raise OSError(last_error(), 'InitializeAcl failed')
-	if not advapi32.AddAccessAllowedAce(acl, 2, 0x10000000, sid):  # GENERIC_ALL for this user only
+	if not advapi32.AddAccessAllowedAce(acl, 2, 0x001F01FF, sid):  # FILE_ALL_ACCESS for this user only
 		raise OSError(last_error(), 'AddAccessAllowedAce failed')
 	# SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION: no inherited access.
 	error = advapi32.SetNamedSecurityInfoW(str(path), 1, 0x80000004, None, None, acl, None)
