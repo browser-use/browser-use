@@ -35,6 +35,7 @@ import webbrowser
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
+from browser_use import attach_status
 from browser_use.auth import browser_use_api_key, cloud_error_text, harness_dir_setting, record_auth_event
 from browser_use.browser import local as _local
 from browser_use.config import load_env
@@ -942,10 +943,13 @@ class Browser:
 			# Bounded: without a wait, browser-harness waits forever on Chrome's "Allow remote debugging?" prompt, and
 			# run(timeout=) only starts counting after the browser started. BH_TAB_MARKER=0: browser-harness's default
 			# prefixes every loaded page's document.title with a horse, which the agent then reads back as the title.
+			reused = admin.daemon_alive()
+			who = attach_status.announce(target='personal Chrome', daemon='default', reused=reused)
 			try:
 				await asyncio.to_thread(_local.require_debug_port_unless_attached)  # the default daemon, as below
 				await asyncio.to_thread(admin.ensure_daemon, wait=LOCAL_START_WAIT_S, env={'BH_TAB_MARKER': '0'})
 			except RuntimeError as e:
+				attach_status.finish(attach_status.outcome(e), target='personal Chrome', daemon='default', reused=reused, who=who)
 				if not str(e).startswith('permission-blocked'):
 					raise RuntimeError(
 						f"Browser('chrome') could not attach to your Chrome: {e}\nBrowser('chromium') starts a fresh browser "
@@ -956,6 +960,7 @@ class Browser:
 					'Allow on its "Allow remote debugging?" prompt (macOS: or run `browser-use mac-approve` in another '
 					f'shell), then run again. Detail: {e}'
 				) from None
+			attach_status.finish('connected', target='personal Chrome', daemon='default', reused=reused, who=who)
 			# A daemon that was already running (started by `browser-use`, the MCP server, browser-harness itself or an
 			# older browser-use) keeps its own BH_TAB_MARKER: the worker strips the horse it adds to the agent's tabs.
 			return {'BU_SHARED_DAEMON': '1'}
