@@ -1110,6 +1110,35 @@ def test_cost_is_the_price_of_the_model_that_answered():
 		assert usage_and_cost([answer], 'google-gla:gemini-2.5-pro')[1] == pytest.approx(requested), served
 
 
+@pytest.mark.parametrize(
+	'tier,prompt,cached,expected',
+	[
+		('standard', 100_000, 0, 0.224),
+		('flex', 100_000, 0, 0.112),
+		('priority', 100_000, 0, 0.4032),
+		('priority', 250_000, 150_000, 0.8928),
+	],
+)
+def test_cost_uses_gemini_response_tier(tier, prompt, cached, expected):
+	"""Gemini 3.1 Pro Preview, USD per million tokens (https://ai.google.dev/gemini-api/docs/pricing).
+	The long Priority example has 100k uncached inputs at $7.20, 150k reads at $0.72 and 2k outputs at $32.40.
+	"""
+	from pydantic_ai.messages import ModelResponse, TextPart
+	from pydantic_ai.usage import RequestUsage
+
+	from browser_use.agent.loop import usage_and_cost
+
+	answer = ModelResponse(
+		parts=[TextPart('x')],
+		model_name='gemini-3.1-pro-preview',
+		provider_details={'service_tier': tier},
+		usage=RequestUsage(input_tokens=prompt, cache_read_tokens=cached, output_tokens=2_000),
+	)
+	usage, cost = usage_and_cost([answer], 'google:gemini-pro-latest')
+	assert cost == pytest.approx(expected)
+	assert usage['input'] == prompt and usage['cache_read'] == cached
+
+
 def test_cost_includes_cache_writes():
 	"""Roast r2-9: cache_write_tokens were dropped from pricing, so Anthropic runs were under-reported."""
 	from genai_prices import Usage, calc_price
