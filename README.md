@@ -59,6 +59,8 @@ The open-source browser agent. Give it a task and the model does it in a real br
 
 # Navigate the web like a human does.
 
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-browser-use-browser-use-c1af6b58/badge.svg)](https://www.tensorblock.co/mcp/servers/github-browser-use-browser-use-c1af6b58)
+
 Find an available slot, pick a date and time, handle the CAPTCHA, and book a driving test.
 
 ![Browser Use V4 booking a driving test](https://github.com/user-attachments/assets/135885e8-1141-4e10-b719-bf690ae7d260)
