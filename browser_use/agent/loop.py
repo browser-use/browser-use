@@ -828,6 +828,7 @@ class StreamedRequest(WrapperModel):
 		character: the run ended) is left out the same way: the request loses that turn's reasoning, not the run."""
 		s = self.session
 		guessed = False
+		originals = list(messages)
 		if s:
 			for item in s.rejected_items:
 				messages = [_without_part(m, item) if isinstance(m, ModelResponse) else m for m in messages]
@@ -851,11 +852,10 @@ class StreamedRequest(WrapperModel):
 				what = 'reasoning item' if item.startswith('rs_') else 'compaction item'
 				logger.warning(f'{self.model_name} could not read {what} {item}; sending the request without it')
 				if item.startswith('rs_'):  # in place: the run's history, which every later request sends, too
-					for m in messages:
-						if isinstance(m, ModelResponse):
-							m.parts = _without_part(m, item).parts
-				else:  # the history keeps it: the next compaction item supersedes it
-					messages = [_without_part(m, item) if isinstance(m, ModelResponse) else m for m in messages]
+					for orig in originals:
+						if isinstance(orig, ModelResponse):
+							orig.parts = _without_part(orig, item).parts
+				messages = [_without_part(m, item) if isinstance(m, ModelResponse) else m for m in messages]
 
 	async def _request(self, messages: Any, model_settings: Any, model_request_parameters: Any) -> ModelResponse:
 		terminal: list[Any] = []
