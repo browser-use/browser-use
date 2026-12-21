@@ -160,35 +160,39 @@ def test_a_stalled_handshake_in_one_thread_does_not_hold_up_another(server, monk
 def _capture_proxy_connect(monkeypatch, open_url) -> list[bytes]:
 	"""Run open_url() with HTTPS_PROXY pointed at a fresh local listener and return the first line of each connection."""
 	proxy = socket.socket()
-	proxy.bind(('127.0.0.1', 0))
-	proxy.listen(1)
-	proxy.settimeout(10)
-	for var in ('http_proxy', 'HTTP_PROXY', 'https_proxy', 'HTTPS_PROXY', 'all_proxy', 'ALL_PROXY', 'no_proxy', 'NO_PROXY'):
-		monkeypatch.delenv(var, raising=False)
-	monkeypatch.setenv('HTTPS_PROXY', f'http://127.0.0.1:{proxy.getsockname()[1]}')
 	seen: list[bytes] = []
+	thread: threading.Thread | None = None
+	try:
+		proxy.bind(('127.0.0.1', 0))
+		proxy.listen(1)
+		proxy.settimeout(10)
+		for var in ('http_proxy', 'HTTP_PROXY', 'https_proxy', 'HTTPS_PROXY', 'all_proxy', 'ALL_PROXY', 'no_proxy', 'NO_PROXY'):
+			monkeypatch.delenv(var, raising=False)
+		monkeypatch.setenv('HTTPS_PROXY', f'http://127.0.0.1:{proxy.getsockname()[1]}')
 
-	def accept():  # until the CONNECT: another local process may probe the port first
+		def accept():  # until the CONNECT: another local process may probe the port first
+			with contextlib.suppress(OSError):
+				while not any(s.startswith(b'CONNECT') for s in seen):
+					conn, _ = proxy.accept()
+					with conn:
+						conn.settimeout(5)
+						buf = b''
+						with contextlib.suppress(OSError):
+							while b'\n' not in buf and len(buf) < 4096:
+								chunk = conn.recv(1024)
+								if not chunk:
+									break
+								buf += chunk
+						seen.append(buf)
+
+		thread = threading.Thread(target=accept, daemon=True)
+		thread.start()
 		with contextlib.suppress(OSError):
-			while not any(s.startswith(b'CONNECT') for s in seen):
-				conn, _ = proxy.accept()
-				with conn:
-					conn.settimeout(5)
-					buf = b''
-					with contextlib.suppress(OSError):
-						while b'\n' not in buf and len(buf) < 4096:
-							chunk = conn.recv(1024)
-							if not chunk:
-								break
-							buf += chunk
-					seen.append(buf)
-
-	thread = threading.Thread(target=accept, daemon=True)
-	thread.start()
-	with contextlib.suppress(OSError):
-		open_url()
-	proxy.close()
-	thread.join(5)
+			open_url()
+	finally:
+		proxy.close()
+		if thread is not None:
+			thread.join(5)
 	return seen
 
 
