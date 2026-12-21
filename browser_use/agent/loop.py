@@ -1480,9 +1480,33 @@ def gateway_charge(m: ModelResponse) -> float | None:
 	return parse_usd(((m.provider_details or {}).get('browser_use') or {}).get('charge_usd'))
 
 
+def _response_price(m: ModelResponse, provider: str, name: str) -> float:
+	"""Price the tier Google actually served. A requested tier can differ from the response header."""
+	tier = (m.provider_details or {}).get('service_tier')
+	u = m.usage
+	if provider in ('google', 'google-gla') and tier in ('flex', 'priority'):
+		# genai-prices 0.2.1 silently returns standard rates for some Gemini tiers, including 3.1 Pro.
+		from llm_prices import Usage, all_prices
+
+		# Match the served ID exactly, without fuzzy aliases or diagnostics for an unlisted model.
+		model = name.removeprefix('models/')
+		price = next((p for p in all_prices() if p.provider == 'google' and p.status == 'listed' and p.model == model), None)
+		if (
+			price
+			and u.cache_read_tokens <= u.input_tokens
+			and not (u.cache_write_tokens or u.input_audio_tokens or u.output_audio_tokens or u.audio_seconds)
+		):
+			# Pydantic AI includes cache reads in the prompt. llm-prices adds them back for long-context thresholds.
+			tokens = Usage(input=u.input_tokens - u.cache_read_tokens, cache_read=u.cache_read_tokens, output=u.output_tokens)
+			if (bill := price.cost_usage(tokens, tier=tier)) is not None:
+				return bill.total
+		return float(calc_price(u, model_ref=name, provider_id=provider, price_context={'service_tier': tier}).total_price)
+	return float(calc_price(u, model_ref=name, provider_id=provider).total_price)
+
+
 def usage_and_cost(messages: list[ModelMessage], model_ref: str) -> tuple[dict[str, int], float | None]:
 	"""Tokens and USD cost of these messages. A gateway response's cost is what the gateway charged (browser_use.charge_usd);
-	others are priced by genai-prices. Cost is None when any request has no known price, and for a gateway model
+	other costs are estimates. Cost is None when any request has no known price, and for a gateway model
 	('browser-use:...') when any response has no charge: never a retail estimate in place of the charge."""
 	total = {'input': 0, 'output': 0, 'cache_read': 0, 'cache_write': 0, 'requests': 0}
 	cost: float | None = 0.0
@@ -1513,7 +1537,7 @@ def usage_and_cost(messages: list[ModelMessage], model_ref: str) -> tuple[dict[s
 			names = [served] if served and not served.startswith(model_ref) else [served, model_ref]
 			for name in dict.fromkeys(filter(None, names)):
 				try:
-					cost += float(calc_price(u, model_ref=name, provider_id=provider).total_price)  # cache writes too
+					cost += _response_price(m, provider, name)
 					break
 				except Exception:  # - unknown price: try the next name
 					continue
