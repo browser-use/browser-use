@@ -271,6 +271,23 @@ async def test_transient_provider_error_is_retried_once(tmp_path, monkeypatch, e
 	assert (result.status, len(requests), sleeps) == (status, calls, slept), result.error
 
 
+@pytest.mark.parametrize(
+	'settings, client_retries, expected',
+	[({}, None, 0), ({'max_retries': None}, None, 0), ({'max_retries': None}, 2, 2), ({'max_retries': 0}, 2, 0)],
+)
+def test_sdk_retries_treats_a_none_client_max_retries_as_zero(monkeypatch, settings, client_retries, expected):
+	from types import SimpleNamespace
+
+	from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
+
+	model = FunctionModel(lambda messages, info: ModelResponse(parts=[]))
+	monkeypatch.setattr(model, 'client', SimpleNamespace(max_retries=client_retries), raising=False)
+	request = ModelRequestContext(
+		model=model, messages=[], model_settings=settings, model_request_parameters=ModelRequestParameters()
+	)
+	assert loop._sdk_retries(request) == expected
+
+
 async def test_a_provider_retry_after_still_leaves_the_delivery_turn(tmp_path):
 	"""Review: after a Retry-After wait the retried request kept the deadline computed before the wait, so it ran past
 	the delivery turn's start and the run's end (status timeout, no answer). The wait now stops at the delivery turn

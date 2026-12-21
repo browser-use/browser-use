@@ -471,7 +471,9 @@ def _uses_openai_sdk(model: Model) -> bool:
 
 def _sdk_retries(request: ModelRequestContext) -> int:
 	retries = (request.model_settings or {}).get('max_retries')
-	return getattr(getattr(request.model, 'client', None), 'max_retries', 0) if retries is None else retries
+	if retries is None:
+		retries = getattr(getattr(request.model, 'client', None), 'max_retries', 0)
+	return 0 if retries is None else retries
 
 
 def _transport_retries(model: Model) -> bool:
