@@ -21,6 +21,7 @@ dependencies = [
     "pydantic-ai-slim[openai,anthropic,google]==2.66.0",
     "google-genai==2.34.0",
     "genai-prices==0.2.1",
+    "llm-prices==1.13.2",
     "idna==3.20",
     "pillow==13.0.0",
     "python-dotenv==1.2.4",
@@ -28,7 +29,8 @@ dependencies = [
     "mcp==2.3.0",
 ]
 # browser-harness: CDP daemon, browser helpers, CLI, auth (also pulls cdp-use, fetch-use, websockets)
-# genai-prices: cost per run (imported directly). pydantic-ai-slim[openai,anthropic,google]: agent loop (Anthropic and Google built in so model strings just work) (keep it below 3 when bumping the pin: the engine uses its capabilities API); OpenAI Responses (official API, gateway) and chat completions (base_url)
+# genai-prices: fallback cost estimates and OpenAI-compatible endpoint detection. pydantic-ai-slim[openai,anthropic,google]: agent loop (Anthropic and Google built in so model strings just work) (keep it below 3 when bumping the pin: the engine uses its capabilities API); OpenAI Responses (official API, gateway) and chat completions (base_url)
+# llm-prices: offline cost estimates by billing provider, model and served tier
 # pillow: the REPL worker validates and downsizes images before they reach the model
 # python-dotenv: .env loading; uuid7: the anonymous telemetry device id (telemetry is sent with the standard library)
 # mcp: `browser-use --cli-mcp` (the biggest CLI surface) must work without extras
@@ -122,8 +124,8 @@ allow-direct-references = true
 # Supply-chain freeze: uv.lock resolves only packages published before this time.
 # Move it forward on purpose (uv lock --upgrade), never implicitly.
 exclude-newer = "2026-11-09T09:48:30Z"
-# browser-harness 0.1.14 was published 2026-11-24 08:17 UTC; only it moves past the freeze.
-exclude-newer-package = { browser-harness = "2026-12-07T05:00:00Z" }
+# Only these pinned packages move past the freeze.
+exclude-newer-package = { browser-harness = "2026-12-07T05:00:00Z", llm-prices = "2026-12-20T00:00:00Z" }
 
 [dependency-groups]
 dev = [

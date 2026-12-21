@@ -19,9 +19,11 @@ import uuid
 from collections.abc import AsyncGenerator, AsyncIterable, Awaitable, Callable, Sequence
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field, replace
+from functools import cache
 from typing import Annotated, Any, cast
 
 import httpx2
+import llm_prices
 from genai_prices import calc_price
 from pydantic import Field, TypeAdapter, ValidationError
 from pydantic_ai import Agent, BinaryContent, ModelRetry, RunContext, TextOutput, Tool, ToolOutput
@@ -1480,9 +1482,75 @@ def gateway_charge(m: ModelResponse) -> float | None:
 	return parse_usd(((m.provider_details or {}).get('browser_use') or {}).get('charge_usd'))
 
 
+@cache
+def _token_prices() -> dict[tuple[str, str], llm_prices.Price]:
+	"""Index the bundled table once. Only exact IDs and explicit aliases on the billing provider are safe."""
+	return {
+		(price.provider, name): price
+		for price in llm_prices.all_prices()
+		if price.status == 'listed'
+		for name in (price.model, *price.aliases)
+	}
+
+
+def _token_cost(m: ModelResponse, provider: str, name: str) -> float | None:
+	host = llm_prices.Provider.parse('google' if provider == 'google-gla' else provider)
+	if host is None:
+		return None
+	if host == llm_prices.Provider.GOOGLE:
+		name = name.removeprefix('models/')
+	price = _token_prices().get((host.value, name))
+	if price is None:
+		return None
+
+	u = m.usage
+	if u.unmeasured_requests or u.input_audio_tokens or u.output_audio_tokens or u.cache_audio_read_tokens or u.audio_seconds:
+		return None
+	# Pydantic AI's prompt already includes reads and writes. The one-hour count is a subset of writes.
+	# llm-prices takes disjoint counts and recombines them to select the long-context rate.
+	uncached = u.input_tokens - u.cache_read_tokens - u.cache_write_tokens
+	short_writes = u.cache_write_tokens - u.cache_write_1h_tokens
+	if min(uncached, u.cache_read_tokens, short_writes, u.cache_write_1h_tokens, u.output_tokens) < 0:
+		return None
+
+	details = m.provider_details or {}
+	processing = details.get('processing')
+	if processing not in (None, 'standard', 'batch') or details.get('route') or details.get('search_type'):
+		return None
+	tier = details.get('service_tier')
+	if tier in ('default', 'standard'):
+		tier = None
+	speed = details.get('speed')
+	if speed not in (None, 'standard'):
+		if speed != 'fast' or tier not in (None, 'fast'):
+			return None
+		tier = 'fast'
+	tokens = llm_prices.Usage(
+		input=uncached,
+		cache_read=u.cache_read_tokens,
+		cache_write_5m=short_writes,
+		cache_write_1h=u.cache_write_1h_tokens,
+		output=u.output_tokens,
+		batch=processing == 'batch',
+	)
+	bill = price.cost_usage(tokens, tier=tier, inference_geo=details.get('inference_geo'))
+	return float(bill.total) if bill is not None else None
+
+
+def _response_price(m: ModelResponse, provider: str, name: str) -> float:
+	"""Use the served tier and provider. Fall back for missing rates, modalities and unsupported price contexts."""
+	try:
+		if (estimate := _token_cost(m, provider, name)) is not None:
+			return estimate
+	except (TypeError, ValueError, ArithmeticError):
+		pass  # malformed provider metadata
+	context = {k: v for k, v in (m.provider_details or {}).items() if isinstance(v, str)}
+	return float(calc_price(m.usage, model_ref=name, provider_id=provider, price_context=context).total_price)
+
+
 def usage_and_cost(messages: list[ModelMessage], model_ref: str) -> tuple[dict[str, int], float | None]:
 	"""Tokens and USD cost of these messages. A gateway response's cost is what the gateway charged (browser_use.charge_usd);
-	others are priced by genai-prices. Cost is None when any request has no known price, and for a gateway model
+	other costs are estimates. Cost is None when any request has no known price, and for a gateway model
 	('browser-use:...') when any response has no charge: never a retail estimate in place of the charge."""
 	total = {'input': 0, 'output': 0, 'cache_read': 0, 'cache_write': 0, 'requests': 0}
 	cost: float | None = 0.0
@@ -1513,7 +1581,7 @@ def usage_and_cost(messages: list[ModelMessage], model_ref: str) -> tuple[dict[s
 			names = [served] if served and not served.startswith(model_ref) else [served, model_ref]
 			for name in dict.fromkeys(filter(None, names)):
 				try:
-					cost += float(calc_price(u, model_ref=name, provider_id=provider).total_price)  # cache writes too
+					cost += _response_price(m, provider, name)
 					break
 				except Exception:  # - unknown price: try the next name
 					continue

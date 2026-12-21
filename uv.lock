@@ -13,6 +13,7 @@ exclude-newer = "2026-11-09T09:48:30Z"
 
 [options.exclude-newer-package]
 browser-harness = "2026-12-07T05:00:00Z"
+llm-prices = "2026-12-20T00:00:00Z"
 
 [[package]]
 name = "annotated-types"
@@ -88,6 +89,7 @@ dependencies = [
     { name = "genai-prices" },
     { name = "google-genai" },
     { name = "idna" },
+    { name = "llm-prices" },
     { name = "mcp" },
     { name = "pillow" },
     { name = "pydantic" },
@@ -117,6 +119,7 @@ requires-dist = [
     { name = "genai-prices", specifier = "==0.2.1" },
     { name = "google-genai", specifier = "==2.34.0" },
     { name = "idna", specifier = "==3.20" },
+    { name = "llm-prices", specifier = "==1.13.2" },
     { name = "mcp", specifier = "==2.3.0" },
     { name = "pillow", specifier = "==13.0.0" },
     { name = "pydantic", specifier = "==2.14.3" },
@@ -882,6 +885,15 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/19/74/a633ee74eb36c44aa6d1095e7cc5569bebf04342ee146178e2d36600708b/jsonschema_specifications-2025.9.1.tar.gz", hash = "sha256:b540987f239e745613c7a9176f3edb72b832a4ac465cf02712288397832b5e8d", size = 32855, upload-time = "2025-09-08T01:34:59.186Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/41/45/1a4ed80516f02155c51f51e8cedb3c1902296743db0bbc66608a0db2814f/jsonschema_specifications-2025.9.1-py3-none-any.whl", hash = "sha256:98802fee3a11ee76ecaca44429fda8a41bff98b00a0f2838151b113f210cc6fe", size = 18437, upload-time = "2025-09-08T01:34:57.871Z" },
+]
+
+[[package]]
+name = "llm-prices"
+version = "1.13.2"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/ea/85/b5ec95769c3aac49a356d25c703c2e679c0fd21b9363e1f8a251ca032170/llm_prices-1.13.2.tar.gz", hash = "sha256:f2995d8376e8143bc742cbabe7c55a0a621623cdf07c207a726da13d5439019e", size = 123703, upload-time = "2026-12-19T22:13:06.055Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/5c/e9/15fb52e9962edaa1fd17c157d9f17558b4851b678728e204ab5c8b400396/llm_prices-1.13.2-py3-none-any.whl", hash = "sha256:8af0e1c8dc8704ed70c9e2de5cdadcd92bdb97c5f3edfdecea4f93a4e8326241", size = 105509, upload-time = "2026-12-19T22:13:04.933Z" },
 ]
 
 [[package]]

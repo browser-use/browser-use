@@ -1110,6 +1110,114 @@ def test_cost_is_the_price_of_the_model_that_answered():
 		assert usage_and_cost([answer], 'google-gla:gemini-2.5-pro')[1] == pytest.approx(requested), served
 
 
+@pytest.mark.parametrize(
+	'tier,prompt,cached,expected',
+	[
+		('standard', 100_000, 0, 0.224),
+		('flex', 100_000, 0, 0.112),
+		('priority', 100_000, 0, 0.4032),
+		('priority', 250_000, 150_000, 0.8928),
+	],
+)
+def test_cost_uses_gemini_response_tier(tier, prompt, cached, expected):
+	"""Gemini 3.1 Pro Preview, USD per million tokens (https://ai.google.dev/gemini-api/docs/pricing).
+	The long Priority example has 100k uncached inputs at $7.20, 150k reads at $0.72 and 2k outputs at $32.40.
+	"""
+	from pydantic_ai.messages import ModelResponse, TextPart
+	from pydantic_ai.usage import RequestUsage
+
+	from browser_use.agent.loop import usage_and_cost
+
+	answer = ModelResponse(
+		parts=[TextPart('x')],
+		model_name='gemini-3.1-pro-preview',
+		provider_details={'service_tier': tier},
+		usage=RequestUsage(input_tokens=prompt, cache_read_tokens=cached, output_tokens=2_000),
+	)
+	usage, cost = usage_and_cost([answer], 'google:gemini-pro-latest')
+	assert cost == pytest.approx(expected)
+	assert usage['input'] == prompt and usage['cache_read'] == cached
+
+
+@pytest.mark.parametrize(
+	'ref,details,expected',
+	[
+		('openai-responses:gpt-4.1', {'service_tier': 'default'}, 0.010),
+		('openai-chat:gpt-4.1', {'processing': 'batch'}, 0.005),
+		('google-gla:models/gemini-3.1-pro-preview', {'service_tier': 'flex'}, 0.007),
+		('aws:us.amazon.nova-pro-v1:0', {}, 0.004),
+		('deepseek:deepseek-chat', {}, 0.0015),
+		('openrouter:aion-labs/aion-2.0', {}, 0.0024),
+		('mistral:mistral-large-latest', {}, 0.0028),
+		('x-ai:grok-4.7', {}, 0.008),
+		('cohere:command-r-plus-08-2024', {}, 0.0125),
+		('groq:openai/gpt-oss-120b', {}, 0.00075),
+		('together:deepseek-ai/DeepSeek-V4-Pro-0813', {}, 0.00528),
+		('fireworks:accounts/fireworks/models/ember-1', {}, 0.018),
+		('perplexity:sonar', {}, 0.00275),
+		('anthropic:claude-sonnet-4-6', {'inference_geo': 'us'}, 0.0198),
+	],
+)
+def test_cost_prefers_listed_provider_prices(monkeypatch, ref, details, expected):
+	from pydantic_ai.messages import ModelResponse
+	from pydantic_ai.usage import RequestUsage
+
+	from browser_use.agent.loop import usage_and_cost
+
+	monkeypatch.setattr('browser_use.agent.loop.calc_price', lambda *a, **kw: pytest.fail('unexpected pricing fallback'))
+	answer = ModelResponse(parts=[], usage=RequestUsage(input_tokens=1000, output_tokens=1000), provider_details=details)
+	assert usage_and_cost([answer], ref)[1] == pytest.approx(expected)
+	assert usage_and_cost([ModelResponse(parts=[])], ref)[1] == 0.0
+
+
+def test_cost_splits_cache_writes_by_lifetime(monkeypatch):
+	from pydantic_ai.messages import ModelResponse
+	from pydantic_ai.usage import RequestUsage
+
+	from browser_use.agent.loop import usage_and_cost
+
+	monkeypatch.setattr('browser_use.agent.loop.calc_price', lambda *a, **kw: pytest.fail('unexpected pricing fallback'))
+	u = RequestUsage(
+		input_tokens=5000, cache_read_tokens=1000, cache_write_tokens=3000, cache_write_1h_tokens=2000, output_tokens=1000
+	)
+	# 1k uncached, 1k reads, 1k five-minute writes, 2k one-hour writes and 1k outputs.
+	usage, cost = usage_and_cost([ModelResponse(parts=[], usage=u)], 'anthropic:claude-sonnet-4-6')
+	assert cost == pytest.approx((3 + 0.30 + 3.75 + 2 * 6 + 15) / 1000)
+	assert usage['input'] == 5000 and usage['cache_write'] == 3000
+
+
+@pytest.mark.parametrize(
+	'ref,details,extra',
+	[
+		('openai:gpt-4.1', {}, {'input_audio_tokens': 1}),
+		('openai:gpt-4.1', {}, {'cache_read_tokens': 1001}),
+		('openai:gpt-4.1', {}, {'cache_write_tokens': 50}),
+		('anthropic:claude-sonnet-4-6', {}, {'cache_write_tokens': 1, 'cache_write_1h_tokens': 2}),
+		('openai:gpt-4.1', {'service_tier': 'unknown'}, {}),
+		('openai:gpt-4.1', {'search_type': 'web'}, {}),
+		('openai:gpt-4.1', {'processing': 'unknown'}, {}),
+		('openai:gpt-4.1', {'inference_geo': 'unknown'}, {}),
+		('azure:gpt-4.1', {}, {}),
+		('google:gemini-made-up-model-9', {}, {}),
+	],
+)
+def test_cost_falls_back_with_original_context(monkeypatch, ref, details, extra):
+	from types import SimpleNamespace
+
+	from pydantic_ai.messages import ModelResponse
+	from pydantic_ai.usage import RequestUsage
+
+	from browser_use.agent.loop import usage_and_cost
+
+	def fallback(usage, *, model_ref, provider_id, price_context):
+		assert f'{provider_id}:{model_ref}' == ref and price_context == details and usage == u
+		return SimpleNamespace(total_price=1.23)
+
+	monkeypatch.setattr('browser_use.agent.loop.calc_price', fallback)
+	u = RequestUsage(input_tokens=1000, **extra)
+	assert usage_and_cost([ModelResponse(parts=[], usage=u, provider_details=details)], ref)[1] == 1.23
+
+
 def test_cost_includes_cache_writes():
 	"""Roast r2-9: cache_write_tokens were dropped from pricing, so Anthropic runs were under-reported."""
 	from genai_prices import Usage, calc_price
