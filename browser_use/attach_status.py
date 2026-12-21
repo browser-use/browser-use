@@ -72,7 +72,60 @@ def status_path() -> Path:
 	return Path(ipc._RUNTIME) / 'attach-status.log'
 
 
-def record(status: str, *, target: str, daemon: str, reused: bool, who: dict | None = None) -> dict:
+def _restrict_windows(path: Path) -> None:
+	import ctypes
+
+	advapi32 = ctypes.WinDLL('advapi32', use_last_error=True)  # type: ignore[attr-defined]
+	last_error = ctypes.get_last_error  # type: ignore[attr-defined]
+	kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)  # type: ignore[attr-defined]
+	kernel32.GetCurrentProcess.restype = ctypes.c_void_p
+	kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+	advapi32.OpenProcessToken.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(ctypes.c_void_p)]
+	advapi32.GetTokenInformation.argtypes = [
+		ctypes.c_void_p,
+		ctypes.c_int,
+		ctypes.c_void_p,
+		ctypes.c_ulong,
+		ctypes.POINTER(ctypes.c_ulong),
+	]
+	advapi32.GetLengthSid.argtypes = [ctypes.c_void_p]
+	advapi32.GetLengthSid.restype = ctypes.c_ulong
+	advapi32.InitializeAcl.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong]
+	advapi32.AddAccessAllowedAce.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_void_p]
+	advapi32.SetNamedSecurityInfoW.argtypes = [
+		ctypes.c_wchar_p,
+		ctypes.c_int,
+		ctypes.c_ulong,
+		ctypes.c_void_p,
+		ctypes.c_void_p,
+		ctypes.c_void_p,
+		ctypes.c_void_p,
+	]
+	advapi32.SetNamedSecurityInfoW.restype = ctypes.c_ulong
+	token = ctypes.c_void_p()
+	if not advapi32.OpenProcessToken(kernel32.GetCurrentProcess(), 0x0008, ctypes.byref(token)):  # TOKEN_QUERY
+		raise OSError(last_error(), 'OpenProcessToken failed')
+	try:
+		size = ctypes.c_ulong()
+		advapi32.GetTokenInformation(token, 1, None, 0, ctypes.byref(size))  # TokenUser
+		info = ctypes.create_string_buffer(size.value)
+		if not advapi32.GetTokenInformation(token, 1, info, size, ctypes.byref(size)):
+			raise OSError(last_error(), 'GetTokenInformation failed')
+	finally:
+		kernel32.CloseHandle(token)
+	sid = ctypes.cast(info, ctypes.POINTER(ctypes.c_void_p)).contents
+	acl = ctypes.create_string_buffer(8 + 8 + advapi32.GetLengthSid(sid))
+	if not advapi32.InitializeAcl(acl, len(acl), 2):  # ACL_REVISION
+		raise OSError(last_error(), 'InitializeAcl failed')
+	if not advapi32.AddAccessAllowedAce(acl, 2, 0x10000000, sid):  # GENERIC_ALL for this user only
+		raise OSError(last_error(), 'AddAccessAllowedAce failed')
+	# SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION: no inherited access.
+	error = advapi32.SetNamedSecurityInfoW(str(path), 1, 0x80000004, None, None, acl, None)
+	if error:
+		raise OSError(error, 'SetNamedSecurityInfoW failed')
+
+
+def record(status: str, *, target: str, daemon: str, reused: bool, who: dict | None = None) -> bool:
 	who = caller() if who is None else who
 	entry = {
 		'time': time.strftime('%Y-%m-%dT%H:%M:%S%z'),
@@ -87,31 +140,41 @@ def record(status: str, *, target: str, daemon: str, reused: bool, who: dict | N
 		path.parent.mkdir(parents=True, exist_ok=True)
 		fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
 		with os.fdopen(fd, 'a') as f:
-			if os.name != 'nt':
+			if os.name == 'nt':
+				_restrict_windows(path)
+			else:
 				os.fchmod(fd, 0o600)
 			f.write(json.dumps(entry) + '\n')
-	except OSError:
+	except Exception:
+		return False
+	return True
+
+
+def _print(line: str) -> None:
+	try:
+		print(line, file=sys.stderr, flush=True)
+	except (OSError, ValueError):
 		pass
-	return entry
 
 
 def announce(*, target: str, daemon: str, reused: bool, who: dict | None = None) -> dict:
 	who = caller() if who is None else who
-	record('pending', target=target, daemon=daemon, reused=reused, who=who)
+	recorded = record('pending', target=target, daemon=daemon, reused=reused, who=who)
 	action = 'reusing the shared daemon for' if reused else 'requesting access to'
 	reason = f' Reason: {who["reason"]}.' if who['reason'] else ' No reason supplied.'
-	print(
-		f'Browser Use: {_describe(who)} is {action} your {target} (daemon {daemon}).{reason} '
-		f'Status is recorded in {status_path()}.',
-		file=sys.stderr,
-		flush=True,
-	)
+	try:
+		where = f'Status is recorded in {status_path()}.' if recorded else f'Status could not be recorded in {status_path()}.'
+	except Exception:
+		where = 'Status could not be recorded.'
+	_print(f'Browser Use: {_describe(who)} is {action} your {target} (daemon {daemon}).{reason} {where}')
 	return who
 
 
 def outcome(error: BaseException | None) -> str:
 	if error is None:
 		return 'connected'
+	if isinstance(error, KeyboardInterrupt) or type(error).__name__ == 'CancelledError':
+		return 'cancelled'
 	text = str(error).lower()
 	if 'declined' in text or 'denied' in text:
 		return 'declined'
@@ -122,4 +185,4 @@ def outcome(error: BaseException | None) -> str:
 
 def finish(status: str, *, target: str, daemon: str, reused: bool, who: dict) -> None:
 	record(status, target=target, daemon=daemon, reused=reused, who=who)
-	print(f'Browser Use: attach to your {target} {status.replace("_", " ")} (daemon {daemon}).', file=sys.stderr, flush=True)
+	_print(f'Browser Use: attach to your {target} {status.replace("_", " ")} (daemon {daemon}).')
