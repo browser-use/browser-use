@@ -17,7 +17,7 @@ import os
 import re
 import urllib.error
 import urllib.request
-from typing import Any
+from typing import Any, cast
 from urllib.parse import urlparse
 
 from pydantic import SecretStr
@@ -328,6 +328,19 @@ class ChatOpenAI(_Chat):
 			env = os.environ.get('OPENAI_API_KEY', '')
 			key = self.api_key or (env if env.startswith('bu_') else None)
 			return ChatBrowserUse(self.model, api_key=key, base_url=self.url).pydantic_model()
+		if urlparse(self.url or '').hostname == 'openrouter.ai':
+			# Pydantic AI's OpenRouter model: same chat completions API, but it can send the cache_control breakpoints Claude
+			# needs (a plain OpenAIChatModel never does, so every step re-billed the whole prompt, #6543). The provider's
+			# per-model profile keeps the cache support; the two OpenAI-only features stay off as for other servers.
+			from pydantic_ai.models.openrouter import OpenRouterModel
+			from pydantic_ai.providers.openrouter import OpenRouterProvider
+
+			router = OpenRouterProvider(api_key=self.api_key or _env_key('OPENROUTER_API_KEY', 'OPENAI_API_KEY'))
+			return OpenRouterModel(
+				self.model,
+				provider=router,
+				profile=cast(Any, {**(router.model_profile(self.model) or {}), **compatible_profile()}),
+			)
 		provider = OpenAIProvider(api_key=self.api_key or _env_key('OPENAI_API_KEY'), base_url=self.base_url)
 		if self.is_official:  # Responses API + server-side compaction: what we evaluate
 			return OpenAIResponsesModel(self.model, provider=provider)
@@ -361,6 +374,12 @@ class ChatAnthropic(_Chat):
 		return {}
 
 
+def _google_user_agent() -> str:
+	from browser_use.utils import get_browser_use_version
+
+	return f'browser-use/{get_browser_use_version()}'
+
+
 class ChatGoogle(_Chat):
 	provider = 'google'
 
@@ -370,12 +389,17 @@ class ChatGoogle(_Chat):
 
 	def pydantic_model(self) -> Any:
 		try:
+			from pydantic_ai.models import get_user_agent
 			from pydantic_ai.models.google import GoogleModel
 			from pydantic_ai.providers.google import GoogleProvider
 		except ImportError:
 			raise ImportError(extra_hint('google')) from None
 		key = self.api_key or _env_key('GOOGLE_API_KEY', 'GEMINI_API_KEY')  # GoogleProvider's order
-		return GoogleModel(self.model, provider=GoogleProvider(api_key=key))
+		return GoogleModel(
+			self.model,
+			provider=GoogleProvider(api_key=key),
+			settings={'extra_headers': {'user-agent': f'{get_user_agent()} {_google_user_agent()}'}},
+		)
 
 	def model_settings(self) -> dict:
 		return {}
@@ -480,7 +504,10 @@ def provider_preflight(model: Any) -> str | None:
 			key, path = api.api_key, name if '/' in str(name) else f'models/{name}'  # 'models/gemini-2.5-flash' as is
 			# the version the requests go to: 'gemini-flash-latest' is on v1beta, not on v1 (google-genai 3's default)
 			version = api._http_options.api_version or 'v1beta'
-			url, headers = f'https://{GOOGLE_HOST}/{version}/{path}', {'x-goog-api-key': key}
+			url, headers = (
+				f'https://{GOOGLE_HOST}/{version}/{path}',
+				{'x-goog-api-key': key, 'User-Agent': _google_user_agent()},
+			)
 		else:
 			return None
 		if not key or not isinstance(key, str):

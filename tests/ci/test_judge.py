@@ -304,7 +304,7 @@ async def test_the_final_page_is_taken_through_the_daemon_and_never_fails_the_ru
 	monkeypatch.setattr(browser_module, '_daemon_request', daemon)
 	model, seen = script(FINISH, json.dumps(VERDICT))
 	result = await agent(model, tmp_path).run()
-	assert result.judgement is not None and asked == ['Runtime.evaluate', 'Page.captureScreenshot']
+	assert result.judgement is not None and asked == ['Runtime.evaluate', 'Overlay.hideHighlight', 'Page.captureScreenshot']
 	assert seen[1][-1].parts[-1].content[-1].data == b'jpeg'
 
 	def gone(name, request, timeout=30):
