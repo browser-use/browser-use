@@ -463,7 +463,9 @@ class LocalBrowser:
 				if (code := proc.poll()) is not None:
 					tail = log.read_bytes()[-600:].decode(errors='replace').strip()
 					# Only a kept user_data_dir can be held by another Chrome; a temp or copied profile is new to this run
-					lock = '' if self.user_data_dir.is_relative_to(self.tmp) else f' is another Chrome using {self.user_data_dir}?'
+					lock = (
+						'' if self.user_data_dir.is_relative_to(self.tmp) else f' is another Chrome using {self.user_data_dir}?'
+					)
 					raise RuntimeError(f'{Path(binary).name} exited at start (code {code});{lock} {tail}')
 			time.sleep(0.05)
 		if self._stopped:
