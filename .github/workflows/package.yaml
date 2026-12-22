@@ -75,3 +75,14 @@ jobs:
           print('installed wheel OK:', browser_use.__file__)
           PY
           browser-use --help > /dev/null
+
+      - name: Check the MCP flags on a clean install
+        if: runner.os == 'Linux' && matrix.python-version == '3.11'
+        run: |
+          cd "$RUNNER_TEMP"
+          for flag in mcp cli-mcp; do
+            uvx --python 3.12 mcp-statecheck@0.2.0 check --timeout 30 --output "$flag.json" \
+              --stdio -- /tmp/testenv/bin/browser-use "--$flag"
+          done
+          jq -e '[.normalized_events[].payload.tools[]?.name] | index("browser_exec") != null' mcp.json
+          uvx --python 3.12 mcp-statecheck@0.2.0 compare mcp.json cli-mcp.json
