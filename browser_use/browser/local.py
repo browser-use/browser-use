@@ -449,16 +449,22 @@ class LocalBrowser:
 					start_new_session=sys.platform != 'win32',  # its own process group: _kill reaches every helper
 					creationflags=getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0),
 				)
-		proc, deadline = self.proc, time.monotonic() + START_TIMEOUT_S
+			proc = self.proc
+		deadline = time.monotonic() + START_TIMEOUT_S
 		while time.monotonic() < deadline and not self._stopped:
-			if ws := _ws_url(self.user_data_dir, log):
-				self.ws = ws
-				return ws
-			if (code := proc.poll()) is not None:
-				tail = log.read_bytes()[-600:].decode(errors='replace').strip()
-				# Only a kept user_data_dir can be held by another Chrome; a temp or copied profile is new to this run
-				lock = '' if self.user_data_dir.is_relative_to(self.tmp) else f' is another Chrome using {self.user_data_dir}?'
-				raise RuntimeError(f'{Path(binary).name} exited at start (code {code});{lock} {tail}')
+			ws = _ws_url(self.user_data_dir, log)
+			# stop() can reap Chrome and remove its log during the port check.
+			with self._lock:
+				if self._stopped:
+					break
+				if ws:
+					self.ws = ws
+					return ws
+				if (code := proc.poll()) is not None:
+					tail = log.read_bytes()[-600:].decode(errors='replace').strip()
+					# Only a kept user_data_dir can be held by another Chrome; a temp or copied profile is new to this run
+					lock = '' if self.user_data_dir.is_relative_to(self.tmp) else f' is another Chrome using {self.user_data_dir}?'
+					raise RuntimeError(f'{Path(binary).name} exited at start (code {code});{lock} {tail}')
 			time.sleep(0.05)
 		if self._stopped:
 			raise RuntimeError('the browser was stopped while it started')
