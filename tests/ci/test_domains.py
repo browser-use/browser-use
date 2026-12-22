@@ -624,6 +624,16 @@ async def test_helpers_refuse_disallowed_urls(daemon, site, tmp_path):
 	assert evil_hits() == []
 
 
+async def test_create_target_with_blank_url_is_allowed_under_domain_rules(daemon, tmp_path):
+	"""Target.createTarget(url='') opens about:blank in Chrome, which is always allowed."""
+	repl = Repl(tmp_path, {**daemon, 'BU_DOMAINS': RULES.to_json()})
+	try:
+		r = await repl.call('exec', "print(cdp('Target.createTarget', url='')['targetId'])", 30)
+		assert r['error'] is None, r
+	finally:
+		await repl.close()
+
+
 def test_mcp_http_get_checks_every_redirect_and_stays_local(site, monkeypatch):
 	"""NET-4: --mcp with allowed_domains checked only http_get's first URL, so a redirect from an allowed host fetched
 	any host, and with BROWSER_USE_API_KEY set the URL and headers went to the fetch-use proxy instead."""
