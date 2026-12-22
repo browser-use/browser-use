@@ -1631,6 +1631,7 @@ def test_uncensoredlabs_key_is_read_for_uncensoredlabs_dev_only(monkeypatch):
 async def test_uncensoredlabs_key_does_not_follow_a_redirect_to_another_host(monkeypatch):
 	"""A redirect from uncensoredlabs.dev to another host must not carry UNCENSOREDLABS_API_KEY there."""
 	import httpx
+	import openai
 
 	monkeypatch.setenv('UNCENSOREDLABS_API_KEY', 'ul-test-key')
 	monkeypatch.delenv('OPENAI_API_KEY', raising=False)
@@ -1643,10 +1644,9 @@ async def test_uncensoredlabs_key_does_not_follow_a_redirect_to_another_host(mon
 		return httpx.Response(401, json={'error': {'message': 'no'}})
 
 	model, _ = resolve_model(ChatOpenAI('deepseek-v4.1-flash-1214', base_url=UNCENSOREDLABS_URL))
-	http = httpx.AsyncClient(transport=httpx.MockTransport(handler), follow_redirects=True)
-	client = model.client.copy(http_client=http, max_retries=0)
-	with pytest.raises(Exception):
-		await client.chat.completions.create(model='deepseek-v4.1-flash-1214', messages=[{'role': 'user', 'content': 'hi'}])
-	await http.aclose()
+	async with httpx.AsyncClient(transport=httpx.MockTransport(handler), follow_redirects=True) as http:
+		client = model.client.copy(http_client=http, max_retries=0)
+		with pytest.raises(openai.AuthenticationError):
+			await client.chat.completions.create(model='deepseek-v4.1-flash-1214', messages=[{'role': 'user', 'content': 'hi'}])
 	assert seen[0] == ('uncensoredlabs.dev', 'Bearer ul-test-key')
 	assert seen[1:] and all(host == 'evil.example' and auth is None for host, auth in seen[1:]), seen
