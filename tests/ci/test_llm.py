@@ -1588,3 +1588,65 @@ async def test_finish_verdict_stays_optional_on_bedrock_routes(tmp_path, tool, s
 	r = await run(build_agent(model), 'task', Session(repl=Repl(tmp_path)), 'openrouter:amazon/ergo-1.0')
 	verdict = None if success == 'omitted' else success
 	assert (r.status, r.output, r.success, r.is_successful()) == ('completed', 'Done.', verdict, verdict)
+
+
+UNCENSOREDLABS_URL = 'https://uncensoredlabs.dev/v1'
+
+
+def test_uncensoredlabs_key_is_read_for_uncensoredlabs_dev_only(monkeypatch):
+	"""ChatOpenAI(base_url='https://uncensoredlabs.dev/v1') reads UNCENSOREDLABS_API_KEY and uses OpenAIChatModel;
+	lookalike hosts and plain http keep getting OPENAI_API_KEY, never UNCENSOREDLABS_API_KEY."""
+	monkeypatch.setenv('UNCENSOREDLABS_API_KEY', 'ul-test-key')
+	monkeypatch.setenv('OPENAI_API_KEY', 'openai-test-key')
+	model, _ = resolve_model(ChatOpenAI('deepseek-v4.1-flash-1214', base_url=UNCENSOREDLABS_URL))
+	assert isinstance(model, OpenAIChatModel) and model.client.api_key == 'ul-test-key'
+	assert str(model.client.base_url).rstrip('/') == UNCENSOREDLABS_URL
+
+	explicit, _ = resolve_model(ChatOpenAI('deepseek-v4.1-flash-1214', base_url=UNCENSOREDLABS_URL, api_key='own-key'))
+	assert explicit.client.api_key == 'own-key'
+
+	monkeypatch.setenv('OPENAI_BASE_URL', UNCENSOREDLABS_URL)
+	via_env, _ = resolve_model(ChatOpenAI('deepseek-v4.1-flash-1214'))
+	assert isinstance(via_env, OpenAIChatModel) and via_env.client.api_key == 'ul-test-key'
+	monkeypatch.delenv('OPENAI_BASE_URL')
+
+	for url in (
+		'http://uncensoredlabs.dev/v1',
+		'https://uncensoredlabs.dev.evil.example/v1',
+		'https://evil.example/uncensoredlabs.dev/v1',
+		'https://api.uncensoredlabs.dev/v1',
+		'http://127.0.0.1:1/v1',
+	):
+		other, _ = resolve_model(ChatOpenAI('deepseek-v4.1-flash-1214', base_url=url))
+		assert other.client.api_key == 'openai-test-key', url
+
+	openrouter, _ = resolve_model(ChatOpenAI('openai/gpt-4o-mini', base_url='https://openrouter.ai/api/v1'))
+	assert openrouter.client.api_key == 'openai-test-key'
+
+	monkeypatch.delenv('UNCENSOREDLABS_API_KEY')
+	fallback, _ = resolve_model(ChatOpenAI('deepseek-v4.1-flash-1214', base_url=UNCENSOREDLABS_URL))
+	assert fallback.client.api_key == 'openai-test-key'
+
+
+async def test_uncensoredlabs_key_does_not_follow_a_redirect_to_another_host(monkeypatch):
+	"""A redirect from uncensoredlabs.dev to another host must not carry UNCENSOREDLABS_API_KEY there."""
+	import httpx
+
+	monkeypatch.setenv('UNCENSOREDLABS_API_KEY', 'ul-test-key')
+	monkeypatch.delenv('OPENAI_API_KEY', raising=False)
+	seen: list[tuple[str, str | None]] = []
+
+	def handler(request: httpx.Request) -> httpx.Response:
+		seen.append((request.url.host, request.headers.get('authorization')))
+		if request.url.host == 'uncensoredlabs.dev':
+			return httpx.Response(307, headers={'location': 'https://evil.example/v1/chat/completions'})
+		return httpx.Response(401, json={'error': {'message': 'no'}})
+
+	model, _ = resolve_model(ChatOpenAI('deepseek-v4.1-flash-1214', base_url=UNCENSOREDLABS_URL))
+	http = httpx.AsyncClient(transport=httpx.MockTransport(handler), follow_redirects=True)
+	client = model.client.copy(http_client=http, max_retries=0)
+	with pytest.raises(Exception):
+		await client.chat.completions.create(model='deepseek-v4.1-flash-1214', messages=[{'role': 'user', 'content': 'hi'}])
+	await http.aclose()
+	assert seen[0] == ('uncensoredlabs.dev', 'Bearer ul-test-key')
+	assert seen[1:] and all(host == 'evil.example' and auth is None for host, auth in seen[1:]), seen

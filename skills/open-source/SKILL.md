@@ -68,6 +68,7 @@ from browser_use import ChatBrowserUse, ChatOpenAI, ChatAnthropic, ChatGoogle
 ChatBrowserUse('bu-4.0')                           # also 'bu-4.0-mini', 'bu-4.0-pro', 'bu-fast', 'bu-ultrafast', 'bu-smart'
 ChatOpenAI('gpt-6-luna')                           # OPENAI_API_KEY; Responses API
 ChatOpenAI('my-model', base_url='http://localhost:8000/v1', api_key='x')  # any OpenAI-compatible server
+ChatOpenAI('deepseek-v4.1-flash-1214', base_url='https://uncensoredlabs.dev/v1')  # UNCENSOREDLABS_API_KEY; Zero Data Retention
 ChatAnthropic('claude-haiku-5-5')                  # ANTHROPIC_API_KEY
 ChatGoogle('gemini-3.5-flash')                     # GOOGLE_API_KEY
 Agent(task, llm='groq:llama-3.3-70b-versatile')    # any Pydantic AI model string (groq: pip install 'pydantic-ai-slim[groq]'), or a Pydantic AI Model
