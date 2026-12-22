@@ -75,15 +75,17 @@ jobs:
           print('installed wheel OK:', browser_use.__file__)
           PY
           browser-use --help > /dev/null
+          echo "BROWSER_USE_BIN=$(command -v browser-use)" >> "$GITHUB_ENV"
 
-      # Run once on Linux. Update the gate when the oldest Python version changes.
+      # Run once, even when the supported Python versions change.
       - name: Check the MCP flags on a clean install
-        if: runner.os == 'Linux' && matrix.python-version == '3.11'
+        if: strategy.job-index == 0
+        shell: bash
         run: |
           cd "$RUNNER_TEMP"
           for flag in mcp cli-mcp; do
             uvx --python 3.12 mcp-statecheck@0.2.0 check --timeout 30 --output "$flag.json" \
-              --stdio -- /tmp/testenv/bin/browser-use "--$flag"
+              --stdio -- "$BROWSER_USE_BIN" "--$flag"
           done
           jq -e '[.normalized_events[].payload.tools[]?.name] | index("browser_exec") != null' mcp.json
           uvx --python 3.12 mcp-statecheck@0.2.0 compare mcp.json cli-mcp.json
