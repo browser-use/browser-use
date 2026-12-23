@@ -1611,7 +1611,11 @@ async def run(
 			if isinstance(message, ModelResponse) and message.failed_attempts:
 				# Provider errors saved on a later successful response may echo the input too.
 				message.failed_attempts = [replace(a, error=redact_forms(a.error, forms)) for a in message.failed_attempts]
-	return AgentHistoryList(status, text, output, steps, duration, usage, cost, partial, error, messages, success)
+	finish_via = session.finish_via if status == 'completed' else None
+	return AgentHistoryList(
+		status, text, output, steps, duration, usage, cost, partial, error, messages, success,
+		budget_hit=session.budget_hit, finish_via=finish_via,
+	)
 
 
 def redact_part(part: Any, forms: list[tuple[str, str]]) -> Any:
