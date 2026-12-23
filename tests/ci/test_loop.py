@@ -233,7 +233,7 @@ async def test_transient_provider_error_is_retried_once(tmp_path, monkeypatch, e
 	from types import SimpleNamespace
 
 	from pydantic_ai import exceptions as x
-	from pydantic_ai.models.openai import _response_error  # pyright: ignore[reportPrivateUsage]
+	from pydantic_ai.models.openai._errors import response_error as _response_error  # pyright: ignore[reportPrivateUsage]
 
 	make = {
 		'rate': lambda: x.ModelRateLimitError('grok-4.7', 'The model is currently at capacity', retry_after=2),

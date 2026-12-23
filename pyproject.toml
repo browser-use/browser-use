@@ -18,9 +18,9 @@ classifiers = [
 dependencies = [
     "browser-harness==0.1.16",
     "pydantic==2.14.3",
-    "pydantic-ai-slim[openai,anthropic,google]==2.66.0",
+    "pydantic-ai-slim[openai,anthropic,google]==2.80.0",
     "google-genai==2.34.0",
-    "genai-prices==0.2.1",
+    "genai-prices==0.2.4",
     "idna==3.20",
     "pillow==13.0.0",
     "python-dotenv==1.2.4",
@@ -123,7 +123,11 @@ allow-direct-references = true
 # Move it forward on purpose (uv lock --upgrade), never implicitly.
 exclude-newer = "2026-11-09T09:48:30Z"
 # browser-harness 0.1.14 was published 2026-11-24 08:17 UTC; only it moves past the freeze.
-exclude-newer-package = { browser-harness = "2026-12-07T05:00:00Z" }
+# pydantic-ai-slim 2.80.0 was published 2026-12-09 01:14 UTC, genai-prices 0.2.4 on
+# 2026-11-17 19:58 UTC and openai 3.50.0 on 2026-11-12 19:26 UTC; they move past the freeze
+# for the CVE-2026-148142 / CVE-2026-148247 fixes (fixed in pydantic-ai 2.80.0, which
+# requires genai-prices>=0.2.4 and openai>=3.50.0; see #6775).
+exclude-newer-package = { browser-harness = "2026-12-07T05:00:00Z", pydantic-ai-slim = "2026-12-09T02:00:00Z", pydantic-graph = "2026-12-09T02:00:00Z", genai-prices = "2026-11-17T20:00:00Z", openai = "2026-11-12T20:00:00Z" }
 
 [dependency-groups]
 dev = [
