@@ -1,3 +1,7 @@
+import os
+from datetime import datetime, timedelta
+from pathlib import Path
+
 import pytest
 
 from browser_use.llm.openrouter.chat import ChatOpenRouter
@@ -5,7 +9,7 @@ from browser_use.llm.views import ChatInvokeUsage
 from browser_use.tokens import openrouter_pricing
 from browser_use.tokens.openrouter_pricing import model_pricing_from_openrouter_metadata
 from browser_use.tokens.service import TokenCost
-from browser_use.tokens.views import ModelPricing
+from browser_use.tokens.views import CachedPricingData, ModelPricing
 
 
 def _openrouter_metadata() -> dict:
@@ -151,3 +155,37 @@ async def test_registered_openrouter_llm_forces_openrouter_pricing(monkeypatch: 
 	assert cost is not None
 	assert seen_model_names == ['openrouter/openai/gpt-4o-mini']
 	assert cost.total_cost == pytest.approx(10 * 0.10 / 1_000_000 + 5 * 0.20 / 1_000_000)
+
+
+def _write_pricing_cache(path: Path, source_url: str, timestamp: datetime) -> None:
+	path.write_text(CachedPricingData(timestamp=timestamp, source_url=source_url, data={}).model_dump_json())
+	os.utime(path, (timestamp.timestamp(), timestamp.timestamp()))
+
+
+@pytest.mark.parametrize('keep_count', [0, 1, 3])
+async def test_clean_old_caches_respects_keep_count(tmp_path: Path, keep_count: int) -> None:
+	pricing_url = 'https://pricing-source-a.invalid/pricing.json'
+	other_pricing_url = 'https://pricing-source-b.invalid/pricing.json'
+	cost = TokenCost(pricing_url=pricing_url)
+	cost._cache_dir = tmp_path
+
+	base = datetime.now() - timedelta(minutes=10)
+	own_files = []
+	for index in range(5):
+		path = tmp_path / f'pricing_own_{index}.json'
+		_write_pricing_cache(path, pricing_url, base + timedelta(minutes=index))
+		own_files.append(path)
+
+	other_source_file = tmp_path / 'pricing_other_source.json'
+	_write_pricing_cache(other_source_file, other_pricing_url, base)
+	malformed_file = tmp_path / 'pricing_malformed.json'
+	malformed_file.write_text('{not json')
+
+	await cost.clean_old_caches(keep_count=keep_count)
+
+	for path in own_files[: 5 - keep_count]:
+		assert not path.exists()
+	for path in own_files[5 - keep_count :]:
+		assert path.exists()
+	assert other_source_file.exists()
+	assert malformed_file.exists()
