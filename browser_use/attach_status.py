@@ -23,7 +23,20 @@ def _clean(value: str | None, limit: int = 120) -> str | None:
 	return cleaned or None
 
 
+_process_start_cache: str | None = None
+_process_start_checked = False
+
+
 def _process_start() -> str | None:
+	global _process_start_cache, _process_start_checked
+	if _process_start_checked:
+		return _process_start_cache
+	_process_start_checked = True
+	_process_start_cache = _read_process_start()
+	return _process_start_cache
+
+
+def _read_process_start() -> str | None:
 	try:
 		if os.name == 'nt':
 			import ctypes
@@ -41,12 +54,14 @@ def _process_start() -> str | None:
 				return None
 			return str((creation.dwHighDateTime << 32) | creation.dwLowDateTime)
 		if sys.platform == 'darwin':
-			import subprocess
+			import ctypes
 
-			out = subprocess.run(
-				['ps', '-p', str(os.getpid()), '-o', 'lstart='], capture_output=True, text=True, timeout=5
-			).stdout.strip()
-			return out or None
+			libproc = ctypes.CDLL('/usr/lib/libproc.dylib')
+			buffer = ctypes.create_string_buffer(136)
+			if libproc.proc_pidinfo(os.getpid(), 3, 0, buffer, len(buffer)) != len(buffer):
+				return None
+			sec, usec = ctypes.cast(buffer[120:136], ctypes.POINTER(ctypes.c_uint64 * 2)).contents
+			return f'{sec}.{usec:06d}'
 		stat = Path('/proc/self/stat').read_text()
 		return stat.rsplit(') ', 1)[1].split()[19]
 	except Exception:
