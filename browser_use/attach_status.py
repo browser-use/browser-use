@@ -40,6 +40,13 @@ def _process_start() -> str | None:
 			):
 				return None
 			return str((creation.dwHighDateTime << 32) | creation.dwLowDateTime)
+		if sys.platform == 'darwin':
+			import subprocess
+
+			out = subprocess.run(
+				['ps', '-p', str(os.getpid()), '-o', 'lstart='], capture_output=True, text=True, timeout=5
+			).stdout.strip()
+			return out or None
 		stat = Path('/proc/self/stat').read_text()
 		return stat.rsplit(') ', 1)[1].split()[19]
 	except Exception:
