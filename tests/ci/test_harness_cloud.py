@@ -1130,6 +1130,76 @@ def test_mcp_stray_prints_never_reach_the_protocol_stream(tmp_path):
 	assert b'LATE' in err
 
 
+def test_concurrent_cloud_starts_of_one_name_provision_only_one_browser(monkeypatch, tmp_path):
+	"""Another CLI call during the POST would provision a second paid browser before the daemon lock was taken."""
+	from concurrent.futures import ThreadPoolExecutor
+	from threading import Event
+
+	from browser_harness import _ipc as ipc
+	from browser_harness import admin, helpers
+
+	from browser_use import harness_cloud
+
+	entered, release = Event(), Event()
+	creates, stops, alive = [], [], [False]
+	name = _name('concurrent')
+
+	def api(path, method, kwargs):
+		assert (path, method) == ('/browsers', 'POST')
+		browser_id = f'b{len(creates) + 1}'
+		creates.append(browser_id)
+		if browser_id == 'b1':
+			entered.set()
+			assert release.wait(10)
+		return {'id': browser_id, 'cdpUrl': f'ws://mock.invalid/{browser_id}'}
+
+	def ensure(*, name, env):
+		if alive[0]:
+			raise RuntimeError('cdp-mismatch')
+		alive[0] = True
+
+	def forbidden(*args, **kwargs):
+		raise AssertionError('unexpected network call')
+
+	monkeypatch.setattr(ipc, 'pid_path', lambda name: tmp_path / f'{name}.pid')
+	monkeypatch.setattr(ipc, 'read_remote_marker', lambda name: None)
+	monkeypatch.setattr(admin, '_browser_use', api)
+	monkeypatch.setattr(admin, '_cdp_ws_from_url', lambda url: url)
+	monkeypatch.setattr(admin, 'daemon_alive', lambda name=None: alive[0])
+	monkeypatch.setattr(admin, 'ensure_daemon', ensure)
+	monkeypatch.setattr(admin, '_stop_cloud_browser', lambda browser_id, strict=False: stops.append(browser_id) or True)
+	monkeypatch.setattr(admin, 'NAME', admin.NAME)
+	monkeypatch.setattr(helpers, 'NAME', helpers.NAME)
+	monkeypatch.setattr(urllib.request, 'urlopen', forbidden)
+	monkeypatch.setenv('BH_OPEN_LIVE_URL', '0')
+	monkeypatch.delenv('BROWSER_USE_API_KEY', raising=False)
+	ns: dict = {}
+	harness_cloud.install(ns)
+
+	def call():
+		try:
+			return ns['start_remote_daemon'](name)
+		except RuntimeError as e:
+			return e
+
+	with ThreadPoolExecutor(max_workers=1) as pool:
+		first = pool.submit(call)
+		try:
+			assert entered.wait(10)
+			second = call()
+		finally:
+			release.set()
+		first_result = first.result(timeout=10)
+	assert creates == ['b1'] and stops == []
+	assert first_result == {'id': 'b1'} and harness_cloud._recorded_id(name) == 'b1'
+	assert isinstance(second, harness_cloud.CloudBrowserError) and 'already starting' in str(second)
+	# Success releases the lock, and the existing-daemon error does too.
+	for _ in range(2):
+		with pytest.raises(harness_cloud.CloudBrowserError, match='already running'):
+			ns['start_remote_daemon'](name)
+	assert creates == ['b1']
+
+
 def test_concurrent_cold_starts_against_a_cdp_url_spawn_one_daemon_at_a_time(monkeypatch):
 	"""M31: with BU_CDP_URL, concurrent CLI cold starts raced (browser-harness takes no spawn lock in CDP mode) and
 	orphaned daemons."""

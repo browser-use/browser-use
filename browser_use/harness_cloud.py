@@ -231,6 +231,16 @@ def start(name: str, profile_name: str | None, create_kwargs: dict[str, Any], na
 	"""browser-harness's start_remote_daemon with one-line errors, then route this process to the new daemon."""
 	os.environ.setdefault('BH_TAB_MARKER', '0')  # the daemon spawned below inherits it
 	_check_socket_path(name)
+	# Hold a distinct per-name lock before provisioning: browser-harness locks daemon startup after the cloud POST.
+	lock = admin._spawn_lock(name, timeout=0.0)
+	lock.path = ipc.pid_path(name).with_suffix('.cloudspawnlock')
+	with lock:
+		if lock.fd is None:
+			raise CloudBrowserError(f'Daemon {name!r} is already starting; wait for it to finish')
+		return _start_unlocked(name, profile_name, create_kwargs, namespace)
+
+
+def _start_unlocked(name: str, profile_name: str | None, create_kwargs: dict[str, Any], namespace: dict[str, Any] | None) -> dict:
 	if admin.daemon_alive(name):
 		raise CloudBrowserError(f'Daemon {name!r} is already running: stop_remote_daemon({name!r}) first, or use another name')
 	previous = _recorded_id(name)
