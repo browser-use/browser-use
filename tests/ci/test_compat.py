@@ -1233,18 +1233,27 @@ async def test_browser_exec_output_is_capped_like_agent_cells():
 
 
 def test_long_running_mcp_cell_keeps_output_buffer_bounded():
+	from pathlib import Path
+
 	from browser_use.mcp.cli_mcp import _Cell
 	from browser_use.repl.session import MAX_OUTPUT_CHARS
 
 	cell = _Cell()
-	large_output = 'a' * (MAX_OUTPUT_CHARS + 7)
+	large_output = 'a' * (MAX_OUTPUT_CHARS * 4 + 7)
 	cell.buffer.write(large_output)
 
-	assert len(cell.buffer.getvalue()) == MAX_OUTPUT_CHARS
-	assert cell.new_output() == large_output
+	assert cell.buffer._buffer._rolled
+	first_output = cell.new_output()
+	head, _, path = first_output.rpartition('\n[Truncated. Full captured output: ')
+	assert head == large_output[:MAX_OUTPUT_CHARS]
+	full = Path(path.removesuffix(']'))
+	assert full.read_bytes() == large_output.encode('utf-8')
+	full.unlink()
 
-	cell.buffer.write('later output')
-	assert cell.new_output() == 'later output'
+	assert len(cell.buffer.getvalue()) == MAX_OUTPUT_CHARS
+
+	print('flushed output', file=cell.buffer, flush=True)
+	assert cell.new_output() == 'flushed output\n'
 	assert len(cell.buffer.getvalue()) <= MAX_OUTPUT_CHARS
 
 

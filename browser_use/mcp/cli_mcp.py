@@ -413,6 +413,10 @@ class _CellOutputBuffer:
 			self.total_bytes += len(encoded)
 		return len(text)
 
+	def flush(self) -> None:
+		with self._lock:
+			self._buffer.flush()
+
 	def getvalue(self) -> str:
 		with self._lock:
 			self._buffer.seek(max(0, self.total_bytes - self.limit * 4))
@@ -420,22 +424,35 @@ class _CellOutputBuffer:
 
 	def read_since(self, byte_offset: int) -> tuple[str, int]:
 		with self._lock:
+			end = self.total_bytes
+			remaining = end - byte_offset
+			if remaining <= 0:
+				return '', end
 			self._buffer.seek(byte_offset)
-			text = self._buffer.read().decode('utf-8', errors='replace')
-			return text, self.total_bytes
-
-
-def _clipped(output: str) -> str:
-	"""The agent's cap on a cell's output (MAX_OUTPUT_CHARS); the full text stays readable on disk."""
-	if len(output) <= MAX_OUTPUT_CHARS:
-		return output
-	# utf-8: Windows' locale encoding (cp1252) failed the whole call on an emoji, after the cell ran; newline='': the file
-	# holds the output as captured (Windows wrote each \n as \r\n)
-	with tempfile.NamedTemporaryFile(
-		'w', encoding='utf-8', errors='replace', newline='', prefix='browser_exec_', suffix='.txt', delete=False
-	) as f:
-		f.write(output)
-	return clip(output, f.name)
+			prefix_limit = self.limit * 4 + 4  # at most one extra UTF-8 code point beyond the response cap
+			prefix = bytearray()
+			path: str | None = None
+			keep_file = False
+			try:
+				with tempfile.NamedTemporaryFile('wb', prefix='browser_exec_', suffix='.txt', delete=False) as f:
+					path = f.name
+					while remaining:
+						chunk = self._buffer.read(min(64 * 1024, remaining))
+						if not chunk:
+							break
+						remaining -= len(chunk)
+						f.write(chunk)
+						if len(prefix) < prefix_limit:
+							prefix.extend(chunk[: prefix_limit - len(prefix)])
+				full_output = prefix.decode('utf-8', errors='replace')
+				if remaining or len(full_output) > self.limit or end - byte_offset > len(prefix):
+					assert path is not None
+					keep_file = True
+					return clip(full_output[: self.limit + 1], path), end
+				return full_output, end
+			finally:
+				if path is not None and not keep_file:
+					os.unlink(path)
 
 
 def _open_url(url: str) -> bool:
@@ -771,7 +788,7 @@ class CLIMCPServer:
 		await asyncio.to_thread(lambda: [c.done.wait(max(0.0, deadline - time.monotonic())) for c in waited])
 		blocks, failed = [], False
 		if cell is not None:
-			blocks.append(_clipped(cell.new_output()) or '(no output)')
+			blocks.append(cell.new_output() or '(no output)')
 			if cell.done.is_set():
 				self._running.remove(cell)
 				failed = cell.failed
@@ -792,7 +809,7 @@ class CLIMCPServer:
 				head = f'[earlier browser_exec still running ({seconds:.0f} s)]'
 				if cell is None:
 					_count('still_running')
-			output = _clipped(c.new_output())
+			output = c.new_output()
 			blocks.append(f'{head}\n{output}' if output else head)
 		note, self._note = self._note, None
 		if note:
