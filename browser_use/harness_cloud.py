@@ -140,14 +140,16 @@ def ensure_daemon(wait: float | None = None, name: str | None = None, env: dict[
 			from browser_use.browser.local import require_debug_port_unless_attached
 
 			reused = admin.daemon_alive(name)
-			who = attach_status.announce(target='personal Chrome', daemon=name, reused=reused)
+			who = attach_status.announce(target='personal Chrome', daemon=name or admin.NAME, reused=reused)
 			try:
 				require_debug_port_unless_attached(name)  # never the 127.0.0.1:9222 guess (local.py)
 				result = admin.ensure_daemon(wait=wait, name=name, env=env)
 			except BaseException as e:
-				attach_status.finish(attach_status.outcome(e), target='personal Chrome', daemon=name, reused=reused, who=who)
+				attach_status.finish(
+					attach_status.outcome(e), target='personal Chrome', daemon=name or admin.NAME, reused=reused, who=who
+				)
 				raise
-			attach_status.finish('connected', target='personal Chrome', daemon=name, reused=reused, who=who)
+			attach_status.finish('connected', target='personal Chrome', daemon=name or admin.NAME, reused=reused, who=who)
 			return result
 		require_cdp_url_listening(name, env)
 		# BU_CDP_URL / BU_CDP_WS: browser-harness takes no spawn lock there, so concurrent cold CLI calls each started

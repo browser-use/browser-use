@@ -28,6 +28,16 @@ _process_start_cache: tuple[int, str | None] | None = None
 _process_start_lock = threading.Lock()
 
 
+def _reset_after_fork() -> None:
+	global _process_start_cache, _process_start_lock
+	_process_start_cache = None
+	_process_start_lock = threading.Lock()
+
+
+if hasattr(os, 'register_at_fork'):
+	os.register_at_fork(after_in_child=_reset_after_fork)
+
+
 def _process_start() -> str | None:
 	global _process_start_cache
 	pid = os.getpid()
@@ -112,19 +122,17 @@ def caller(env: Mapping[str, str] | None = None) -> dict:
 	label = _clean(env.get('BU_ATTACH_LABEL'))
 	reason = _clean(env.get('BU_ATTACH_REASON'))
 	owner = _clean(env.get('BH_OWNER'), 64)
-	owner_verified = False
 	if owner in (None, 'default'):
 		try:
 			from browser_harness import _ipc as ipc
 
 			owner = _clean(ipc.owner(), 64)
-			owner_verified = bool(owner) and owner != 'default'
 		except Exception:
 			owner = None
 	if owner == 'default':
 		owner = None
 	host = 'Claude Code' if env.get('CLAUDECODE') else None
-	program = Path(sys.argv[0]).name if sys.argv and sys.argv[0] else None
+	program = _clean(Path(sys.argv[0]).name, 64) if sys.argv and sys.argv[0] else None
 	return {
 		'label': label,
 		'reason': reason,
@@ -133,7 +141,7 @@ def caller(env: Mapping[str, str] | None = None) -> dict:
 		'program': program,
 		'pid': os.getpid(),
 		'process_start': _process_start(),
-		'verified': owner_verified,
+		'verified': False,
 	}
 
 
@@ -199,6 +207,8 @@ def _restrict_windows(path: Path) -> None:
 	try:
 		size = ctypes.c_ulong()
 		advapi32.GetTokenInformation(token, 1, None, 0, ctypes.byref(size))  # TokenUser
+		if not size.value:
+			raise OSError(last_error(), 'GetTokenInformation failed')
 		info = ctypes.create_string_buffer(size.value)
 		if not advapi32.GetTokenInformation(token, 1, info, size, ctypes.byref(size)):
 			raise OSError(last_error(), 'GetTokenInformation failed')
@@ -229,7 +239,7 @@ def record(status: str, *, target: str, daemon: str, reused: bool, who: dict | N
 	try:
 		path = status_path()
 		path.parent.mkdir(parents=True, exist_ok=True)
-		fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+		fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, 'O_NOFOLLOW', 0), 0o600)
 		with os.fdopen(fd, 'a') as f:
 			if os.name == 'nt':
 				_restrict_windows(path)
@@ -249,7 +259,21 @@ def _print(line: str) -> None:
 
 
 def announce(*, target: str, daemon: str, reused: bool, who: dict | None = None) -> dict:
-	who = caller() if who is None else who
+	target = _clean(target, 64) or 'personal Chrome'
+	daemon = _clean(daemon, 64) or 'default'
+	if who is None:
+		try:
+			who = caller()
+		except Exception:
+			who = {
+				'label': None,
+				'reason': None,
+				'host': None,
+				'session': None,
+				'program': None,
+				'pid': os.getpid(),
+				'verified': False,
+			}
 	recorded = record('pending', target=target, daemon=daemon, reused=reused, who=who)
 	action = 'reusing the shared daemon for' if reused else 'requesting access to'
 	reason = f' Reason: {who["reason"]}.' if who['reason'] else ' No reason supplied.'
@@ -275,5 +299,7 @@ def outcome(error: BaseException | None) -> str:
 
 
 def finish(status: str, *, target: str, daemon: str, reused: bool, who: dict) -> None:
+	target = _clean(target, 64) or 'personal Chrome'
+	daemon = _clean(daemon, 64) or 'default'
 	record(status, target=target, daemon=daemon, reused=reused, who=who)
 	_print(f'Browser Use: attach to your {target} {status.replace("_", " ")} (daemon {daemon}).')

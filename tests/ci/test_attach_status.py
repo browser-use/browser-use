@@ -237,3 +237,40 @@ def test_process_start_cache_is_thread_safe(monkeypatch):
 def test_process_start_is_reported_for_this_process():
 	start = attach_status._process_start()
 	assert start is None or start.replace('.', '').isdigit()
+
+
+def test_harness_session_from_env_is_not_verified(monkeypatch):
+	monkeypatch.delenv('BH_OWNER', raising=False)
+	monkeypatch.setenv('CLAUDE_CODE_SESSION_ID', 'host-session')
+	who = attach_status.caller()
+	assert who['session'] == 'host-session'
+	assert who['verified'] is False
+	assert '(self-reported session)' in attach_status._describe(who)
+
+
+def test_announce_never_raises_into_the_attach_flow(tmp_path, monkeypatch):
+	monkeypatch.setattr(attach_status, 'status_path', lambda: tmp_path / 'attach-status.log')
+	monkeypatch.setattr(attach_status, 'caller', lambda: (_ for _ in ()).throw(RuntimeError('boom')))
+	who = attach_status.announce(target='personal Chrome', daemon='default', reused=False)
+	assert who['verified'] is False
+
+
+@pytest.mark.skipif(not hasattr(__import__('os'), 'fork'), reason='no fork on this platform')
+def test_process_start_lock_does_not_stay_locked_after_fork():
+	import os
+
+	attach_status._process_start_lock.acquire()
+	try:
+		pid = os.fork()
+	except BaseException:
+		attach_status._process_start_lock.release()
+		raise
+	if pid == 0:
+		try:
+			attach_status._process_start()
+		except BaseException:
+			os._exit(1)
+		os._exit(0)
+	attach_status._process_start_lock.release()
+	_, status = os.waitpid(pid, 0)
+	assert os.waitstatus_to_exitcode(status) == 0
