@@ -9,10 +9,11 @@ from browser_use import attach_status, harness_cloud
 def test_caller_uses_operator_label_and_reason(monkeypatch):
 	monkeypatch.setenv('BU_ATTACH_LABEL', 'screenshot task')
 	monkeypatch.setenv('BU_ATTACH_REASON', 'attach a screenshot\nto the issue')
+	monkeypatch.setenv('BH_OWNER', 'default')
 	who = attach_status.caller()
 	assert who['label'] == 'screenshot task'
 	assert who['reason'] == 'attach a screenshot to the issue'
-	assert who['verified'] is True
+	assert who['verified'] is False
 
 
 def test_caller_without_label_or_session_is_unverified(monkeypatch):
@@ -178,3 +179,21 @@ async def test_browser_chrome_cancelled_attach_is_recorded(tmp_path, monkeypatch
 	with pytest.raises(asyncio.CancelledError):
 		await browser._start()
 	assert [e['status'] for e in _entries(tmp_path)] == ['pending', 'cancelled']
+
+
+def test_env_owner_and_host_are_self_reported_not_verified(monkeypatch):
+	monkeypatch.setenv('BH_OWNER', 'some-session')
+	monkeypatch.setenv('CLAUDECODE', '1')
+	who = attach_status.caller()
+	assert who['session'] == 'some-session'
+	assert who['verified'] is False
+	assert 'Claude Code (self-reported host)' in attach_status._describe(who)
+
+
+def test_same_label_sessions_are_told_apart_by_pid_and_start():
+	base = {'label': 'agent', 'reason': None, 'host': None, 'session': None, 'program': None, 'verified': False}
+	first = attach_status._describe({**base, 'pid': 11, 'process_start': '100'})
+	second = attach_status._describe({**base, 'pid': 22, 'process_start': '200'})
+	assert first != second
+	assert 'pid 11' in first and 'started 100' in first
+	assert 'pid 22' in second and 'started 200' in second

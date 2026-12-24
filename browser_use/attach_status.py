@@ -23,16 +23,41 @@ def _clean(value: str | None, limit: int = 120) -> str | None:
 	return cleaned or None
 
 
+def _process_start() -> str | None:
+	try:
+		if os.name == 'nt':
+			import ctypes
+			from ctypes import wintypes
+
+			creation, exit_time, kernel, user = (wintypes.FILETIME() for _ in range(4))
+			kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+			if not kernel32.GetProcessTimes(
+				kernel32.GetCurrentProcess(),
+				ctypes.byref(creation),
+				ctypes.byref(exit_time),
+				ctypes.byref(kernel),
+				ctypes.byref(user),
+			):
+				return None
+			return str((creation.dwHighDateTime << 32) | creation.dwLowDateTime)
+		stat = Path('/proc/self/stat').read_text()
+		return stat.rsplit(') ', 1)[1].split()[19]
+	except Exception:
+		return None
+
+
 def caller(env: Mapping[str, str] | None = None) -> dict:
 	env = os.environ if env is None else env
 	label = _clean(env.get('BU_ATTACH_LABEL'))
 	reason = _clean(env.get('BU_ATTACH_REASON'))
 	owner = _clean(env.get('BH_OWNER'), 64)
+	owner_verified = False
 	if owner in (None, 'default'):
 		try:
 			from browser_harness import _ipc as ipc
 
 			owner = _clean(ipc.owner(), 64)
+			owner_verified = bool(owner) and owner != 'default'
 		except Exception:
 			owner = None
 	if owner == 'default':
@@ -46,16 +71,17 @@ def caller(env: Mapping[str, str] | None = None) -> dict:
 		'session': owner,
 		'program': program,
 		'pid': os.getpid(),
-		'verified': bool(label or owner),
+		'process_start': _process_start(),
+		'verified': owner_verified,
 	}
 
 
 def _describe(who: dict) -> str:
 	parts = []
 	if who['label']:
-		parts.append(who['label'])
+		parts.append(f'{who["label"]} (self-reported label)')
 	if who['host']:
-		parts.append(who['host'])
+		parts.append(f'{who["host"]} (self-reported host)')
 	if who['session']:
 		parts.append(f'session {who["session"][:12]}')
 	if not parts:
@@ -63,6 +89,8 @@ def _describe(who: dict) -> str:
 	if who['program']:
 		parts.append(f'via {who["program"]}')
 	parts.append(f'pid {who["pid"]}')
+	if who.get('process_start'):
+		parts.append(f'started {who["process_start"]}')
 	return ', '.join(parts)
 
 
