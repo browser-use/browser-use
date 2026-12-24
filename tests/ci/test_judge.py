@@ -86,10 +86,12 @@ async def test_cancelling_during_browser_shutdown_skips_the_judge(fake_browser, 
 	monkeypatch.setattr(Browser, 'stop', stop)
 	model, seen = script(FINISH, json.dumps(VERDICT))
 	a = agent(model, tmp_path)
+	a._judge_cost = 0.01  # left over from an earlier run on the same agent
 	with pytest.raises(asyncio.CancelledError):
 		await asyncio.create_task(a.run())
 	assert len(seen) == 1  # only the run's request
 	assert a._final_page is None
+	assert a._judge_cost is None
 
 
 @pytest.mark.parametrize('off', [{'judge': False}, {'use_judge': False}])
