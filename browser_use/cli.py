@@ -332,7 +332,7 @@ Check the local setup: browser-use --doctor"""
 
 
 def _run_install_command(argv: list[str]) -> int:
-	if any(arg in {'-h', '--help'} for arg in argv):
+	if argv in (['-h'], ['--help']):
 		print('usage: browser-use install')
 		print()
 		print("Install Playwright's Chromium (+ system dependencies on Linux) for Browser('chromium').")

@@ -170,13 +170,20 @@ def test_install_downloads_playwright_chromium_like_0x(monkeypatch, capsys):
 	assert 'playwright install chromium' in capsys.readouterr().err
 
 
-@pytest.mark.parametrize('argument', ['--dry-run', 'chromium'])
-def test_install_rejects_unexpected_arguments_without_starting_playwright(argument, monkeypatch, capsys):
+@pytest.mark.parametrize('flag', ['-h', '--help'])
+def test_install_help_only(flag):
+	result = _run_browser_use_cli('install', flag)
+	assert result.returncode == 0 and result.stderr == ''
+	assert 'usage: browser-use install' in result.stdout
+
+
+@pytest.mark.parametrize('args', [['--dry-run'], ['chromium'], ['--help', 'chromium'], ['--dry-run', '-h'], ['-h', '--help']])
+def test_install_rejects_unexpected_arguments_without_starting_playwright(args, monkeypatch, capsys):
 	import shutil
 
 	from browser_use import cli
 
-	monkeypatch.setattr(sys, 'argv', ['browser-use', 'install', argument])
+	monkeypatch.setattr(sys, 'argv', ['browser-use', 'install', *args])
 	monkeypatch.setattr(shutil, 'which', lambda name: '/usr/bin/uvx')
 	ran = []
 
