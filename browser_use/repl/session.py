@@ -345,6 +345,7 @@ class Repl:
 		# which the retained conversation still points to.
 		cells = (p.stem for p in (self.state / 'cells').glob('*.txt'))
 		self.n = max((int(c) for c in cells if c.isdigit()), default=0)
+		self._screenshot_n = 0  # negative request ids do not consume positive cell numbers
 		self.lock = asyncio.Lock()  # the model may emit parallel python calls; the worker runs one cell at a time
 		self.start_ns = 0  # time spent starting workers (telemetry ms_repl_start)
 		self._lock_loop: asyncio.AbstractEventLoop | None = None  # the loop self.lock serves (a lock binds to one)
@@ -509,13 +510,15 @@ class Repl:
 			raise ConnectionError('no REPL worker')
 		if self._lock_loop is not loop:
 			self.lock, self._lock_loop = asyncio.Lock(), loop
-		async with self.lock:  # n 0, no cell number: a late answer is skipped, as each call waits for its own n
-			self.writer.write(json.dumps({'op': 'screenshot', 'n': 0, 'timeout': timeout}).encode() + b'\n')
+		async with self.lock:  # each capture has its own id, so a late answer is skipped
+			self._screenshot_n -= 1
+			n = self._screenshot_n
+			self.writer.write(json.dumps({'op': 'screenshot', 'n': n, 'timeout': timeout}).encode() + b'\n')
 			await self.writer.drain()
 			with contextlib.suppress(TimeoutError):
 				async with asyncio.timeout(timeout):
 					while line := await self.reader.readline():
-						if (msg := json.loads(line)).get('n') == 0:
+						if (msg := json.loads(line)).get('n') == n:
 							return base64.b64decode(msg['value']) if msg.get('value') else None
 			return None
 
