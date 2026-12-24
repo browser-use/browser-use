@@ -1232,6 +1232,22 @@ async def test_browser_exec_output_is_capped_like_agent_cells():
 	full.unlink()
 
 
+def test_long_running_mcp_cell_keeps_output_buffer_bounded():
+	from browser_use.mcp.cli_mcp import _Cell
+	from browser_use.repl.session import MAX_OUTPUT_CHARS
+
+	cell = _Cell()
+	large_output = 'a' * (MAX_OUTPUT_CHARS + 7)
+	cell.buffer.write(large_output)
+
+	assert len(cell.buffer.getvalue()) == MAX_OUTPUT_CHARS
+	assert cell.new_output() == large_output
+
+	cell.buffer.write('later output')
+	assert cell.new_output() == 'later output'
+	assert len(cell.buffer.getvalue()) <= MAX_OUTPUT_CHARS
+
+
 def test_browser_exec_error_shows_the_cells_frames_not_browser_harness_internals(monkeypatch):
 	"""e2e 1.0.1: js("nope(") printed four browser-harness frames (js -> _js_evaluate -> _runtime_evaluate ->
 	_runtime_value) between the cell's line and the error, which says it all."""
