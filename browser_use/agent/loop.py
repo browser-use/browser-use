@@ -776,7 +776,7 @@ class Recording(AbstractCapability[Session]):
 		raise error
 
 
-def _has_iterator(value: Any, seen: set[int]) -> bool:
+def _needs_snapshot(value: Any, seen: set[int]) -> bool:
 	"""Inspect the data without calling a serializer: even a Python-mode field serializer can consume rows."""
 	if isinstance(value, Iterator):
 		return True
@@ -787,6 +787,9 @@ def _has_iterator(value: Any, seen: set[int]) -> bool:
 	elif isinstance(value, (list, tuple, set, frozenset, deque)):
 		items = value
 	elif isinstance(value, BaseModel):
+		# A computed field can expose private rows. Let Pydantic evaluate it just once.
+		if type(value).model_computed_fields:
+			return True
 		data = vars(value)
 		items = [data[k] for k, f in type(value).model_fields.items() if not f.exclude and k in data]
 		items.extend((value.model_extra or {}).values())
@@ -795,7 +798,18 @@ def _has_iterator(value: Any, seen: set[int]) -> bool:
 	else:
 		return False
 	seen.add(id(value))
-	return any(_has_iterator(item, seen) for item in items)
+	return any(_needs_snapshot(item, seen) for item in items)
+
+
+def _snapshot_value(value: Any) -> Any:
+	try:
+		return tool_return_ta.serializer.to_python(value, mode='json', by_alias=True, fallback=str)
+	except ValueError as e:
+		# A cycle detected by the native serializer has no inner Python frame.
+		# Even the same error raised inside a generator is a tool failure.
+		if str(e) != 'Circular reference detected (id repeated)' or (e.__traceback__ and e.__traceback__.tb_next):
+			raise
+		return str(value)
 
 
 def _snapshot_rows(value: Any) -> Any:
@@ -803,15 +817,12 @@ def _snapshot_rows(value: Any) -> Any:
 	if isinstance(value, ToolReturn):
 		data = _snapshot_rows(value.return_value)
 		return value if data is value.return_value else replace(value, return_value=data)
-	if not _has_iterator(value, set()):
+	if not _needs_snapshot(value, set()):
 		return value
 	# Snapshot each row before advancing (e.g. groupby), keeping file parts typed for Pydantic AI.
 	if isinstance(value, (list, Iterator)):
-		return [
-			item if is_multi_modal_content(item) else tool_return_ta.dump_python(item, mode='json', by_alias=True, fallback=str)
-			for item in value
-		]
-	return tool_return_ta.dump_python(value, mode='json', by_alias=True, fallback=str)
+		return [item if is_multi_modal_content(item) else _snapshot_value(item) for item in value]
+	return _snapshot_value(value)
 
 
 def _sendable(result: Any) -> Any:

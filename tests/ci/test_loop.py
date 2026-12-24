@@ -1113,7 +1113,7 @@ async def test_a_downloaded_file_named_in_the_answer_is_not_called_missing(tmp_p
 async def test_custom_tool_iterators_reach_the_model(tmp_path, secrets):
 	from itertools import groupby
 
-	from pydantic import field_serializer
+	from pydantic import PrivateAttr, computed_field, field_serializer
 	from pydantic_ai import ToolReturn
 
 	from browser_use import ActionResult, Tools
@@ -1139,13 +1139,26 @@ async def test_custom_tool_iterators_reach_the_model(tmp_path, secrets):
 	def quantities():
 		return Quantities(quantities=map(int, ('3', '5')))
 
-	model, seen = script(('items', {}), ('prices', {}), ('quantities', {}), ('finish', {'result': 'ok'}))
+	class Codes(BaseModel):
+		_codes: object = PrivateAttr(default_factory=lambda: iter(['A1', 'B2']))
+
+		@computed_field
+		@property
+		def codes(self) -> object:
+			return self._codes
+
+	@tools.action('List codes')
+	def codes():
+		return Codes()
+
+	model, seen = script(('items', {}), ('prices', {}), ('quantities', {}), ('codes', {}), ('finish', {'result': 'ok'}))
 	session = Session(repl=FakeRepl(tmp_path, secrets))
 	result = await run(build_agent(model, tools=tools.functions), 'task', session, 'function:x')
 	assert (result.status, result.error) == ('completed', None)
 	assert json.loads(seen[1][-1].parts[0].model_response_str()) == [['A1', ['A1', 'A1']], ['B2', ['B2']]]
 	assert json.loads(seen[2][-1].parts[0].model_response_str()) == {'prices': [12, 34]}
 	assert json.loads(seen[3][-1].parts[0].model_response_str())['quantities'] == [3, 5]
+	assert json.loads(seen[4][-1].parts[0].model_response_str()) == {'codes': ['A1', 'B2']}
 
 
 @pytest.mark.parametrize('secrets', [None, {'pw': 'hunter2-value'}])
@@ -1173,7 +1186,8 @@ async def test_a_custom_tool_returning_an_object_pydantic_cannot_serialize_does_
 
 
 @pytest.mark.parametrize('secrets', [None, {'pw': 'hunter2-value'}])
-async def test_a_custom_tool_returning_a_value_that_contains_itself_does_not_end_the_run(tmp_path, secrets):
+@pytest.mark.parametrize('with_rows', [False, True])
+async def test_a_custom_tool_returning_a_value_that_contains_itself_does_not_end_the_run(tmp_path, secrets, with_rows):
 	"""A tree with parent links (a dict or dataclass that reaches itself) raised ValueError 'Circular reference
 	detected', which is no PydanticSerializationError: the run ended with it. The model gets its str()."""
 	from browser_use import Tools
@@ -1183,6 +1197,8 @@ async def test_a_custom_tool_returning_a_value_that_contains_itself_does_not_end
 	@tools.action('Read the tree')
 	def tree() -> object:
 		node: dict = {'name': 'root'}
+		if with_rows:
+			node['rows'] = iter([1, 2])
 		node['parent'] = node
 		return node
 
@@ -1190,6 +1206,27 @@ async def test_a_custom_tool_returning_a_value_that_contains_itself_does_not_end
 	result = await run(build_agent(model, tools=tools.functions), 'task', Session(repl=FakeRepl(tmp_path, secrets)), 'function:x')
 	assert (result.status, result.error) == ('completed', None)
 	assert "'name': 'root'" in str(seen[1][-1].parts[0].content)
+
+
+def test_a_custom_tool_iterator_that_fails_reports_the_error():
+	from pydantic import field_serializer
+
+	class Report(BaseModel):
+		rows: object
+
+		@field_serializer('rows')
+		def serialize_rows(self, value):
+			return list(value)
+
+	def rows(message):
+		yield 1
+		raise ValueError(message)
+
+	message = 'failed to fetch next row'
+	assert loop._sendable(rows(message)).error == f'ValueError: {message}'
+	assert message in loop._sendable(Report(rows=rows(message))).error
+	message = 'Circular reference detected (id repeated)'
+	assert loop._sendable({'rows': rows(message)}).error == f'ValueError: {message}'
 
 
 class _FailingEval(FakeRepl):
