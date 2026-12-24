@@ -1,5 +1,7 @@
 import asyncio
 import json
+import threading
+import time
 
 import pytest
 
@@ -188,6 +190,7 @@ def test_env_owner_and_host_are_self_reported_not_verified(monkeypatch):
 	assert who['session'] == 'some-session'
 	assert who['verified'] is False
 	assert 'Claude Code (self-reported host)' in attach_status._describe(who)
+	assert 'session some-session (self-reported session)' in attach_status._describe(who)
 
 
 def test_same_label_sessions_are_told_apart_by_pid_and_start():
@@ -197,3 +200,40 @@ def test_same_label_sessions_are_told_apart_by_pid_and_start():
 	assert first != second
 	assert 'pid 11' in first and 'started 100' in first
 	assert 'pid 22' in second and 'started 200' in second
+
+
+def test_process_start_cache_is_keyed_by_pid(monkeypatch):
+	reads = []
+	monkeypatch.setattr(attach_status, '_process_start_cache', None)
+	monkeypatch.setattr(attach_status, '_read_process_start', lambda: reads.append(1) or f'start-{len(reads)}')
+	monkeypatch.setattr('os.getpid', lambda: 111)
+	assert attach_status._process_start() == 'start-1'
+	assert attach_status._process_start() == 'start-1'
+	monkeypatch.setattr('os.getpid', lambda: 222)
+	assert attach_status._process_start() == 'start-2'
+	assert len(reads) == 2
+
+
+def test_process_start_cache_is_thread_safe(monkeypatch):
+	reads = []
+
+	def read():
+		reads.append(1)
+		time.sleep(0.05)
+		return 'start'
+
+	monkeypatch.setattr(attach_status, '_process_start_cache', None)
+	monkeypatch.setattr(attach_status, '_read_process_start', read)
+	results = []
+	threads = [threading.Thread(target=lambda: results.append(attach_status._process_start())) for _ in range(8)]
+	for thread in threads:
+		thread.start()
+	for thread in threads:
+		thread.join()
+	assert results == ['start'] * 8
+	assert len(reads) == 1
+
+
+def test_process_start_is_reported_for_this_process():
+	start = attach_status._process_start()
+	assert start is None or start.replace('.', '').isdigit()

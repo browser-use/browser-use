@@ -11,6 +11,7 @@ session; anything else is reported as unverified rather than guessed.
 import json
 import os
 import sys
+import threading
 import time
 from collections.abc import Mapping
 from pathlib import Path
@@ -23,17 +24,23 @@ def _clean(value: str | None, limit: int = 120) -> str | None:
 	return cleaned or None
 
 
-_process_start_cache: str | None = None
-_process_start_checked = False
+_process_start_cache: tuple[int, str | None] | None = None
+_process_start_lock = threading.Lock()
 
 
 def _process_start() -> str | None:
-	global _process_start_cache, _process_start_checked
-	if _process_start_checked:
-		return _process_start_cache
-	_process_start_checked = True
-	_process_start_cache = _read_process_start()
-	return _process_start_cache
+	global _process_start_cache
+	pid = os.getpid()
+	cached = _process_start_cache
+	if cached is not None and cached[0] == pid:
+		return cached[1]
+	with _process_start_lock:
+		cached = _process_start_cache
+		if cached is not None and cached[0] == pid:
+			return cached[1]
+		start = _read_process_start()
+		_process_start_cache = (pid, start)
+		return start
 
 
 def _read_process_start() -> str | None:
@@ -44,6 +51,9 @@ def _read_process_start() -> str | None:
 
 			creation, exit_time, kernel, user = (wintypes.FILETIME() for _ in range(4))
 			kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+			kernel32.GetCurrentProcess.restype = ctypes.c_void_p
+			kernel32.GetProcessTimes.argtypes = [ctypes.c_void_p] + [ctypes.POINTER(wintypes.FILETIME)] * 4
+			kernel32.GetProcessTimes.restype = wintypes.BOOL
 			if not kernel32.GetProcessTimes(
 				kernel32.GetCurrentProcess(),
 				ctypes.byref(creation),
@@ -56,12 +66,41 @@ def _read_process_start() -> str | None:
 		if sys.platform == 'darwin':
 			import ctypes
 
-			libproc = ctypes.CDLL('/usr/lib/libproc.dylib')
-			buffer = ctypes.create_string_buffer(136)
-			if libproc.proc_pidinfo(os.getpid(), 3, 0, buffer, len(buffer)) != len(buffer):
+			class ProcBsdInfo(ctypes.Structure):
+				_fields_ = [
+					('flags', ctypes.c_uint32),
+					('status', ctypes.c_uint32),
+					('xstatus', ctypes.c_uint32),
+					('pid', ctypes.c_uint32),
+					('ppid', ctypes.c_uint32),
+					('uid', ctypes.c_uint32),
+					('gid', ctypes.c_uint32),
+					('ruid', ctypes.c_uint32),
+					('rgid', ctypes.c_uint32),
+					('svuid', ctypes.c_uint32),
+					('svgid', ctypes.c_uint32),
+					('rfu', ctypes.c_uint32),
+					('comm', ctypes.c_char * 16),
+					('name', ctypes.c_char * 32),
+					('nfiles', ctypes.c_uint32),
+					('pgid', ctypes.c_uint32),
+					('pjobc', ctypes.c_uint32),
+					('tdev', ctypes.c_uint32),
+					('tpgid', ctypes.c_uint32),
+					('nice', ctypes.c_int32),
+					('start_sec', ctypes.c_uint64),
+					('start_usec', ctypes.c_uint64),
+				]
+
+			libproc = ctypes.CDLL(None)
+			libproc.proc_pidinfo.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int]
+			libproc.proc_pidinfo.restype = ctypes.c_int
+			info = ProcBsdInfo()
+			if libproc.proc_pidinfo(os.getpid(), 3, 0, ctypes.byref(info), ctypes.sizeof(info)) != ctypes.sizeof(info):
 				return None
-			sec, usec = ctypes.cast(buffer[120:136], ctypes.POINTER(ctypes.c_uint64 * 2)).contents
-			return f'{sec}.{usec:06d}'
+			if info.pid != os.getpid() or not info.start_sec or info.start_usec >= 1_000_000:
+				return None
+			return f'{info.start_sec}.{info.start_usec:06d}'
 		stat = Path('/proc/self/stat').read_text()
 		return stat.rsplit(') ', 1)[1].split()[19]
 	except Exception:
@@ -105,7 +144,9 @@ def _describe(who: dict) -> str:
 	if who['host']:
 		parts.append(f'{who["host"]} (self-reported host)')
 	if who['session']:
-		parts.append(f'session {who["session"][:12]}')
+		parts.append(
+			f'session {who["session"][:12]}' if who.get('verified') else f'session {who["session"][:12]} (self-reported session)'
+		)
 	if not parts:
 		parts.append('unverified caller')
 	if who['program']:
