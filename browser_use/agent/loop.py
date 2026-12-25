@@ -989,6 +989,7 @@ class LazyCompaction(OpenAICompaction):
 		return settings
 
 
+SUMMARY_MAX_TOKENS = 12_000
 SUMMARY_SYSTEM = (  # Pi pi-coding-agent SUMMARIZATION_SYSTEM_PROMPT, verbatim
 	'You are a context summarization assistant. Your task is to read a conversation between a user and an AI assistant, '
 	'then produce a structured summary following the exact format specified.\n\nDo NOT continue the conversation. Do NOT '
@@ -1060,7 +1061,7 @@ class Compaction(AbstractCapability[Session]):
 					s.compact_after_step = ctx.run_step + min(2 ** (s.compact_failures - 2), 16)
 					tokens, window = self._size(s, request_context)[0], request_context.model.context_window
 					s.compact_after_tokens = tokens + min(
-						tokens / 10, (0.9 * window - 12_000 - tokens) / 4 if window else math.inf
+						tokens / 10, (0.9 * window - SUMMARY_MAX_TOKENS - tokens) / 4 if window else math.inf
 					)
 				logger.warning(
 					redact(f'Compaction failed, continuing with the full history: {type(e).__name__}: {e}', s.repl.secrets)
@@ -1267,7 +1268,7 @@ async def _compact(s: Session, messages: list[ModelMessage], request_context: Mo
 		'first_event_timeout',
 	)
 	settings = {k: v for k, v in inherited if k not in dropped}
-	settings['max_tokens'] = 12_000
+	settings['max_tokens'] = SUMMARY_MAX_TOKENS
 	model = request_context.model
 	_deadlines(s, settings, model, 120)
 	for key in ('thinking', 'openai_reasoning_effort'):
