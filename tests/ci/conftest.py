@@ -122,7 +122,7 @@ def daemon(chrome):
 	admin.ensure_daemon(name=name, env={'BU_CDP_WS': chrome['ws']})
 	yield {'BU_NAME': name}
 	# what Browser.stop() does: an acknowledged daemon exits by itself; admin.restart_daemon waits 15 s for that exit,
-	# 15 s per module. Not acknowledged: _shutdown_daemon already tried to end it by force.
+	# 15 s per module. Not acknowledged: _shutdown_daemon already fell back to admin.restart_daemon.
 	if not _shutdown_daemon(name):  # a daemon left running shows in the test output
 		warnings.warn(f'browser-harness daemon {name} did not acknowledge shutdown', stacklevel=1)
 
