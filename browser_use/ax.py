@@ -258,11 +258,18 @@ SELECT_JS = r"""function(want){
   return o.label;
 }"""
 
-DATE_JS = (
-	"function(v){const s=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set,old=this.value;"
-	"s.call(this,v);if(this.value!==v){s.call(this,old);throw Error('Invalid native date/time value; use its ISO format');}"
-	"this.dispatchEvent(new Event('input',{bubbles:true}));this.dispatchEvent(new Event('change',{bubbles:true}));}"
-)
+DATE_JS = r"""function(v){
+  const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set, old = this.value;
+  set.call(this, v);
+  // Native date/time inputs clear invalid values but can normalize valid ones (datetime-local drops :00 seconds).
+  const value = this.value;
+  if (v && !value) {
+    set.call(this, old);
+    throw Error('Invalid native date/time value; use its ISO format');
+  }
+  this.dispatchEvent(new Event('input',{bubbles:true})); this.dispatchEvent(new Event('change',{bubbles:true}));
+  return value;
+}"""
 
 MOVED_JS = (
 	'function(){const e=this.nodeType===1?this:this.parentElement;let a=document.activeElement;'
@@ -859,8 +866,7 @@ class AxHelpers:
 			if kind['tag'] == 'SELECT':
 				return f' = {quote(self._on_node(id, SELECT_JS, text))}'
 			if kind['tag'] == 'INPUT' and kind['type'] in ('date', 'time', 'datetime-local', 'month', 'week'):
-				self._on_node(id, DATE_JS, text)
-				return f' = {quote(text)}'
+				return f' = {quote(self._on_node(id, DATE_JS, text))}'
 			p = self._point(id, True)
 			self._click_at(p['x'], p['y'])
 			# Comboboxes often move focus to their own overlay input on click; type there, not into the hidden original.
