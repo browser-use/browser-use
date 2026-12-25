@@ -87,6 +87,13 @@ class Judgement(BaseModel):
 		return gotchas[:MAX_GOTCHAS]
 
 
+def _redact_judgement(judgement: Judgement, secrets: dict) -> Judgement:
+	# The field names belong to the fixed schema, not the model's answer. Redacting them can make validation fail
+	# when a secret matches a field name (or part of one), even though the model delivered a valid judgement.
+	fields = judgement.model_dump()
+	return Judgement.model_validate(dict(zip(fields, redact(list(fields.values()), secrets), strict=True)))
+
+
 def _cut(value: Any, limit: int = MAX_PART_CHARS) -> Any:
 	if isinstance(value, str):
 		return value if len(value) <= limit else f'{value[:limit]}... [{len(value)} chars]'
@@ -194,7 +201,7 @@ async def judge_run(
 			status = getattr(e, 'status_code', None)
 			logger.warning(f'The judge failed ({type(e).__name__}{f" {status}" if status else ""}), result.judgement is None')
 			return None, list(messages)
-	return Judgement.model_validate(redact(run.output.model_dump(), secrets)), run.all_messages()
+	return _redact_judgement(run.output, secrets), run.all_messages()
 
 
 # The run's own settings for the judge's turn: OpenAI reasoning models put the reasoning effort at the start of the prompt
@@ -267,7 +274,7 @@ async def judge_cached(
 		judgement = Judgement.model_validate_json(text[text.index('{') : text.rindex('}') + 1])
 	except Exception:
 		return None, [response]
-	return Judgement.model_validate(redact(judgement.model_dump(), secrets)), [response]
+	return _redact_judgement(judgement, secrets), [response]
 
 
 if not TYPE_CHECKING:  # pyright would accept any name imported from here
