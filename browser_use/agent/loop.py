@@ -990,6 +990,7 @@ class LazyCompaction(OpenAICompaction):
 
 
 SUMMARY_MAX_TOKENS = 12_000
+COMPACT_WAIT_AFTER = 3  # failed compactions in a row
 SUMMARY_SYSTEM = (  # Pi pi-coding-agent SUMMARIZATION_SYSTEM_PROMPT, verbatim
 	'You are a context summarization assistant. Your task is to read a conversation between a user and an AI assistant, '
 	'then produce a structured summary following the exact format specified.\n\nDo NOT continue the conversation. Do NOT '
@@ -1033,10 +1034,12 @@ class Compaction(AbstractCapability[Session]):
 	step for 120 s, or until the request has grown by 10% or a quarter of the way to the largest history that surely
 	leaves the summary its 12k output tokens: past the window the summary request is rejected too. A provider's
 	context-window error forces one compaction, waiting or not, and the same request again (bu-pi agent.ts overflow
-	recovery); a second one in that step ends the run. max_chars: bu-pi maxContextChars, default 4 characters per token
-	of the context window (bu-pi), 240k when the window is unknown. token_threshold: bu-pi compactAtTokens, which
-	replaces both triggers. overflow_only: compact on a context-window error alone (Responses
-	models, which the server compacts; it cannot rescue a request already over the window: 400 with or without
+	recovery); a second one in that step ends the run. If the provider rejects that summary request too, only the older
+	half is summarized. Once compaction waits, any rejected request counts as such an error: not every provider's
+	wording is recognized. max_chars: bu-pi maxContextChars, default 4 characters per token of the context window
+	(bu-pi), 240k when the window is unknown. token_threshold: bu-pi compactAtTokens, which replaces both triggers.
+	overflow_only: compact on a context-window error alone (Responses models, which the server compacts; it cannot
+	rescue a request already over the window: 400 with or without
 	context_management, live gpt-5-nano)."""
 
 	token_threshold: int | None = None
@@ -1052,12 +1055,17 @@ class Compaction(AbstractCapability[Session]):
 			started, covered, summaries, failed = now(), s.covered, len(s.summaries), False
 			before = _estimate(_projected(s, messages))
 			try:
-				await _compact(s, messages, request_context)
+				try:
+					await _compact(s, messages, request_context)
+				except ModelRequestRejectedError:
+					if not overflowed:
+						raise
+					await _compact(s, messages, request_context, older_half=True)
 				s.compact_failures = s.compact_after_step = 0
 			except Exception as e:
 				failed = True
 				s.compact_failures += 1
-				if s.compact_failures >= 3:
+				if s.compact_failures >= COMPACT_WAIT_AFTER:
 					s.compact_after_step = ctx.run_step + min(2 ** (s.compact_failures - 2), 16)
 					tokens, window = self._size(s, request_context)[0], request_context.model.context_window
 					s.compact_after_tokens = tokens + min(
@@ -1099,13 +1107,16 @@ class Compaction(AbstractCapability[Session]):
 
 	async def on_model_request_error(self, ctx: RunContext[Session], *, request_context: ModelRequestContext, error: Exception):
 		s = ctx.deps
-		if not isinstance(error, ModelContextWindowExceededError) or s.overflowed_step == ctx.run_step:
+		if not isinstance(error, ModelRequestRejectedError) or s.overflowed_step == ctx.run_step:
+			raise error
+		# Once compaction waits, any rejection may be an overflow, worded in a way Pydantic AI does not recognize.
+		if not isinstance(error, ModelContextWindowExceededError) and s.compact_failures < COMPACT_WAIT_AFTER:
 			raise error
 		if _uses_openai_sdk(request_context.model):
 			_charge(s, error, _sdk_retries(request_context))
 		s.overflowed_step = ctx.run_step
 		s.compact_on_retry = True
-		logger.warning(f'{error.model_name}: the request is over the context window; compacting and sending it again')
+		logger.warning(f'{error.model_name}: request rejected, probably over the context window; compacting and sending it again')
 		raise RetryModelRequest()
 
 
@@ -1249,13 +1260,15 @@ def _tokens(s: Session, messages: list[ModelMessage], fixed: int) -> int:
 	return estimate
 
 
-async def _compact(s: Session, messages: list[ModelMessage], request_context: ModelRequestContext) -> None:
+async def _compact(
+	s: Session, messages: list[ModelMessage], request_context: ModelRequestContext, older_half: bool = False
+) -> None:
 	starts = [i for i, m in enumerate(messages) if isinstance(m, ModelResponse) and i >= s.covered]
 	# Keep the last two assistant/tool groups (no tool result is orphaned) and summarize at least one more: with only
 	# the task before them, the checkpoint repeats the task and cannot be smaller.
 	if len(starts) < 3 or starts[-2] <= s.covered:
 		return
-	cut = starts[-2]
+	cut = starts[(len(starts) - 1) // 2 if older_half else -2]
 	plain = redact(_plain(([s.checkpoint] if s.checkpoint else []) + messages[s.covered : cut]), s.repl.secrets)
 	# bu-pi: 12k output tokens, 120 s, low effort; a cache write for a one-off prompt is never read
 	inherited = (request_context.model_settings or {}).items()

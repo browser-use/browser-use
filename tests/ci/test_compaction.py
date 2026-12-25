@@ -314,6 +314,61 @@ async def test_the_wait_ends_before_the_history_is_too_big_to_summarize(tmp_path
 	assert result.status == 'completed' and result.output == 'done', result.error
 
 
+@pytest.mark.parametrize('error', ['ModelContextWindowExceededError', 'ModelRequestRejectedError'])
+@pytest.mark.parametrize('outage', [24, 25])
+async def test_a_history_too_big_to_summarize_whole_is_summarized_by_half(tmp_path, outage, error):
+	"""Unknown window: the wait can end past the point where the summary request still fits, and the compaction forced by
+	the overflow was rejected too. The second error is an overflow in words Pydantic AI does not recognize."""
+	from pydantic_ai import exceptions
+
+	from browser_use.agent.loop import _estimate
+
+	inner, agent_requests, _ = scripted(big=set(), steps=60)
+	asked, rejected = [], []
+
+	def fn(messages, info: AgentInfo):
+		reserved = (info.model_settings or {}).get('max_tokens', 0)
+		if not info.function_tools:
+			asked.append(len(agent_requests) + 1)
+			if asked[-1] < asked[0] + outage:
+				raise RuntimeError('summarizer down')
+		if _estimate(messages) + 2200 + reserved > 128_000:  # 2200: the system prompt and the tools
+			rejected.append(bool(info.function_tools))
+			raise getattr(exceptions, error)('x', 'input too large')
+		return inner(messages, info)
+
+	fn.settings = inner.settings
+	result = await go(tmp_path, fn, pad=12_000)
+	assert result.status == 'completed' and result.output == 'done', result.error
+	assert rejected[-2:] == [True, False]  # the request, then the whole summary; the half fits
+	compacted = next(r for r in agent_requests if checkpoint_text(r))
+	assert isinstance(compacted[1], ModelResponse)  # whole groups: every result follows its call
+	for call, answer in zip(compacted[1::2], compacted[2::2], strict=True):
+		assert [p.tool_call_id for p in call.parts] == [p.tool_call_id for p in answer.parts if isinstance(p, ToolReturnPart)]
+
+
+async def test_a_rejected_request_while_compaction_waits_ends_the_run_after_one_more_try(tmp_path):
+	"""A rejection that is not an overflow costs one compaction and one repeat, not a loop."""
+	from pydantic_ai.exceptions import ModelRequestRejectedError
+
+	inner, agent_requests, _ = scripted(big=set(range(3, 100)), steps=50)
+	asked, rejected = [], []
+
+	def fn(messages, info: AgentInfo):
+		if not info.function_tools:
+			asked.append(len(agent_requests) + 1)
+			raise ModelRequestRejectedError('x', 'bad request')
+		if len(agent_requests) >= 9:
+			rejected.append(messages)
+			raise ModelRequestRejectedError('x', 'bad request')
+		return inner(messages, info)
+
+	fn.settings = inner.settings
+	result = await go(tmp_path, fn, compact_at_tokens=4700, pad=0)
+	assert result.status == 'error' and 'bad request' in (result.error or '')
+	assert len(rejected) == 2 and asked == [4, 5, 6, 8, 10, 10]  # the whole history, then its older half
+
+
 async def test_a_context_window_error_compacts_once_and_sends_the_request_again(tmp_path):
 	"""Browser Use Pi (agent.ts overflow recovery): a provider that rejects the request as over its context window gets
 	a forced compaction and the same request again; 1.0 ended the run with the error. A second rejection in the same
