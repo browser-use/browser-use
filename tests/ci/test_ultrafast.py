@@ -400,15 +400,6 @@ async def test_state_keeps_non_breaking_spaces(repl, site):
 	assert '\nA B\n' in out and re.search(r'\] link\n', out), ascii(out)
 
 
-async def test_settle_waits_for_requests(repl, site):
-	await cell(repl, f"new_tab('{site}/act'); s = bu.state()" + IDOF)
-	out, err = await cell(repl, "t = time.time(); r = bu.click(idof('Fetch')); print(round(time.time() - t, 1))")
-	assert err is None, err
-	assert re.search(r'\[ok\] click \[\d+\] button "Fetch" -> page changed', out), out
-	assert 'Loaded' in out.split('[state]')[1]  # no sleep: the settle waited for /slow (500 ms) and its DOM update
-	assert 0.5 <= float(out.split('\n')[1]) <= 1.5
-
-
 @pytest.mark.parametrize('path', ['/pay', '/pay-busy'])
 async def test_settle_waits_for_a_cross_site_iframe_only_until_it_loads(repl, site, path):
 	"""The iframe's document request starts on the tab's session and finishes on the iframe's own target, so settle waited
@@ -436,6 +427,15 @@ print(r['why'], took, returned - loaded, title)""",
 	why, took, since_loaded, title = out.split('\n')[0].split()
 	assert (why, title) == ('quiet', 'Paid') and float(took) < 1.4, out
 	assert float(since_loaded) > -50, out  # 50 ms for the difference between the two clocks
+
+
+async def test_settle_waits_for_requests(repl, site):
+	await cell(repl, f"new_tab('{site}/act'); s = bu.state()" + IDOF)
+	out, err = await cell(repl, "t = time.time(); r = bu.click(idof('Fetch')); print(round(time.time() - t, 1))")
+	assert err is None, err
+	assert re.search(r'\[ok\] click \[\d+\] button "Fetch" -> page changed', out), out
+	assert 'Loaded' in out.split('[state]')[1]  # no sleep: the settle waited for /slow (500 ms) and its DOM update
+	assert 0.5 <= float(out.split('\n')[1]) <= 1.5
 
 
 async def test_dialogs_are_accepted_and_reported(repl, site):
