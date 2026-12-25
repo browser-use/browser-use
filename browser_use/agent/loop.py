@@ -500,10 +500,23 @@ def _terminal_limit(body: object) -> bool:
 				r'"(?:code|type)"\s*:\s*"(?:insufficient_quota|billing_hard_limit_reached)"', raw
 			):
 				return True
+			if isinstance(raw, str):
+				try:
+					upstream = json.loads(raw)
+				except (ValueError, RecursionError):
+					upstream = None
+				if isinstance(upstream, dict):
+					upstream = upstream.get('error', upstream)
+				if isinstance(upstream, dict) and _terminal_limit_message(upstream.get('message')):
+					return True
 			body = body.get('message')
-	if not isinstance(body, str):
+	return _terminal_limit_message(body)
+
+
+def _terminal_limit_message(value: object) -> bool:
+	if not isinstance(value, str):
 		return False
-	message = body.lower()
+	message = value.lower()
 	return (
 		'exceeded your current quota, please check your plan and billing details' in message
 		or message.startswith('request too large for ')
