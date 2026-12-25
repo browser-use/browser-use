@@ -1510,7 +1510,12 @@ def usage_and_cost(messages: list[ModelMessage], model_ref: str) -> tuple[dict[s
 			# gemini-3.5-flash, served and billed as gemini-3.6-flash). The requested name only when the answer names no
 			# model or a snapshot of the requested one (gpt-4.1 -> gpt-4.1-2025-04-14): another model's price is a guess.
 			served = m.model_name
-			names = [served] if served and not served.startswith(model_ref) else [served, model_ref]
+			is_snapshot = bool(
+				served
+				and served.startswith(f'{model_ref}-')
+				and re.fullmatch(r'\d{4}(?:-\d{2}-\d{2}|\d{4})?', served[len(model_ref) + 1 :])
+			)
+			names = [served, model_ref] if (not served or served == model_ref or is_snapshot) else [served]
 			for name in dict.fromkeys(filter(None, names)):
 				try:
 					cost += float(calc_price(u, model_ref=name, provider_id=provider).total_price)  # cache writes too
