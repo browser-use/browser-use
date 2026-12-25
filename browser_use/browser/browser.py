@@ -313,9 +313,15 @@ def json_page_copies(log: Path | list[dict]) -> set[str]:
 	taken: set[str] = set()
 	next_number: dict[str, int] = {}
 	copies: set[str] = set()
+	seen_guids: set[str] = set()
 	for r in records:
 		if not r.get('name'):
 			continue
+		guid = r.get('guid')
+		if isinstance(guid, str) and guid:
+			if guid in seen_guids:
+				continue
+			seen_guids.add(guid)
 		name = str(r['name'])
 		listed = name
 		if listed in taken:
@@ -1220,6 +1226,7 @@ class Browser:
 		if stopped and self.id == browser_id:
 			self.id = None
 			self._download_records, self.json_page_copies, self._fetched = [], set(), set()  # the next session starts anew
+			self._download_lines.clear()
 		return files
 
 	async def _finish_downloads(self) -> int:
@@ -1280,6 +1287,16 @@ class Browser:
 		except Exception as e:  # - the daemon is gone, and its downloads with it
 			logger.debug('Could not wait for downloads: %s', e)
 		return sum(s == 'completed' for s in state.values())
+
+	def track_download_log(self, log: Path) -> None:
+		"""Track new records in an Agent's workspace, not records left by an earlier browser session.
+		A worker restarted within this session keeps its existing read position."""
+		if log in self._download_lines:
+			return
+		try:
+			self._download_lines[log] = log.read_bytes().count(b'\n')
+		except OSError:
+			self._download_lines[log] = 0
 
 	def note_downloads(self, log: Path) -> None:
 		"""Add what a run's REPL worker logged since the last call (log: its workspace's downloads.jsonl) and update
