@@ -886,14 +886,14 @@ async def test_a_browser_that_cannot_be_reattached_ends_the_cells(tmp_path):
 	"""C04: after the browser died and could not be reattached, the model kept running cells and went looking for another
 	browser: it reattached browser-harness to another run's Chrome and drove it. The next turn is now delivery-only: no
 	more cells, and finish_from_repl still delivers what the REPL has."""
-	from browser_use.agent.loop import DELIVER_NOW, NOT_RUN
+	from browser_use.agent.loop import DELIVER_NOW, NO_BROWSER, NOT_RUN
 
 	async def reattach():
 		raise RuntimeError('The browser is gone: its browser-harness daemon stopped and could not reattach')
 
 	lost = 'found = [1]\nfrom browser_use.exceptions import BrowserConnectionLost\nraise BrowserConnectionLost()'
 	model, seen = script(
-		('python', {'code': lost}),
+		[('python', {'code': lost}), ('python', {'code': 'found.append(2)'})],  # queued in the same response
 		('python', {'code': "open('hijack.txt', 'w').write('ran')"}),
 		('finish_from_repl', {'expression': 'json.dumps(found)', 'success': False}),
 	)
@@ -903,6 +903,7 @@ async def test_a_browser_that_cannot_be_reattached_ends_the_cells(tmp_path):
 	finally:
 		await session.repl.close()
 	assert (result.status, result.output) == ('completed', '[1]'), result.error
+	assert NO_BROWSER in str(seen[1][-1])
 	assert 'Finish with what you have' in str(seen[1][-1]) and DELIVER_NOW in str(seen[1][-1])
 	assert NOT_RUN in str(seen[2][-1]) and not (tmp_path / 'hijack.txt').exists()
 	assert session.budget_hit == 'browser_gone'
