@@ -8,6 +8,7 @@ Patterns follow 0.x (browser_use/browser/watchdogs/security_watchdog.py, _is_url
   'https://example.com'   that scheme and host on its default port (a path in the pattern is a path prefix); in
                           prohibited_domains on every port
   'https://*.example.com', 'http*://example.com/*', 'brave://*'   globs on scheme, host and path
+  'example.com/docs'      a path prefix or glob also works without a scheme
   'localhost:8080'        a host with a port (new in 1.0; 0.x never matched it)
 about:blank, the new tab page, data: and blob: are always allowed. A URL without a host (javascript:) or any file: URL
 (file://localhost/... included) is not.
@@ -150,10 +151,15 @@ def pattern_matches(pattern: str, u: Url, subdomains: bool = False) -> bool:
 	https://example.com.evil.com or https://example.com@evil.com. subdomains (prohibited_domains): a bare host pattern
 	also matches every subdomain, as '*.example.com' does."""
 	p = pattern.strip()
-	if '://' in p:
-		p_scheme, rest = p.split('://', 1)
-		p_host, slash, p_path = rest.partition('/')
-		p_host, p_port = _split_port(p_host)
+	p_scheme, sep, rest = p.partition('://')
+	has_scheme = bool(sep and '/' not in p_scheme)  # '://' can also occur in the path
+	authority, slash, path = (rest if has_scheme else p).partition('/')
+	p_host, p_port = _split_port(authority)
+	if slash:
+		prefix = '/' + path
+		if not (fnmatchcase(u.path, prefix) if '*' in path else u.path.startswith(prefix)):
+			return False
+	if has_scheme:
 		if not fnmatchcase(u.scheme, p_scheme.lower()) or not _host_matches(u.host, p_host):
 			return False
 		port = u.port or DEFAULT_PORT.get(u.scheme, '')
@@ -164,12 +170,9 @@ def pattern_matches(pattern: str, u: Url, subdomains: bool = False) -> bool:
 		# 'http://evil' let http://evil:8080 through.
 		elif not subdomains and u.port and u.port != DEFAULT_PORT.get(u.scheme):
 			return False
-		if not slash:
-			return True
-		return fnmatchcase(u.path, f'/{p_path}') if '*' in p_path else u.path.startswith(f'/{p_path}')
+		return True
 	if u.scheme not in WEB:  # 0.x: a pattern without a scheme never matches chrome://, file:, ...
 		return False
-	p_host, p_port = _split_port(p)
 	if p_port and (u.port or DEFAULT_PORT[u.scheme]) != p_port:
 		return False
 	if '*' in p_host:

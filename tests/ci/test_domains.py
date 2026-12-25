@@ -253,6 +253,22 @@ def test_scheme_patterns_compare_hosts_not_string_prefixes():
 	assert ok('https://a.example.com/x', glob) and not ok('https://evil.com/.example.com/', glob)
 
 
+@pytest.mark.parametrize(
+	('pattern', 'matching', 'other'),
+	[
+		('example.test/', 'https://example.test/any', 'https://other.test/'),
+		('*.example.test/docs', 'http://a.b.example.test/docs/1', 'https://example.test/news'),
+		('localhost:8080/*/edit', 'http://localhost:8080/a/edit', 'http://localhost:8081/a/edit'),
+		('example.test/redirect://next', 'https://example.test/redirect://next', 'https://example.test/'),
+	],
+)
+def test_scheme_less_paths(pattern, matching, other):
+	assert ok(matching, [pattern])
+	assert not ok(other, [pattern])
+	assert not ok(matching, prohibited=[pattern])
+	assert ok(other, prohibited=[pattern])
+
+
 def test_dot_segments_cannot_escape_a_path_prefix():
 	"""cubic: 'https://example.com/docs' matched https://example.com/docs/../admin, which the browser loads as /admin."""
 	a = ['https://example.com/docs']

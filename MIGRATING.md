@@ -187,6 +187,7 @@ raises while it is set.
 |---|---|
 | `'example.com'` | example.com and www.example.com (www only for a one-dot domain), http and https, any port. In `prohibited_domains` also every subdomain (new: 0.x let `en.example.com` through) |
 | `'mail.example.com'` | exactly that host |
+| `'example.com/docs'` | path prefix on a host without a scheme. A trailing slash alone matches every path. Use `*` for a path glob |
 | `'*.example.com'` | example.com and every subdomain, http and https |
 | `'https://example.com'` | that scheme and host on the default port (in `prohibited_domains`: on every port); a path in the pattern is a path prefix |
 | `'https://*.example.com'`, `'http*://example.com/*'`, `'brave://*'` | globs on scheme, host and path. A partial host glob like `app*.example.com` matches within one label. `https://*.example.com` requires one or more subdomain labels |
