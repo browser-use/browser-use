@@ -16,6 +16,7 @@ import atexit
 import base64
 import concurrent.futures
 import contextlib
+import contextvars
 import functools
 import json
 import logging
@@ -32,6 +33,7 @@ import urllib.parse
 import urllib.request
 import uuid
 import webbrowser
+from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
@@ -203,6 +205,7 @@ DOWNLOADS_TIMEOUT_S = 300  # all download passes before a stop (and one after); 
 CANCEL_DOWNLOADS_TIMEOUT_S = 10  # cancelled: all copy passes of a stop (or of a keep_alive run) share it, so it stays prompt
 _LIVE: set[Browser] = set()  # browsers this process owns that still need stopping
 _POOL = concurrent.futures.ThreadPoolExecutor(thread_name_prefix='browser-use-cloud')  # joined at exit
+_STOP_POOL = concurrent.futures.ThreadPoolExecutor(thread_name_prefix='browser-use-stop')  # stops do not queue behind creates
 _atexit_installed = _signals_installed = False
 
 
@@ -710,9 +713,12 @@ class Browser:
 		self._download_lines: dict[Path, int] = {}  # downloads.jsonl -> lines already read
 		self._fetched: set[str] = set()  # remote paths of this cloud session already copied to a workspace
 		self._lock = asyncio.Lock()  # one start or stop at a time: they never interleave
+		self._lock_loop: asyncio.AbstractEventLoop | None = None  # a contended asyncio lock binds to its loop
+		self._lock_users = 0  # callers holding or waiting for the lifecycle lock
+		self._lock_owner = threading.Lock()  # choosing its event loop must also be atomic across threads
 		self._creating: concurrent.futures.Future | None = None  # the cloud POST, which outlives a cancelled start
 		self._create_deadline = 0.0  # monotonic time after which start() and stop() stop waiting for that POST
-		self._stopping: asyncio.Future | None = None  # the stop thread, which outlives a cancelled stop
+		self._stopping: concurrent.futures.Future[bool] | None = None  # survives the task AND event loop that started the stop
 		# stop() and atexit/SIGTERM never run _stop_now at the same time; reentrant: SIGTERM during atexit cleanup runs
 		# the handler on the thread that holds it
 		self._stop_mutex = threading.RLock()
@@ -736,10 +742,28 @@ class Browser:
 		self._downloads_session: str | None = None  # the browser-level CDP session that set where downloads go
 		_install_cleanup()  # here too: the main thread, when start() runs on another
 
+	@contextlib.asynccontextmanager
+	async def _lifecycle_lock(self) -> AsyncIterator[None]:
+		"""Serialize start/reattach/stop, even when the Browser is used again in a new event loop.
+		A lock can move only when no caller owns or is waiting for it on its old loop."""
+		loop = asyncio.get_running_loop()
+		with self._lock_owner:
+			if self._lock_loop is not loop:
+				if self._lock_users:
+					raise RuntimeError('The browser lifecycle is still in use on another event loop')
+				self._lock, self._lock_loop = asyncio.Lock(), loop
+			self._lock_users += 1
+		try:
+			async with self._lock:
+				yield
+		finally:
+			with self._lock_owner:
+				self._lock_users -= 1
+
 	async def start(self) -> dict[str, str]:
 		"""Attach a browser-harness daemon (idempotent while started; a daemon that died is started again on the same
 		browser); returns the env the REPL worker needs."""
-		async with self._lock:
+		async with self._lifecycle_lock():
 			return await self._start_locked(replace_gone_cloud=True)
 
 	async def _start_locked(self, replace_gone_cloud: bool = False) -> dict[str, str]:
@@ -816,7 +840,7 @@ class Browser:
 		"""For the REPL, after a cell lost the daemon: start it again on the same browser (start()). Raises when this
 		Browser was stopped meanwhile (browser.stop(), or another Agent's run on it): start() would create a new browser,
 		billed, with none of the tabs or logins the agent was using."""
-		async with self._lock:  # checked under the lock: a stop() that holds it clears _env before this looks
+		async with self._lifecycle_lock():  # checked under the lock: a stop() that holds it clears _env before this looks
 			await self._stopped()
 			if self._env is None:
 				raise RuntimeError(
@@ -935,7 +959,7 @@ class Browser:
 		"""Wait for a stop thread a cancelled stop() left running, so a new start never overlaps it."""
 		if self._stopping is not None:
 			with contextlib.suppress(Exception):
-				await asyncio.shield(self._stopping)
+				await asyncio.shield(asyncio.wrap_future(self._stopping))
 			self._stopping = None
 
 	async def _start(self) -> dict[str, str]:
@@ -1175,7 +1199,7 @@ class Browser:
 		Chrome you have open.
 		downloads_dir: copy what the cloud browser downloaded there (default: the workspace/downloads of the last Agent
 		that ran on this Browser); a cancelled stop copies within CANCEL_DOWNLOADS_TIMEOUT_S. Returns the local paths."""
-		async with self._lock:
+		async with self._lifecycle_lock():
 			await self._stopped()
 			return await self._stop(downloads_dir or self._downloads_dir)
 
@@ -1211,8 +1235,8 @@ class Browser:
 						break
 					await asyncio.sleep(min(1, max(deadline - time.monotonic(), 0)))
 		finally:  # even when cancelled mid-download: the stop always starts, and its thread always finishes
-			self._stopping = asyncio.ensure_future(asyncio.to_thread(self._stop_now))
-			stopped = await asyncio.shield(self._stopping)
+			self._stopping = _STOP_POOL.submit(contextvars.copy_context().run, self._stop_now)
+			stopped = await asyncio.shield(asyncio.wrap_future(self._stopping))
 			self._stopping = None
 		# and after: files that finished while the browser stopped (the cloud lists a download ~1 s after it completes)
 		if downloads_dir and self.use_cloud and (cancel_deadline is None or time.monotonic() < cancel_deadline):
