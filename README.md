@@ -1,17 +1,9 @@
 <!-- mcp-name: com.browser-use/browser-use -->
 <picture>
-  <source media="(prefers-color-scheme: light)" srcset="https://github.com/user-attachments/assets/2ccdb752-22fb-41c7-8948-857fc1ad7e24">
-  <source media="(prefers-color-scheme: dark)" srcset="https://github.com/user-attachments/assets/774a46d5-27a0-490c-b7d0-e65fcbbfa358">
-  <img alt="Shows a black Browser Use Logo in light color mode and a white one in dark color mode." src="https://github.com/user-attachments/assets/2ccdb752-22fb-41c7-8948-857fc1ad7e24"  width="full">
+  <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/browser-use/browser-use/main/static/readme/headline-light.png">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/browser-use/browser-use/main/static/readme/headline-dark.png">
+  <img alt="Browser Use: Stealth browser infrastructure for AI agents" src="https://raw.githubusercontent.com/browser-use/browser-use/main/static/readme/headline-light.png" width="100%">
 </picture>
-
-<div align="center">
-    <picture>
-    <source media="(prefers-color-scheme: light)" srcset="https://github.com/user-attachments/assets/9955dda9-ede3-4971-8ee0-91cbc3850125">
-    <source media="(prefers-color-scheme: dark)" srcset="https://github.com/user-attachments/assets/6797d09b-8ac3-4cb9-ba07-b289e080765a">
-    <img alt="The AI browser agent." src="https://github.com/user-attachments/assets/9955dda9-ede3-4971-8ee0-91cbc3850125"  width="400">
-    </picture>
-</div>
 
 <div align="center">
 <a href="https://cloud.browser-use.com?utm_source=github&utm_medium=readme-badge-downloads"><img src="https://media.browser-use.tools/badges/package" height="48" alt="Browser-Use Package Download Statistics"></a>
@@ -39,9 +31,9 @@
 
 <br/>
 
-**Browser Use is stealth browser infrastructure for AI agents.** 97.6% on [Stealth Bench V2](https://browser-use.com/benchmarks/browsers) (Dec 8, 2026). #1 on [BrowserArena](https://browserarena.ai/stealth) (91%) and [ComputeSDK](https://computesdk.com/benchmarks/browsers/protected-sites) (97%).
+This repo is our open-source browser agent. **Browser Use is stealth browser infrastructure for AI agents.** 97.6% on [Stealth Bench V2](https://browser-use.com/benchmarks/browsers) (Dec 8, 2026). #1 on [BrowserArena](https://browserarena.ai/stealth) (91%) and [ComputeSDK](https://computesdk.com/benchmarks/browsers/protected-sites) (97%).
 
-The open-source browser agent. Give it a task and the model does it in a real browser by writing Python: one persistent REPL, the [browser-harness](https://github.com/browser-use/browser-harness) helpers and raw Chrome DevTools Protocol (CDP). Runs on any LLM, locally or on [Browser Use Cloud](https://cloud.browser-use.com). MIT licensed.
+Give the agent a task and the model does it in a real browser by writing Python: one persistent REPL, the [browser-harness](https://github.com/browser-use/browser-harness) helpers and raw Chrome DevTools Protocol (CDP). Runs on any LLM, locally or on [Browser Use Cloud](https://cloud.browser-use.com). MIT licensed.
 
 ```
   ● task: "book the earliest driving test"
