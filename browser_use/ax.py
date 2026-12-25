@@ -141,9 +141,10 @@ PROBE_JS = r"""() => {
     // A style change counts only as the first on its element in 200 ms: a menu shown via style.display is a
     // change, an animation loop goes quiet.
     const styled = new WeakMap();
-    // SVG attributes (Lottie redraws transform every frame) follow the same rule, but only once their element has been
-    // redrawn for a second without a 200 ms pause: chart entrances and quick toggles count in full.
-    const drawn = new WeakMap();
+    // SVG attributes (Lottie redraws transform every frame) follow the same rule, but only on elements that have been part
+    // of a loop for 3 s since the last user input. A loop is an <svg> redrawn without a 200 ms pause; a pause forgets it.
+    // Chart entrances and transitions, also chained ones, are shorter or follow an input, so they count in full.
+    const loops = new WeakMap();
     new MutationObserver((records) => {
       const now = performance.now();
       let real = false;
@@ -151,13 +152,15 @@ PROBE_JS = r"""() => {
         // Writing an attribute's current value changes nothing (Google Flights rewrites a class every frame).
         if (r.attributeName && r.oldValue === r.target.getAttributeNS(r.attributeNamespace, r.attributeName)) continue;
         if (r.attributeName && r.attributeName !== 'style' && r.target.namespaceURI === 'http://www.w3.org/2000/svg') {
-          const d = drawn.get(r.target) ?? {at: -1e9, since: now, loop: false};
-          drawn.set(r.target, d);
-          const resumed = now - d.at > 200;
-          if (resumed) d.since = now;
+          const svg = r.target.ownerSVGElement ?? r.target;
+          let loop = loops.get(svg);
+          if (!loop || now - loop.at > 200) loops.set(svg, (loop = {drawn: new WeakMap()}));
+          loop.at = now;
+          const d = loop.drawn.get(r.target) ?? {since: now, at: now, looping: false};
+          loop.drawn.set(r.target, d);
+          d.looping ||= now - Math.max(d.since, w.__buInput) > 3000;
+          if (!d.looping || now - d.at > 200) real = true;
           d.at = now;
-          d.loop ||= now - d.since > 1000;
-          if (resumed || !d.loop) real = true;
           continue;
         }
         if (r.attributeName !== 'style') real = true;
@@ -170,12 +173,15 @@ PROBE_JS = r"""() => {
       }
     }).observe(doc, {subtree: true, childList: true, attributes: true, attributeOldValue: true, characterData: true});
     for (const type of ['input', 'change']) win.addEventListener(type, () => w.__buN++, true);
+    for (const type of ['pointerdown', 'pointermove', 'click', 'wheel', 'keydown', 'input', 'change'])
+      win.addEventListener(type, () => (w.__buInput = performance.now()), {capture: true, passive: true});
   };
   const first = !w.__buObs;
   if (first) {
     w.__buObs = true;
     w.__buLast = performance.now();
     w.__buN = 0;
+    w.__buInput = -1e9;
     w.__buDoc = Math.random();
     watch(w, false);
   }
