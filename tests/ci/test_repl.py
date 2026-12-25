@@ -982,3 +982,16 @@ def test_oversized_palette_image_goes_straight_to_jpeg(monkeypatch):
 	assert result.size == (2048, 64)
 	assert result.getpixel((1536, 32)) == (255, 255, 255)
 	assert result.getpixel((512, 32))[0] > 240 and result.getpixel((512, 32))[1] < 15
+
+
+@pytest.mark.parametrize(
+	'encoded',
+	[
+		"Ab%2F%20%40!~*'()",
+		"Ab%2f%20%40!~*'()",
+		'Ab%2f%20%40%21~%2a%27%28%29',
+		'Ab%2f+%40%21~%2a%27%28%29',
+	],
+)
+def test_redact_url_component_and_lowercase_escapes(encoded):
+	assert redact(f'next={encoded}', {'pw': "Ab/ @!~*'()"}) == 'next=<secret:pw>'

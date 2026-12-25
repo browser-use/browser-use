@@ -76,6 +76,30 @@ def test_glob_patterns():
 	assert ok('https://www.test.com', a) and not ok('https://www.testx.com', a)
 
 
+@pytest.mark.parametrize(
+	('pattern', 'host'),
+	[
+		('https://good.com*', 'good.com.extra.test'),
+		('goo*.com', 'good.extra.com'),
+		('https://sub*.example.com', 'sub1.extra.example.com'),
+	],
+)
+def test_partial_host_globs_stay_inside_one_label(pattern, host):
+	url = f'https://{host}/'
+	assert not ok(url, allowed=[pattern])
+	assert ok(url, prohibited=[pattern])
+
+
+def test_whole_host_and_subdomain_globs():
+	assert ok('https://good.com/', ['goo*.com'])
+	assert ok('https://sub1.example.com/', ['https://sub*.example.com'])
+	assert ok('https://a.good.com/', ['*.goo*.com'])
+	assert not ok('https://a.b.good.com/', ['*.goo*.com'])
+	assert ok('https://a.b.example.com/', ['https://*.example.com'])
+	assert not ok('https://example.com/', ['https://*.example.com'])
+	assert ok('https://a.b.example.com/', ['*'])
+
+
 def test_glob_edge_cases():
 	a = ['*.google.com', 'https://wiki.org']
 	for url in ('https://notawiki.com', 'https://havewikipages.org', 'https://my-wiki-site.com', 'https://mygoogle.company.com'):
@@ -353,6 +377,22 @@ def test_scheme_patterns_compare_hosts_not_string_prefixes():
 	)
 	glob = ['https://*.example.com/*']
 	assert ok('https://a.example.com/x', glob) and not ok('https://evil.com/.example.com/', glob)
+
+
+@pytest.mark.parametrize(
+	('pattern', 'matching', 'other'),
+	[
+		('example.test/', 'https://example.test/any', 'https://other.test/'),
+		('*.example.test/docs', 'http://a.b.example.test/docs/1', 'https://example.test/news'),
+		('localhost:8080/*/edit', 'http://localhost:8080/a/edit', 'http://localhost:8081/a/edit'),
+		('example.test/redirect://next', 'https://example.test/redirect://next', 'https://example.test/'),
+	],
+)
+def test_scheme_less_paths(pattern, matching, other):
+	assert ok(matching, [pattern])
+	assert not ok(other, [pattern])
+	assert not ok(matching, prohibited=[pattern])
+	assert ok(other, prohibited=[pattern])
 
 
 def test_dot_segments_cannot_escape_a_path_prefix():
