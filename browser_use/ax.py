@@ -19,7 +19,7 @@ import re
 import sys
 import threading
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
@@ -282,6 +282,7 @@ class AxHelpers:
 
 		self.cdp, self.log, self._ipc, self._on_event = pi_cdp, log, helpers._send, on_event
 		self.inflight: dict[str, dict[str, float]] = {}
+		self._worker_scripts: OrderedDict[tuple[str, str], None] = OrderedDict()
 		self.last_net: dict[str, float] = {}
 		# The net error of each session's last failed document load (a 401 Basic Auth challenge, DNS, TLS): Chrome then
 		# shows chrome-error://chromewebdata/, often with an empty accessibility tree that says nothing about why.
@@ -336,6 +337,9 @@ class AxHelpers:
 			return
 		if method == 'Target.detachedFromTarget':
 			gone = params.get('sessionId')
+			for key in list(self._worker_scripts):
+				if key[0] == gone:
+					del self._worker_scripts[key]
 			self.inflight.pop(gone, None)
 			self.last_net.pop(gone, None)
 			self.nav_errors.pop(gone, None)
@@ -348,11 +352,26 @@ class AxHelpers:
 			elif method == 'Network.loadingFailed' and params.get('errorText'):
 				self.nav_errors[session] = str(params['errorText'])
 		m = self.inflight.setdefault(session, {})
+		request_id = params.get('requestId')
+		key = (session, request_id)
 		if method == 'Network.requestWillBeSent':
-			if params.get('type', '') not in ('WebSocket', 'EventSource', 'Media', 'Ping', 'Manifest'):
-				m[params.get('requestId')] = now()
+			self._worker_scripts.pop(key, None)  # redirects can reuse a request ID
+			kind = params.get('type', '')
+			if kind == 'Script' and params.get('loaderId') == '' and request_id:
+				# Worker scripts normally finish on another target. A connection failure before attachment
+				# can still arrive here, so remember only the most recent starts.
+				m.pop(request_id, None)
+				self._worker_scripts[key] = None
+				if len(self._worker_scripts) > EVENT_BUFFER:
+					self._worker_scripts.popitem(last=False)
+				return
+			if kind not in ('WebSocket', 'EventSource', 'Media', 'Ping', 'Manifest'):
+				m[request_id] = now()
 		elif method in ('Network.loadingFinished', 'Network.loadingFailed'):
-			m.pop(params.get('requestId'), None)
+			if key in self._worker_scripts:
+				del self._worker_scripts[key]
+				return
+			m.pop(request_id, None)
 		else:
 			return
 		self.last_net[session] = now()
