@@ -251,8 +251,13 @@ def test_0x_module_paths_name_their_replacement(path, instead):
 	with pytest.raises(ModuleNotFoundError, match=rf'^browser_use\.[\w.]+ {REMOVED}.*{GUIDE}') as raised:
 		importlib.import_module(path)
 	assert instead in str(raised.value) and path.startswith(raised.value.name or '-')
+
+
+def test_unknown_module_keeps_pythons_import_error():
+	import importlib
+
 	with pytest.raises(ModuleNotFoundError, match=r"^No module named 'browser_use\.not_a_0x_module'$"):
-		importlib.import_module('browser_use.not_a_0x_module')  # a path 0.x never had is left to Python
+		importlib.import_module('browser_use.not_a_0x_module')
 
 
 @pytest.mark.parametrize(
@@ -270,12 +275,13 @@ def test_0x_module_paths_name_their_replacement(path, instead):
 def test_0x_submodules_imported_from_their_package_name_their_replacement(package, module):
 	"""`from browser_use.browser import session`: Python's from-import asks the package for the name first and swallows
 	the import hook's ModuleNotFoundError for a missing submodule, so it raised a bare "cannot import name 'session'"."""
-	import subprocess
-
 	with pytest.raises(ModuleNotFoundError, match=rf'^{re.escape(package)}\.{module} {REMOVED}.*{GUIDE}'):
 		exec(f'from {package} import {module}')
-	# real 1.0 modules under a 0.x prefix the hook knows (browser_use.tools, browser_use.llm) still import, in a fresh
-	# interpreter where no package has them as attributes yet
+
+
+def test_real_modules_under_0x_prefixes_import_in_a_fresh_interpreter():
+	import subprocess
+
 	code = 'from browser_use import tools, llm, agent, skills; from browser_use.mcp import cli_mcp; from browser_use.skills import install'
 	r = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, timeout=60)
 	assert r.returncode == 0, r.stderr
