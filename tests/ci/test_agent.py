@@ -963,24 +963,36 @@ async def test_network_idle_ignores_workers_and_cross_site_iframes_but_waits_for
 
 
 @pytest.mark.parametrize('mode', ['default', 'ultrafast'])
-async def test_network_idle_does_not_wait_for_a_connected_event_source_to_close(daemon, tmp_path, mode):
-	"""An EventSource never finishes: wait_for_network_idle() ran to its cap on any page that opens one."""
+async def test_network_idle_waits_for_an_event_source_opened_by_a_click_but_not_for_a_live_feed(daemon, tmp_path, mode):
+	"""An EventSource never finishes while it is open: wait_for_network_idle() ran to its cap on any page that opens one
+	while loading, also behind a redirect. One that a click opens can carry the answer to that click: still waited for."""
 	import threading
 	from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 	connected, release = threading.Event(), threading.Event()
+	stream = 'new EventSource("%s").onmessage = function (m) { this.close(); document.title = m.data }'
+	pages = {  # the image holds the load event back until the stream is open
+		'/feed': f'<img src="/image"><script>{stream % "/quiet"}</script>',
+		'/redirected-feed': f'<img src="/image"><script>{stream % "/redirect"}</script>',
+		'/ask': f"<button onclick='{stream % '/answer'}'>ask</button>",
+	}
 
 	class Handler(BaseHTTPRequestHandler):
 		def do_GET(self):
-			stream = self.path == '/events'
-			self.send_response(200)
-			self.send_header('Content-Type', 'text/event-stream' if stream else 'text/html')
+			self.send_response(302 if self.path == '/redirect' else 200)
+			self.send_header('Location', '/quiet')
+			self.send_header('Content-Type', 'text/html' if self.path in pages else 'text/event-stream')
 			self.end_headers()
-			self.wfile.write(b'data: 1\n\n' if stream else b"<script>new EventSource('/events')</script>")
+			self.wfile.write(pages.get(self.path, ': connected\n\n').encode())
 			self.wfile.flush()
-			if stream:
+			if self.path == '/quiet':
 				connected.set()
 				release.wait(60)
+			elif self.path == '/image':
+				connected.wait(10)
+			elif self.path == '/answer':  # a longer silence than a live feed needs to count as idle
+				release.wait(3)
+				self.wfile.write(b'data: answer\n\n')
 
 		def log_message(self, *args):
 			pass
@@ -988,11 +1000,17 @@ async def test_network_idle_does_not_wait_for_a_connected_event_source_to_close(
 	server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
 	threading.Thread(target=server.serve_forever, daemon=True).start()
 	repl = Repl(tmp_path, daemon, mode=mode)
+	base, wait = f'http://127.0.0.1:{server.server_port}', 'print(wait_for_network_idle(timeout=20))'
 	try:
-		code = f"new_tab('http://127.0.0.1:{server.server_port}/'); wait_for_load(); print(wait_for_network_idle(timeout=20))"
-		r = await repl.call('exec', code, 60)
-		assert r['error'] is None and r['output'].split()[-1] == 'True', r
-		assert connected.is_set(), 'the page never opened its EventSource'
+		for page in ('/feed', '/redirected-feed'):
+			connected.clear()
+			r = await repl.call('exec', f"new_tab('{base}{page}'); wait_for_load(); {wait}", 60)
+			assert r['error'] is None and r['output'].split()[-1] == 'True', (page, r)
+			assert connected.is_set(), f'{page} never opened its EventSource'
+			await repl.call('exec', 'close_tab()', 30)
+		await repl.call('exec', f"new_tab('{base}/ask'); wait_for_load(); {wait}", 60)
+		r = await repl.call('exec', f"js('document.querySelector(\"button\").click()'); {wait}; print(js('document.title'))", 60)
+		assert r['error'] is None and r['output'].split()[-2:] == ['True', 'answer'], r
 		await repl.call('exec', 'close_tab()', 30)
 	finally:
 		release.set()
