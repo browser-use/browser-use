@@ -424,6 +424,11 @@ class LocalBrowser:
 			udd = Path(user_data_dir).expanduser() if user_data_dir else self.tmp / 'profile'
 			udd.mkdir(parents=True, exist_ok=True)
 			(udd / 'DevToolsActivePort').unlink(missing_ok=True)  # a stale one from an earlier run
+			if not user_data_dir and not headless:
+				# Print preview (window.print() in a headed window) blocks its page until someone closes it, and CDP
+				# cannot: every page call timed out. Off in our own temp profile only; Page.printToPDF still works.
+				(udd / 'Default').mkdir(exist_ok=True)
+				(udd / 'Default' / 'Preferences').write_text('{"printing": {"enabled": false}}', encoding='utf-8')
 		self.user_data_dir = udd
 		args = chrome_args(udd, headless=headless, fresh=profile is None, profile_directory=directory)
 		try:
