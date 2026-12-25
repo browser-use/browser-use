@@ -7,7 +7,8 @@ from time import monotonic
 
 CDP_TIMEOUT_S = 20.0  # bu-pi cdp timeout; 30s/60s waits made each stall cost more (v1b: 114 Hard timeouts)
 SCREENSHOT_TIMEOUT_S = 60.0  # browser-harness's own screenshot timeout: cloud screenshots routinely take longer
-WHICH_TAB_S = 1.0  # to ask which tab a call is on; no answer: any dialog may be in another tab
+WHICH_TAB_S = 1.0  # to ask which tab a call is on; no answer: no dialog ends the call early
+ALERT_S = 3.0  # an alert() in this tab must stay open this long: `location = url; alert('Saved')` closes it on commit
 HIDDEN_CAPTURE_TRY_S = 10.0  # a hidden tab's first capture try; Linux headless never answers it
 
 
@@ -45,12 +46,24 @@ def install() -> None:
 	passes _response_timeout, as the agent's cdp() does: browser-harness's 5 s failed 5-8% of MCP devices on a click or
 	a navigation (_IPCResponseTimeout). A JS dialog freezes the page: while the daemon saw one open, a page call gets
 	DIALOG_PROBE_S, and a call that times out with one open says so, as the agent's cdp() does. A call that opens
-	one itself says so as soon as it opens, when that dialog is known to be in this tab (raced()). Idempotent."""
+	one itself says so soon after it opens, when that dialog is known to hold it (raced()). Idempotent."""
 	from browser_harness import admin, helpers
 
 	raw_cdp = helpers.cdp
 	if getattr(raw_cdp, '__bu_hidden_capture__', False):
 		return
+
+	raw_send, switched = helpers._send, [0]  # tab switches this process asked for, counted before and after each
+
+	@functools.wraps(raw_send)
+	def send(req, *args, **kwargs):
+		if req.get('meta') not in ('switch_tab', 'new_tab', 'set_session', 'close_tab'):
+			return raw_send(req, *args, **kwargs)
+		switched[0] += 1
+		try:
+			return raw_send(req, *args, **kwargs)
+		finally:
+			switched[0] += 1
 
 	def on_cloud() -> bool:  # as the worker's activate=cloud: a cloud tab's first try waited 10 s on every new_tab()
 		return admin.daemon_browser_kind(admin.NAME) == 'cloud'
@@ -69,34 +82,28 @@ def install() -> None:
 			except Exception:  # an older daemon, or none
 				return None
 
-		started = monotonic()
-
-		def ask(meta: str) -> dict:  # a stalled browser must not hold the call past its own timeout
-			left = started + (timeout or CDP_TIMEOUT_S) - monotonic()
-			return helpers._send({'meta': meta}, response_timeout=max(0.01, min(WHICH_TAB_S, left)))
+		started, switches = monotonic(), switched[0]
 
 		def attached_tab() -> str | None:
 			"""Not current_tab(): the daemon says tab-closed or tab-crashed once, and it would take that from the next call."""
+			left = started + (timeout or CDP_TIMEOUT_S) - monotonic()  # a stalled browser must not hold the call past it
 			try:
-				return ask('connection_status')['target_id']
+				return helpers._send({'meta': 'connection_status'}, response_timeout=max(0.01, min(WHICH_TAB_S, left)))[
+					'target_id'
+				]
 			except Exception:  # not known
 				return None
 
-		def in_tab(tab: str | None, dialog: dict) -> bool:
-			"""Whether the dialog is known to be in this tab. The daemon reports one from any tab the agent holds, and a call
-			that another tab's dialog does not hold must keep its result: a click reported as failed gets sent twice. A page's
-			top frame has its tab's targetId. An iframe's id names no tab, and asking a frozen page for its frames hangs: it
-			is in this tab only when the agent holds no other."""
-			frame = dialog.get('frameId')
-			if not tab or frame == tab:
-				return bool(tab)
-			try:
-				tabs = ask('tabs')['tabs']
-				if [t['targetId'] for t in tabs if t['owner'] == 'you'] != [tab] or any(t['targetId'] == frame for t in tabs):
-					return False
-				return pending_dialog() == dialog  # else it was in a tab that closed since
-			except Exception:  # not known
+		def holds(tab: str | None, dialog: dict, seen: float) -> bool:
+			"""Whether this dialog is known to hold this call; if not, the call waits as if there were none: a click reported
+			as failed gets sent twice. A page's top frame has its tab's targetId, and its dialog freezes the page's main
+			frame. The daemon also reports dialogs of the agent's other tabs and of iframes, whose ids name no tab; a
+			cross-site iframe's dialog freezes only that iframe. A navigation goes on under any dialog but beforeunload."""
+			if not tab or dialog.get('frameId') != tab or switches != switched[0]:
 				return False
+			if method in ('Page.navigate', 'Page.reload'):
+				return dialog.get('type') == 'beforeunload'
+			return dialog.get('type') != 'alert' or monotonic() - seen >= ALERT_S
 
 		def raced() -> dict:
 			"""As the worker's raced(): a click on a confirm button, or a navigation a beforeunload prompt holds, only returns
@@ -115,8 +122,12 @@ def install() -> None:
 			threading.Thread(target=call, daemon=True, name='browser-use-cdp').start()
 			if not done.wait(DIALOG_POLL_S):
 				tab = attached_tab()  # once: another thread or command of this agent may switch tabs during the call
+				last, seen = None, 0.0
 				while not done.is_set():
-					if (opened := pending_dialog()) and in_tab(tab, opened) and not done.is_set():
+					opened = pending_dialog()
+					if opened != last:
+						last, seen = opened, monotonic()
+					if opened and holds(tab, opened, seen) and not done.is_set():
 						dialog = opened
 						raise TimeoutError  # named below
 					done.wait(DIALOG_POLL_S)
@@ -140,4 +151,4 @@ def install() -> None:
 			) from None
 
 	cdp.__bu_hidden_capture__ = True  # type: ignore[attr-defined]
-	helpers.cdp = cdp
+	helpers.cdp, helpers._send = cdp, send

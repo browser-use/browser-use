@@ -1044,24 +1044,28 @@ def test_a_cli_or_mcp_call_that_opens_a_dialog_names_it_at_once(monkeypatch):
 	assert clicked.wait(10)
 
 
+CLICK, NAVIGATE = 'Input.dispatchMouseEvent', 'Page.navigate'
+
+
 @pytest.mark.parametrize(
-	('frame', 'current', 'tabs', 'ends'),
+	('method', 'kind', 'frame', 'current', 'ends'),
 	[
-		('this', 'this', {'this': 'you', 'other': 'you'}, True),
-		('iframe', 'this', {'this': 'you', 'person': None, 'agent': 'taken'}, True),  # their dialogs never reach this agent
-		(None, 'this', {'this': 'you'}, True),  # a Chrome that names no frame
-		('other', 'this', {'this': 'you', 'other': 'you'}, False),
-		('iframe', 'this', {'this': 'you', 'other': 'you'}, False),  # of either tab
-		(None, 'this', {'this': 'you', 'other': 'you'}, False),
-		('person', 'this', {'this': 'you', 'person': None}, False),
-		('iframe', None, {'other': 'you'}, False),  # this tab closed during the call
-		('other', 'this, then other', {'this': 'you', 'other': 'you'}, False),  # another thread switched tabs meanwhile
-		('iframe', 'this', None, False),  # the daemon does not say
+		(CLICK, 'confirm', 'this', 'this', True),
+		('Runtime.evaluate', 'prompt', 'this', 'this', True),
+		(CLICK, 'alert', 'this', 'this', True),  # once it stayed open for ALERT_S
+		(NAVIGATE, 'beforeunload', 'this', 'this', True),
+		(NAVIGATE, 'alert', 'this', 'this', False),  # the old page's: the navigation goes on
+		('Page.reload', 'confirm', 'this', 'this', False),
+		(CLICK, 'confirm', 'other', 'this', False),  # another tab's
+		(CLICK, 'confirm', 'iframe', 'this', False),  # a cross-site iframe's does not freeze this page
+		(CLICK, 'confirm', None, 'this', False),
+		(CLICK, 'confirm', 'this', None, False),  # the daemon does not say which tab this is
+		(CLICK, 'confirm', 'other', 'other', False),  # another thread switched tabs during the call's first 0.25 s
 	],
 )
-def test_only_a_dialog_known_to_be_in_this_tab_ends_a_cli_or_mcp_call(monkeypatch, frame, current, tabs, ends):
-	"""Review: an alert() in a background tab, then one in an iframe of a background tab, failed a slow click on the
-	current tab that had run, so an agent may submit twice. Any dialog not known to be in this tab waits for the result."""
+def test_only_a_dialog_known_to_hold_a_cli_or_mcp_call_ends_it(monkeypatch, method, kind, frame, current, ends):
+	"""Reviews: an alert() in a background tab, in an iframe, or in the page a navigation was leaving failed a call that
+	had run, so an agent may submit twice. Any dialog not known to hold the call waits for the result, as with none."""
 	import threading
 
 	from browser_harness import helpers
@@ -1071,33 +1075,97 @@ def test_only_a_dialog_known_to_be_in_this_tab_ends_a_cli_or_mcp_call(monkeypatc
 	release, asked = threading.Event(), []
 
 	def raw(method, session_id=None, **params):
+		if current == 'other':
+			threading.Thread(target=helpers.switch_tab, args=('other',)).start()
 		assert release.wait(10)
 		return {'ok': True}
 
 	def send(req, **kwargs):
 		if req['meta'] == 'pending_dialog':
 			asked.append(req)
-			if len(asked) > 4:  # the call outlived two looks at the dialog
+			if len(asked) > 5:  # the call outlived several looks at the dialog
 				release.set()
-			return {'dialog': {'type': 'alert', 'message': 'bg', 'frameId': frame} if len(asked) > 2 else None}
-		if req['meta'] == 'connection_status':
-			return {'target_id': ('this' if len(asked) < 2 else 'other') if current == 'this, then other' else current}
-		assert req['meta'] == 'tabs'
-		if tabs is None:
-			raise RuntimeError('timed out')
-		return {'tabs': [{'targetId': t, 'owner': owner} for t, owner in tabs.items()]}
+			return {'dialog': {'type': kind, 'message': 'bg', 'frameId': frame} if len(asked) > 2 else None}
+		return {'target_id': current, 'session_id': 'S'}
 
 	monkeypatch.setattr(helpers, 'cdp', raw)
 	monkeypatch.setattr(helpers, '_send', send)
+	monkeypatch.setattr(capture, 'ALERT_S', 0.3)
 	capture.install()
 	try:
 		if ends:
-			with pytest.raises(RuntimeError, match='A JavaScript alert is open'):
-				helpers.cdp('Input.dispatchMouseEvent', type='mouseReleased', x=1, y=1)
+			with pytest.raises(RuntimeError, match=f'A JavaScript {kind} is open'):
+				helpers.cdp(method)
 		else:
-			assert helpers.cdp('Input.dispatchMouseEvent', type='mouseReleased', x=1, y=1) == {'ok': True}
+			assert helpers.cdp(method) == {'ok': True}
 	finally:
 		release.set()
+
+
+@pytest.mark.parametrize(
+	('page', 'call', 'says'),
+	[
+		# the page the agent leaves opens an alert() while the next one is still loading
+		(
+			"<script>fetch('wait').then(() => alert('Saved!'))</script>",
+			"cdp('Page.navigate', url=OTHER + 'slow')['frameId']",
+			"js('location.pathname')",
+		),
+		# a click handler that navigates, then alerts: the new page closes the alert
+		(
+			"<body style='margin:0'><button style='width:200px;height:60px' onclick=\"location.href='OTHERslow'; alert('Saved!')\">",
+			'click_at_xy(50, 30)',
+			"js('location.pathname')",
+		),
+		# an alert() in a cross-site iframe leaves the page around it running
+		(
+			"<iframe src='OTHERframe'></iframe>/slow",
+			"cdp('Runtime.evaluate', expression='new Promise(r => setTimeout(() => r(1), 1500))', awaitPromise=True)",
+			"js('document.body.innerText.trim()')",
+		),
+	],
+	ids=['navigate', 'click-navigates', 'cross-site-iframe'],
+)
+def test_a_dialog_that_does_not_hold_a_cli_call_leaves_it_its_result(daemon, page, call, says):
+	"""Review: each of these calls returns on main, and failed as soon as the alert opened."""
+	import threading
+	import time
+	from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+	class Handler(BaseHTTPRequestHandler):
+		def do_GET(self):
+			time.sleep({'/slow': 1.5, '/wait': 0.6}.get(self.path, 0))
+			body = {'/': page.replace('OTHER', other), '/frame': "<script>fetch('wait').then(() => alert('frame'))</script>"}
+			self.send_response(200)
+			self.send_header('Content-Type', 'text/html')
+			self.end_headers()
+			self.wfile.write(body.get(self.path, 'next').encode())
+
+		def log_message(self, *args):
+			pass
+
+	server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+	other = f'http://localhost:{server.server_port}/'
+	threading.Thread(target=server.serve_forever, daemon=True).start()
+	code = f"""
+from browser_use.repl import capture
+capture.install()
+from browser_harness.helpers import *
+OTHER = {other!r}
+new_tab('http://127.0.0.1:{server.server_port}/')
+wait_for_load()
+{call}
+print('RAN', {says})
+"""
+	env = (
+		{k: v for k, v in os.environ.items() if not k.startswith('BU_')} | daemon | {'BH_OWNER': f'only-tab-{server.server_port}'}
+	)
+	try:
+		r = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, timeout=90, env=env)
+	finally:
+		server.shutdown()
+		server.server_close()
+	assert 'RAN /slow' in r.stdout, (r.stdout, r.stderr)
 
 
 def test_a_stalled_browser_does_not_hold_a_cli_or_mcp_call_past_its_timeout(monkeypatch):
