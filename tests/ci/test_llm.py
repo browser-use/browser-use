@@ -4,6 +4,7 @@ import json
 import socket
 import threading
 import time
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, cast
 
@@ -772,6 +773,63 @@ def test_preflight_checks_the_gateway_key_and_model_before_anything_starts(model
 		s.bind(('127.0.0.1', 0))
 		closed = f'http://127.0.0.1:{s.getsockname()[1]}/v1'
 	assert 'is not reachable' in (ChatBrowserUse(api_key='x', base_url=closed).preflight() or '')
+
+
+def raw_http_server(payload: bytes) -> str:
+	"""One connection answered with these exact bytes, then closed: what a broken proxy or a dropped link sends."""
+	server = socket.socket()
+	server.bind(('127.0.0.1', 0))
+	server.listen(1)
+
+	def serve():
+		conn, _ = server.accept()
+		conn.recv(4096)
+		conn.sendall(payload)
+		conn.close()
+		server.close()
+
+	threading.Thread(target=serve, daemon=True).start()
+	return f'http://127.0.0.1:{server.getsockname()[1]}/v1'
+
+
+BROKEN_REPLIES = {
+	'truncated 200 body': b'HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{',  # IncompleteRead
+	'garbage status line': b'<html>not http</html>',  # BadStatusLine
+	'502 body cut short': b'HTTP/1.1 502 Bad Gateway\r\nContent-Length: 100\r\n\r\n{',  # IncompleteRead in e.read()
+}
+
+
+@pytest.mark.parametrize('reply', BROKEN_REPLIES)
+def test_gateway_preflight_survives_a_reply_that_breaks_off_or_is_not_http(reply):
+	"""http.client.HTTPException (IncompleteRead, BadStatusLine) is not an OSError: preflight() escaped with it, and
+	Agent.run() raised instead of returning the error line."""
+	llm = ChatBrowserUse(api_key='fake-test-key', base_url=raw_http_server(BROKEN_REPLIES[reply]))
+	error = llm.preflight() or ''
+	assert 'is not reachable' in error if reply != '502 body cut short' else 'answered HTTP 502: Bad Gateway' in error
+
+
+@pytest.mark.parametrize('body', ['[]', 'null'])
+def test_gateway_preflight_cannot_tell_from_a_models_body_that_is_not_a_list(body):
+	"""A 200 whose JSON is not {"data": [...]} raised AttributeError ('list' object has no attribute 'get')."""
+	payload = f'HTTP/1.1 200 OK\r\nContent-Length: {len(body)}\r\n\r\n{body}'.encode()
+	assert ChatBrowserUse(api_key='fake-test-key', base_url=raw_http_server(payload)).preflight() is None
+
+
+@pytest.mark.parametrize('reply', ['garbage status line', '502 body cut short'])
+def test_provider_preflight_cannot_tell_from_a_reply_that_breaks_off_or_is_not_http(reply, monkeypatch):
+	"""The docstring says None when the provider cannot be told; IncompleteRead/BadStatusLine (also from the 4xx/5xx
+	body read) escaped."""
+	import browser_use.llm as llm_module
+
+	url = raw_http_server(BROKEN_REPLIES[reply])
+	model = resolve_model(ChatOpenAI('gpt-6-luna', api_key='sk-test'))[0]
+	real = llm_module.urlopen_keyed
+	monkeypatch.setattr(
+		llm_module,
+		'urlopen_keyed',
+		lambda request, timeout: real(urllib.request.Request(url, headers=dict(request.header_items())), timeout),
+	)
+	assert llm_module.provider_preflight(model) is None
 
 
 async def test_agent_preflight_failure_never_starts_a_browser(models_server, monkeypatch, tmp_path):
