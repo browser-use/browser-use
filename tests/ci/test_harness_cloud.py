@@ -1035,7 +1035,7 @@ def test_a_cli_or_mcp_call_that_opens_a_dialog_names_it_at_once(monkeypatch):
 		'pending_dialog': lambda: {'dialog': pending[-1] if pending else None},
 		'connection_status': lambda: {'target_id': 'T'},
 	}
-	monkeypatch.setattr(helpers, '_send', lambda req: answers[req['meta']]())
+	monkeypatch.setattr(helpers, '_send', lambda req, **kwargs: answers[req['meta']]())
 	capture.install()
 	with pytest.raises(RuntimeError, match=r"A JavaScript confirm is open \('Delete\?'\).*Page.handleJavaScriptDialog"):
 		helpers.cdp('Input.dispatchMouseEvent', type='mouseReleased', x=1, y=1, _response_timeout=7)
@@ -1074,7 +1074,7 @@ def test_only_a_dialog_known_to_be_in_this_tab_ends_a_cli_or_mcp_call(monkeypatc
 		assert release.wait(10)
 		return {'ok': True}
 
-	def send(req):
+	def send(req, **kwargs):
 		if req['meta'] == 'pending_dialog':
 			asked.append(req)
 			if len(asked) > 4:  # the call outlived two looks at the dialog
