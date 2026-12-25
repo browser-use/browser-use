@@ -161,6 +161,49 @@ def test_redact_longest_first():
 	assert redact(None, {'a': 'b'}) is None
 
 
+def test_redacting_a_large_value_searches_it_once_per_form_not_once_per_string():
+	"""Every form was tried on every string: a checkpoint of 10,000 rows with 10 secret values took over a second."""
+	searches = 0
+
+	class Text(str):
+		def replace(self, *args):
+			nonlocal searches
+			searches += 1
+			return super().replace(*args)
+
+	secrets = {f'pw{i}': f'Pa55-word-{i:03d}!' for i in range(10)}
+	rows = [{'title': Text(f'Product {i}')} for i in range(100)]
+	assert redact(rows, secrets) == rows
+	assert searches == 0  # no form occurs in the value: no string is searched on its own
+
+
+@pytest.mark.parametrize(
+	'value, secrets, expected',
+	[
+		# '<secret:pw>' holds the other secret's value: it matches only after the first replacement
+		(['xhunter2x', 'plain'], {'pw': 'hunter2', 'word': 'secret'}, ['x<<secret:word>:pw>x', 'plain']),
+		# a match completed by the text around a replacement
+		([{'k': 'a-hunter2'}], {'pw': 'hunter2', 'odd': '-<sec'}, [{'k': 'a<secret:odd>ret:pw>'}]),
+		# overlapping values: the longest wins, in keys as in values
+		({'abcdef': ['abcdef', 'abcd']}, {'s': 'abcd', 'l': 'abcdef'}, {'<secret:l>': ['<secret:l>', '<secret:s>']}),
+		# a short value stands alone in one string and sits inside a word in the next
+		(['pin 9', '2019'], {'pin': '9'}, ['pin <secret:pin>', '2019']),
+		# a value split over two strings is in neither
+		(['hun', 'ter2', {'hun': 'ter2'}], {'pw': 'hunter2'}, ['hun', 'ter2', {'hun': 'ter2'}]),
+		(['a', 'b'], {'pw': 'a\0b'}, ['a', 'b']),
+	],
+)
+def test_redacting_a_structure_gives_what_redacting_each_string_gives(value, secrets, expected):
+	def each(v):
+		if isinstance(v, list):
+			return [each(x) for x in v]
+		if isinstance(v, dict):
+			return {each(k): each(x) for k, x in v.items()}
+		return redact(v, secrets)
+
+	assert redact(value, secrets) == each(value) == expected
+
+
 @pytest.mark.parametrize('mode', ['bad'])
 def test_bad_mode_raises(tmp_path, mode):
 	with pytest.raises(ValueError):
