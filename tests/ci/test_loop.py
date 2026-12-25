@@ -1239,6 +1239,15 @@ async def test_an_empty_structured_finish_from_repl_gets_one_repair(tmp_path):
 	assert 'placeholder' in str(seen[1][-1].parts[0].content)
 
 
+async def test_an_empty_structured_text_delivery_gets_one_repair(tmp_path):
+	"""A model that can't be forced to call a tool may deliver JSON text on the budget turn."""
+	model, seen = script('{"authors": []}', ('finish_from_repl', {'expression': 'x', 'success': True}))
+	session = Session(repl=_EvalRepl(tmp_path), max_steps=1, unforced=True)
+	result = await run(build_agent(model, output_type=_Authors), 'task', session, 'function:x')
+	assert (len(seen), result.status, result.output) == (2, 'completed', _Authors(authors=[_Author(author='Albert Einstein')]))
+	assert 'placeholder' in str(seen[1][-1])
+
+
 async def test_a_none_delivered_for_a_nullable_schema_is_the_result(tmp_path):
 	"""output None meant nothing was delivered, so a completed run with None from an Optional schema got the partial
 	checkpoint (or the model's last text) as its result instead."""
