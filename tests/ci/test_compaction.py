@@ -347,3 +347,31 @@ async def test_follow_up_run_keeps_sending_the_checkpoint(tmp_path, monkeypatch)
 		await agent.close()
 	assert len(agent_requests) == 7 and len(summarizer_requests) == 1
 	assert checkpoint_text(agent_requests[-1]) and agent_requests[-1][-1].parts[-1].content == 'TASK-2'
+
+
+async def test_truncated_summary_keeps_the_history_and_is_tried_again(tmp_path):
+	"""A summary cut off by the output limit (finish_reason='length') must not replace the history:
+	the agent would otherwise continue from an unfinished fragment without the original tool results."""
+	inner, agent_requests, summarizer_requests = scripted(big={3, 4})
+
+	def fn(messages, info: AgentInfo):
+		if not info.function_tools and not summarizer_requests:
+			summarizer_requests.append(messages)
+			fn.settings.append(info.model_settings)
+			return ModelResponse(
+				parts=[TextPart('The first record contains')],
+				usage=RequestUsage(input_tokens=500, output_tokens=12_000),
+				finish_reason='length',
+			)
+		return inner(messages, info)
+
+	fn.settings = inner.settings
+	result = await go(tmp_path, fn, compact_at_tokens=4700)
+	assert result.status == 'completed' and result.output == 'done', result.error
+	assert len(summarizer_requests) == 2
+	assert [checkpoint_text(r) is not None for r in agent_requests] == [False] * 4 + [True] * 2
+	assert 'The first record contains' not in repr(agent_requests[3])
+	assert 'ran step1' in repr(agent_requests[3])
+	assert 'ran step1' in summarizer_requests[1][0].parts[0].content
+	# the rejected summary's tokens still count toward usage
+	assert result.usage == {'input': 10907, 'output': 12009, 'cache_read': 0, 'cache_write': 0, 'requests': 8}
