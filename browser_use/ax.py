@@ -458,7 +458,7 @@ class AxHelpers:
 
 	def _iframe_loading(self, child: str, deadline: float) -> bool:
 		"""Whether a cross-site iframe still loads. Asked until its document request is 1.5 s old, never past deadline."""
-		_, sent = self._iframes.get(child, (None, 0.0))
+		tab, sent = self._iframes.get(child, (None, 0.0))
 		left = min(sent + 1500, deadline) - now()
 		if left > 0:
 			js = "location.href !== 'about:blank' && document.readyState === 'complete'"
@@ -472,6 +472,8 @@ class AxHelpers:
 				)
 				if not (r.get('result') or {}).get('value'):
 					return True
+				if tab:  # like a finished request: the page often reacts to the iframe's load, so quiet_ms starts here
+					self.last_net[tab] = now()
 			except TimeoutError:  # its load keeps the main thread busy
 				return True
 			except Exception:  # the iframe is gone or shows a dialog

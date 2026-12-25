@@ -413,28 +413,28 @@ async def test_settle_waits_for_requests(repl, site):
 async def test_settle_waits_for_a_cross_site_iframe_only_until_it_loads(repl, site, path):
 	"""The iframe's document request starts on the tab's session and finishes on the iframe's own target, so settle waited
 	until the request was 1.5 s old. It must still wait for the iframe's 0.5 s script, or for a script that keeps its main
-	thread busy for 0.8 s, longer than one readiness check."""
+	thread busy for 0.8 s, longer than one readiness check. The page reacts 40 ms after the iframe's load: settle still sees it."""
 	pay = site.replace('127.0.0.1', 'localhost') + path
-	await cell(repl, f"new_tab('{site}/next'); s = bu.state()")
+	await cell(repl, f"new_tab('{site}/next'); cdp('Page.bringToFront'); s = bu.state()")  # a hidden tab's timers run late
 	out, err = await cell(
 		repl,
 		f"import time; pay = '{pay}'"
 		+ """
-js("const f = document.createElement('iframe'); f.src = '" + pay + "'; document.body.append(f)")
+js("const f = document.createElement('iframe'); f.src = '" + pay + "'; f.onload = () => setTimeout(() => document.title = 'Paid', 40); document.body.append(f)")
 began = time.monotonic()
 r = bu._bu.settle(cap_ms=3000)
-took, returned = time.monotonic() - began, time.time() * 1000
+took, returned, title = time.monotonic() - began, time.time() * 1000, r['probe']['title']
 frame = next(t for t in cdp('Target.getTargets')['targetInfos'] if (t['type'], t['url']) == ('iframe', pay))
 child = cdp('Target.attachToTarget', targetId=frame['targetId'], flatten=True)['sessionId']
 loaded = '''new Promise(done => { const check = () => {
   const at = performance.getEntriesByType('navigation')[0].domComplete;  // 0 until it is complete
   at ? done(performance.timeOrigin + at) : setTimeout(check, 10) }; check() })'''
 loaded = cdp('Runtime.evaluate', child, expression=loaded, awaitPromise=True, returnByValue=True)['result']['value']
-print(r['why'], took, returned - loaded)""",
+print(r['why'], took, returned - loaded, title)""",
 	)
 	assert err is None, err
-	why, took, since_loaded = out.split()
-	assert why == 'quiet' and float(took) < 1.4, out
+	why, took, since_loaded, title = out.split('\n')[0].split()
+	assert (why, title) == ('quiet', 'Paid') and float(took) < 1.4, out
 	assert float(since_loaded) > -50, out  # 50 ms for the difference between the two clocks
 
 
