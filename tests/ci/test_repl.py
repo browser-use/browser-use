@@ -951,3 +951,16 @@ async def test_images_providers_take_are_sent_as_is_and_conversions_fit_the_limi
 	logo = Image.open(io.BytesIO(sent[3]))
 	assert logo.size == (2048, 68) and logo.getpixel((1000, 50)) == (255, 255, 255)
 	assert logo.convert('L').crop((0, 0, 60, 30)).getextrema()[0] < 100  # the black text stays
+
+
+@pytest.mark.parametrize(
+	'encoded',
+	[
+		"Ab%2F%20%40!~*'()",
+		"Ab%2f%20%40!~*'()",
+		'Ab%2f%20%40%21~%2a%27%28%29',
+		'Ab%2f+%40%21~%2a%27%28%29',
+	],
+)
+def test_redact_url_component_and_lowercase_escapes(encoded):
+	assert redact(f'next={encoded}', {'pw': "Ab/ @!~*'()"}) == 'next=<secret:pw>'
