@@ -1249,6 +1249,28 @@ async def test_browser_exec_output_is_capped_like_agent_cells():
 	full.unlink()
 
 
+@pytest.mark.parametrize('failed', [False, True])
+async def test_browser_exec_keeps_output_when_the_temp_file_cannot_be_created(monkeypatch, tmp_path, failed):
+	from mcp import types
+
+	from browser_use.mcp import cli_mcp
+	from browser_use.repl.session import MAX_OUTPUT_CHARS
+
+	server = cli_mcp.CLIMCPServer()
+	monkeypatch.setattr(server, '_ensure_daemon', lambda code: None)
+	monkeypatch.setattr(cli_mcp.tempfile, 'tempdir', str(tmp_path / 'missing'))
+	handler = server.server._request_handlers['tools/call'].handler
+	code = f"print('x' * {MAX_OUTPUT_CHARS + 1})"
+	if failed:
+		code += '\nraise ValueError("cell failed")'
+	result = await handler(None, types.CallToolRequestParams(name='browser_exec', arguments={'code': code}))
+
+	assert result.is_error is failed
+	assert isinstance(result.content[0], types.TextContent)
+	assert result.content[0].text == 'x' * MAX_OUTPUT_CHARS + '\n[Truncated. Could not save full output.]'
+	assert not server._running
+
+
 def test_browser_exec_error_shows_the_cells_frames_not_browser_harness_internals(monkeypatch):
 	"""e2e 1.0.1: js("nope(") printed four browser-harness frames (js -> _js_evaluate -> _runtime_evaluate ->
 	_runtime_value) between the cell's line and the error, which says it all."""
