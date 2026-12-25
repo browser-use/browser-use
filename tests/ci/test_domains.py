@@ -166,11 +166,15 @@ def test_the_bare_host_lookup_agrees_with_pattern_matches():
 			'[2001:db8::1]', '.dot.com', 'com.', '.']  # fmt: skip
 	other = ['*.example.com', 'https://example.com', 'localhost:8080', 'ftp://*']
 	hosts = ['example.com', 'example.org', 'mail.example.net', 'a.co.uk', 'localhost', 'port.com', 'xn--fa-hia.de', '127.0.0.1',
+			 'example%2ecom', 'example。com.', 'example.com@evil.org', 'evil.org@example.com', 'example.com%2eevil.org',
 			 '[::1]', '[2001:db8::1]', 'dot.com', '.dot.com', 'com', 'net', 'notexample.com', 'a.' * 130 + 'example.com', 'example.com.evil.io', '.', 'x..']  # fmt: skip
 	hosts += [f'{sub}.{h}' for sub in ('www', 'a.b') for h in hosts if '[' not in h]
 	urls = [f'{scheme}://{h}{port}/' for scheme in ('http', 'https', 'ftp') for h in hosts for port in ('', ':8080')]
 	for patterns in [[p] for p in bare] + [bare, *([*bare, p] for p in other)]:
 		allowed, prohibited = DomainRules.of(patterns), DomainRules.of(prohibited=patterns)
+		# Exercise indexed decisions even for hosts that would short-circuit a fresh list.
+		allowed.blocked('https://absent.invalid/')
+		prohibited.blocked('https://absent.invalid/')
 		for url in urls:
 			u = parse_url(url)
 			assert u is not None, url
@@ -836,3 +840,14 @@ async def test_guard_reconnects_after_its_connection_drops(chrome, daemon, site,
 		await repl.close()
 		guard.close()
 	assert guard._ws is None and blocks == 1 and evil_hits() == []
+
+
+@pytest.mark.parametrize('option', ['allowed', 'prohibited'])
+def test_early_match_skips_long_tail(monkeypatch, option):
+	calls = []
+	real = domains.canonical_host
+	monkeypatch.setattr(domains, 'canonical_host', lambda host: calls.append(host) or real(host))
+	patterns = ['first.test', 'second.test'] + [f'site{i}.com' for i in range(1000)]
+	rules = DomainRules.of(patterns) if option == 'allowed' else DomainRules.of(prohibited=patterns)
+	assert (rules.blocked('https://www.second.test/') is None) == (option == 'allowed')
+	assert calls == ['www.second.test', 'first.test', 'second.test']

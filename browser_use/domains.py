@@ -233,6 +233,12 @@ class DomainRules:
 
 	def _matches(self, u: Url) -> bool:
 		"""any(pattern_matches(...)) over the list in force: allowed, else prohibited (with subdomains)."""
+		patterns = self.allowed or self.prohibited
+		# Keep cheap early hits cheap on a fresh large list. Once indexed, skip this scan entirely.
+		if len(patterns) > 8 and '_bare_hosts' not in self.__dict__:
+			for pattern in patterns[:8]:
+				if pattern_matches(pattern, u, subdomains=not self.allowed):
+					return True
 		hosts = self._bare_hosts
 		if hosts is None or len(u.host) > 253:  # bound suffix enumeration even for non-DNS input
 			return any(pattern_matches(p, u, subdomains=not self.allowed) for p in self.allowed or self.prohibited)
