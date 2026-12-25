@@ -195,6 +195,9 @@ RUN --mount=type=cache,target=/root/.cache,sharing=locked,id=s/2e84688f-1df5-444
         && echo -e '\n\n' \
      ) | tee -a /VERSION.txt
 
+# Editable installs and the Railway entrypoint must be readable by the runtime user.
+RUN chmod -R a+rX /app/browser_use /app/docker
+
 RUN mkdir -p "$DATA_DIR/profiles/default" \
     && chown -R $BROWSERUSE_USER:$BROWSERUSE_USER "$DATA_DIR" "$DATA_DIR"/* \
     && ( \

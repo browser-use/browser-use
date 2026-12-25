@@ -1,0 +1,58 @@
+"""Single-tenant Railway API. Only trusted operators may submit tasks."""
+
+import asyncio
+import hmac
+import os
+from tempfile import TemporaryDirectory
+
+import uvicorn
+from pydantic import BaseModel, Field, ValidationError
+from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.responses import JSONResponse
+from starlette.routing import Route
+
+from browser_use import Agent, Browser
+
+busy = asyncio.Lock()
+
+
+class Task(BaseModel):
+	task: str = Field(min_length=1, max_length=8000, pattern=r'\S')
+
+
+async def health(request: Request) -> JSONResponse:
+	return JSONResponse({'ok': True})
+
+
+async def run_task(request: Request) -> JSONResponse:
+	token = os.getenv('BROWSER_SERVICE_TOKEN')
+	if not token:
+		return JSONResponse({'error': 'Service token not configured'}, 503)
+	if not hmac.compare_digest(request.headers.get('authorization', '').encode(), f'Bearer {token}'.encode()):
+		return JSONResponse({'error': 'Unauthorized'}, 401)
+	if not os.getenv('BROWSER_USE_API_KEY'):
+		return JSONResponse({'error': 'Model key not configured'}, 503)
+	body = bytearray()
+	async for chunk in request.stream():
+		if len(body) + len(chunk) > 65536:
+			return JSONResponse({'error': 'Request too large'}, 413)
+		body.extend(chunk)
+	try:
+		task = Task.model_validate_json(body)
+	except ValidationError:
+		return JSONResponse({'error': 'Expected JSON with a nonempty task string'}, 400)
+
+	if busy.locked():
+		return JSONResponse({'error': 'Browser busy'}, 429)
+	async with busy:
+		with TemporaryDirectory() as workspace:
+			agent = Agent(task.task, browser=Browser('chromium', headless=True), workspace=workspace)
+			result = await agent.run(max_steps=20, timeout=120)
+			return JSONResponse({'status': result.status, 'result': result.final_result()})
+
+
+app = Starlette(routes=[Route('/health', health), Route('/run', run_task, methods=['POST'])])
+
+if __name__ == '__main__':
+	uvicorn.run(app, host='0.0.0.0', port=int(os.getenv('PORT', '8080')))
