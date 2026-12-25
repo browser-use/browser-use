@@ -721,8 +721,9 @@ class AxHelpers:
 			hit = self.cdp('DOM.getNodeForLocation', x=math.floor(p['x'] + 0.5), y=math.floor(p['y'] + 0.5))
 		except Exception:
 			hit = None
+		hit_id = hit.get('backendNodeId') if isinstance(hit, dict) else None
 		try:
-			tree = self.cdp('Accessibility.getPartialAXTree', backendNodeId=hit['backendNodeId']) if hit else None
+			tree = self.cdp('Accessibility.getPartialAXTree', backendNodeId=hit_id) if hit_id is not None else None
 		except Exception:
 			tree = None
 		# The node under the point and its ancestors: name the nearest one with a name or a dialog role.
@@ -748,8 +749,8 @@ class AxHelpers:
 		who = (
 			f'[{n.get("backendDOMNodeId")}] {val(n.get("role"))} "{clip(text(n), 60)}"'
 			if n
-			else f'[{hit["backendNodeId"]}]'
-			if hit
+			else f'[{hit_id}]'
+			if hit_id is not None
 			else 'another element'
 		)
 		raise RuntimeError(f'Target covered by {who}; nothing was clicked')
