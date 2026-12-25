@@ -257,6 +257,37 @@ async def test_summarizer_failure_keeps_the_history_and_is_tried_again(tmp_path,
 	) == 3
 
 
+async def test_a_summarizer_that_keeps_failing_is_not_asked_before_every_step(tmp_path):
+	"""Each failed attempt holds its step for up to 120 s; one was made before every later request of the run. A
+	context-window error during the wait still compacts at once, and a success ends the wait."""
+	from pydantic_ai.exceptions import ModelContextWindowExceededError
+
+	async def attempts(steps, overflow_at=None):
+		inner, agent_requests, _ = scripted(big=set(range(3, 100)), steps=steps)
+		asked, rejected = [], []
+
+		def fn(messages, info: AgentInfo):
+			request = len(agent_requests) + 1
+			if not info.function_tools:
+				asked.append(request)
+				if not rejected:
+					raise RuntimeError('summarizer down')
+			elif request == overflow_at and not rejected:
+				rejected.append(request)
+				raise ModelContextWindowExceededError('x', 'prompt is too long')
+			return inner(messages, info)
+
+		fn.settings = inner.settings
+		result = await go(tmp_path, fn, compact_at_tokens=4700)
+		assert result.status == 'completed' and result.output == 'done', result.error
+		return asked, agent_requests
+
+	asked, _ = await attempts(steps=52)
+	assert asked == [4, 5, 6, 8, 12, 20, 36, 52]
+	asked, agent_requests = await attempts(steps=24, overflow_at=22)  # the next try was due at 36
+	assert asked == [4, 5, 6, 8, 12, 20, 22, 23, 24, 25] and checkpoint_text(agent_requests[21])
+
+
 async def test_a_context_window_error_compacts_once_and_sends_the_request_again(tmp_path):
 	"""Browser Use Pi (agent.ts overflow recovery): a provider that rejects the request as over its context window gets
 	a forced compaction and the same request again; 1.0 ended the run with the error. A second rejection in the same

@@ -156,6 +156,8 @@ class Session:
 	covered: int = 0
 	usage_after: int = 0  # Compaction: responses before this index were measured before the checkpoint
 	overflowed_step: int | None = None  # Compaction: the request step a context-window error forced a compaction in
+	compact_failures: int = 0  # Compaction: failed attempts in a row
+	compact_after_step: int = 0  # Compaction: no attempt before this request step, except on a context-window error
 	compact_on_retry: bool = False  # consume a context-window error only once, even across 429 retries
 	sdk_attempts: int = 0  # requests made within the current SDK call
 	prior_attempts: int = 0  # repairs and transient failures before the first 429 round
@@ -1024,8 +1026,9 @@ class Compaction(AbstractCapability[Session]):
 	the last two assistant/tool groups is sent as one checkpoint message: a summary by the same model at low effort, a
 	redacted evidence archive, the user messages verbatim. Only the request is projected; the transcript stays whole
 	(usage, follow-ups). A failure keeps the full history for this request and compaction is tried again on the next
-	(bu-pi agent.ts). A provider's context-window error forces one compaction and the same request again (bu-pi
-	agent.ts overflow recovery); a second one in that step ends the run. max_chars: bu-pi maxContextChars, default 4
+	(bu-pi agent.ts); from the third failure in a row the next try waits 2, 4, 8, then 16 steps, as each one can hold a
+	step for 120 s. A provider's context-window error forces one compaction, waiting or not, and the same request again
+	(bu-pi agent.ts overflow recovery); a second one in that step ends the run. max_chars: bu-pi maxContextChars, default 4
 	characters per token of the context window (bu-pi), 240k when the window is unknown. token_threshold: bu-pi
 	compactAtTokens, which replaces both triggers. overflow_only: compact on a context-window error alone (Responses
 	models, which the server compacts; it cannot rescue a request already over the window: 400 with or without
@@ -1039,13 +1042,18 @@ class Compaction(AbstractCapability[Session]):
 		s, messages = ctx.deps, request_context.messages
 		overflowed, s.compact_on_retry = s.compact_on_retry, False
 		# Rate-limit retries reuse the projection, even when the summary itself failed.
-		if overflowed or (not s.rate_limit_attempts and not self.overflow_only and self._due(s, request_context)):
+		waiting = s.rate_limit_attempts or self.overflow_only or ctx.run_step < s.compact_after_step
+		if overflowed or (not waiting and self._due(s, request_context)):
 			started, covered, summaries, failed = now(), s.covered, len(s.summaries), False
 			before = _estimate(_projected(s, messages))
 			try:
 				await _compact(s, messages, request_context)
+				s.compact_failures = s.compact_after_step = 0
 			except Exception as e:
 				failed = True
+				s.compact_failures += 1
+				if s.compact_failures >= 3:
+					s.compact_after_step = ctx.run_step + min(2 ** (s.compact_failures - 2), 16)
 				logger.warning(
 					redact(f'Compaction failed, continuing with the full history: {type(e).__name__}: {e}', s.repl.secrets)
 				)
