@@ -15,7 +15,10 @@ WIDTH, HEIGHT = 1024, 768
 
 # Only the operator can arm a login attempt. Never inspect a challenge frame,
 # read credentials, submit OTPs, or confirm a booking or payment.
+REVIEW = r"""/confirm (?:your )?(?:booking|appointment|reservation)|payment|(?:booking|reservation|appointment) (?:summary|review|confirmation)|pay now|review (?:your )?(?:appointment|booking|reservation)/i.test(document.body?.innerText || '')"""
+
 ADVANCE = r"""(() => {
+ if (REVIEW_PAGE) return 'review';
  const visible = el => el.getClientRects().length && !el.disabled && el.getAttribute('aria-disabled') !== 'true';
  const controls = [...document.querySelectorAll('a,button,[role=button]')].filter(visible);
  const text = document.body?.innerText || '';
@@ -24,19 +27,19 @@ ADVANCE = r"""(() => {
      /one.time (password|code)|enter (the )?(otp|verification code)/i.test(text)) return 'otp';
  const login = [...document.querySelectorAll('input[type=password]')].some(visible);
  if (login && (!ALLOW_LOGIN || location.pathname !== '/auth/login')) return 'manual';
- if (!login && /confirm booking|payment|booking summary|pay now|reservation summary/i.test(text)) return 'manual';
  const label = login ? /^(sign in|log in|login)$/i : /^(book (an? )?(exam|test|assessment)|exam booking|schedule (an? )?(exam|test))$/i;
  const matches = controls.filter(el => label.test(el.innerText.trim()) &&
    (!el.href || el.origin === location.origin) && el.target !== '_blank' &&
-   (login || !el.closest('form')));
+   (login || (!el.closest('form') && (el.matches('a[href]') || el.closest('nav,[role=navigation]')))));
  if (matches.length !== 1) return 'manual';
  matches[0].click();
  return login ? 'submitted' : 'booking';
-})()"""
+})()""".replace('REVIEW_PAGE', REVIEW)
 
 
 # Match only available, explicitly named options. Never guess a slot.
 SELECT = r"""(wanted => {
+ if (REVIEW_PAGE) return 'review';
  const norm = s => s.trim().replace(/\s+/g,' ').toLowerCase();
  if (document.querySelector('input[type=password],input[autocomplete=one-time-code]')) return 'manual';
  const choices = [...document.querySelectorAll('select')].filter(el =>
@@ -50,7 +53,7 @@ SELECT = r"""(wanted => {
  el.selectedIndex = options[0].index;
  for (const name of ['input','change']) el.dispatchEvent(new Event(name,{bubbles:true}));
  return 'selected';
-})"""
+})""".replace('REVIEW_PAGE', REVIEW)
 
 
 def apply(h, event):
@@ -135,7 +138,7 @@ async def run(origin=ORIGIN):
 					until, status = 0, 'manual'
 				else:
 					next_step = h.js(ADVANCE.replace('ALLOW_LOGIN', 'false'))
-					if next_step in ('otp', 'booking'):
+					if next_step in ('otp', 'booking', 'review'):
 						until, status = 0, next_step
 			image = h.cdp('Page.captureScreenshot', format='jpeg', quality=70)['data']
 			if h.js('location.origin') != origin:

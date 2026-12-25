@@ -19,9 +19,23 @@ class Fixture(BaseHTTPRequestHandler):
 		self.end_headers()
 		self.wfile.write(b"""<style>body{margin:0;background:red}input,button{display:block;width:200px;height:50px;box-sizing:border-box}</style>
 		<input type=password><button onclick="window.verified=true">Manual step</button>
-		<button onclick="if(window.verified && document.querySelector('input').value==='fixture'){
-		document.body.innerHTML='<button onclick=&quot;document.body.style.background=String.fromCharCode(108,105,109,101)&quot;>Book exam</button><select name=examCenter><option>Choose</option><option value=1>Test Center</option></select>';
-		}">Sign in</button>""")
+		<button onclick="if(window.verified && document.querySelector('input').value==='fixture') otp()">Sign in</button>
+		<script>
+		function otp(){
+			document.body.innerHTML = '<input autocomplete="one-time-code"><button onclick="home()">Verify</button>';
+		}
+		function home(){
+			if(document.querySelector('input').value==='123456')
+				document.body.innerHTML = '<nav><button onclick="booking()">Book exam</button></nav>';
+		}
+		function booking(){
+			document.body.style.background='lime';
+			document.body.innerHTML = '<select name=examCenter onchange="review()"><option>Choose</option><option value=1>Test Center</option></select>';
+		}
+		function review(){
+			document.body.innerHTML = '<h1>Review your appointment</h1><button onclick="document.body.style.background=String.fromCharCode(114,101,100)">Book exam</button>';
+		}
+		</script>""")
 
 
 if __name__ == '__main__':
@@ -68,12 +82,22 @@ if __name__ == '__main__':
 						== 'manual'
 					)
 					assert step({'kind': 'continue'})['status'] == 'submitted'
-					frame = step()
+					assert step()['status'] == 'otp'
+					assert step({'kind': 'continue'})['status'] == 'otp'
+					step(
+						{'kind': 'click', 'x': 50, 'y': 20},
+						{'kind': 'text', 'text': '123456'},
+						{'kind': 'click', 'x': 50, 'y': 75},
+					)
+					frame = step({'kind': 'continue'})
 					assert frame['status'] == 'booking', frame['status']
 					pixel = Image.open(BytesIO(base64.b64decode(frame['image']))).getpixel((500, 500))
 					assert pixel[1] > 220, pixel
 					assert step({'kind': 'select', 'choice': 'Not available'})['status'] == 'manual'
 					assert step({'kind': 'select', 'choice': 'Test Center'})['status'] == 'selected'
-					print('Session preserved through manual input, sign-in and booking navigation')
+					final = step({'kind': 'continue'})
+					assert final['status'] == 'review', final['status']
+					assert Image.open(BytesIO(base64.b64decode(final['image']))).getpixel((500, 500))[1] > 220
+					print('Manual verification, OTP pause, booking navigation and review stop passed')
 					ws.send_json(None)
 					assert ws.receive()['type'] == 'websocket.close'
