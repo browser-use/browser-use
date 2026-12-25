@@ -278,7 +278,7 @@ async def test_a_summarizer_that_keeps_failing_is_not_asked_before_every_step(tm
 			return inner(messages, info)
 
 		fn.settings = inner.settings
-		result = await go(tmp_path, fn, compact_at_tokens=4700)
+		result = await go(tmp_path, fn, compact_at_tokens=4700, pad=0)  # the size stays at 5000 tokens: only steps count
 		assert result.status == 'completed' and result.output == 'done', result.error
 		return asked, agent_requests
 
@@ -286,6 +286,32 @@ async def test_a_summarizer_that_keeps_failing_is_not_asked_before_every_step(tm
 	assert asked == [4, 5, 6, 8, 12, 20, 36, 52]
 	asked, agent_requests = await attempts(steps=24, overflow_at=22)  # the next try was due at 36
 	assert asked == [4, 5, 6, 8, 12, 20, 22, 23, 24, 25] and checkpoint_text(agent_requests[21])
+
+
+@pytest.mark.parametrize('outage', range(1, 7))
+async def test_the_wait_ends_before_the_history_is_too_big_to_summarize(tmp_path, outage):
+	"""A provider that rejects prompt + max_tokens over the window also rejects the summary of a nearly full one, so a
+	wait counted in steps alone turned a summarizer outage the run survives into ModelContextWindowExceededError."""
+	from pydantic_ai.exceptions import ModelContextWindowExceededError
+
+	from browser_use.agent.loop import _estimate
+
+	inner, agent_requests, _ = scripted(big=set(), steps=40)
+	asked, fixed = [], 2200  # fixed: the system prompt and the tools
+
+	def fn(messages, info: AgentInfo):
+		reserved = 0 if info.function_tools else 5000
+		if _estimate(messages) + fixed + reserved > 40_000:
+			raise ModelContextWindowExceededError('x', 'prompt + max_tokens is over the context window')
+		if not info.function_tools:
+			asked.append(len(agent_requests) + 1)
+			if asked[-1] < asked[0] + outage:
+				raise RuntimeError('summarizer down')
+		return inner(messages, info)
+
+	fn.settings = inner.settings
+	result = await go(tmp_path, fn, window=40_000, pad=6000)  # 1.5k tokens a step: due from 26k
+	assert result.status == 'completed' and result.output == 'done', result.error
 
 
 async def test_a_context_window_error_compacts_once_and_sends_the_request_again(tmp_path):

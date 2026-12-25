@@ -12,6 +12,7 @@ import asyncio
 import base64
 import json
 import logging
+import math
 import random
 import re
 import time
@@ -157,7 +158,8 @@ class Session:
 	usage_after: int = 0  # Compaction: responses before this index were measured before the checkpoint
 	overflowed_step: int | None = None  # Compaction: the request step a context-window error forced a compaction in
 	compact_failures: int = 0  # Compaction: failed attempts in a row
-	compact_after_step: int = 0  # Compaction: no attempt before this request step, except on a context-window error
+	compact_after_step: int = 0  # Compaction: after repeated failures, no attempt before this request step ...
+	compact_after_tokens: float = 0  # ... or this size, whichever comes first (a context-window error compacts at once)
 	compact_on_retry: bool = False  # consume a context-window error only once, even across 429 retries
 	sdk_attempts: int = 0  # requests made within the current SDK call
 	prior_attempts: int = 0  # repairs and transient failures before the first 429 round
@@ -1027,7 +1029,8 @@ class Compaction(AbstractCapability[Session]):
 	redacted evidence archive, the user messages verbatim. Only the request is projected; the transcript stays whole
 	(usage, follow-ups). A failure keeps the full history for this request and compaction is tried again on the next
 	(bu-pi agent.ts); from the third failure in a row the next try waits 2, 4, 8, then 16 steps, as each one can hold a
-	step for 120 s. A provider's context-window error forces one compaction, waiting or not, and the same request again
+	step for 120 s, or until the request has grown by 10% or a quarter of the way to 90% of the context window: past the
+	window the summary request is rejected too. A provider's context-window error forces one compaction, waiting or not, and the same request again
 	(bu-pi agent.ts overflow recovery); a second one in that step ends the run. max_chars: bu-pi maxContextChars, default 4
 	characters per token of the context window (bu-pi), 240k when the window is unknown. token_threshold: bu-pi
 	compactAtTokens, which replaces both triggers. overflow_only: compact on a context-window error alone (Responses
@@ -1042,8 +1045,8 @@ class Compaction(AbstractCapability[Session]):
 		s, messages = ctx.deps, request_context.messages
 		overflowed, s.compact_on_retry = s.compact_on_retry, False
 		# Rate-limit retries reuse the projection, even when the summary itself failed.
-		waiting = s.rate_limit_attempts or self.overflow_only or ctx.run_step < s.compact_after_step
-		if overflowed or (not waiting and self._due(s, request_context)):
+		skip = s.rate_limit_attempts or self.overflow_only
+		if overflowed or (not skip and self._due(s, request_context, ctx.run_step)):
 			started, covered, summaries, failed = now(), s.covered, len(s.summaries), False
 			before = _estimate(_projected(s, messages))
 			try:
@@ -1054,6 +1057,8 @@ class Compaction(AbstractCapability[Session]):
 				s.compact_failures += 1
 				if s.compact_failures >= 3:
 					s.compact_after_step = ctx.run_step + min(2 ** (s.compact_failures - 2), 16)
+					tokens, window = self._size(s, request_context)[0], request_context.model.context_window
+					s.compact_after_tokens = tokens + min(tokens / 10, (0.9 * window - tokens) / 4 if window else math.inf)
 				logger.warning(
 					redact(f'Compaction failed, continuing with the full history: {type(e).__name__}: {e}', s.repl.secrets)
 				)
@@ -1063,8 +1068,8 @@ class Compaction(AbstractCapability[Session]):
 		request_context.messages = _projected(s, messages)
 		return request_context
 
-	def _due(self, s: Session, request_context: ModelRequestContext) -> bool:
-		messages, window = request_context.messages, request_context.model.context_window
+	def _size(self, s: Session, request_context: ModelRequestContext) -> tuple[int, int]:
+		"""Tokens of the projected request, and the characters of its system prompt."""
 		params = request_context.model_request_parameters
 		system = sum(len(p.content) for p in params.instruction_parts or [])
 		tools = len(
@@ -1075,7 +1080,13 @@ class Compaction(AbstractCapability[Session]):
 				]
 			)
 		)
-		tokens = _tokens(s, messages, system + tools)
+		return _tokens(s, request_context.messages, system + tools), system
+
+	def _due(self, s: Session, request_context: ModelRequestContext, step: int) -> bool:
+		messages, window = request_context.messages, request_context.model.context_window
+		tokens, system = self._size(s, request_context)
+		if step < s.compact_after_step and tokens < s.compact_after_tokens:
+			return False
 		if self.token_threshold is not None:
 			return tokens >= self.token_threshold
 		max_chars = self.max_chars or (window * 4 if window else 240_000)
