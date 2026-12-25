@@ -666,7 +666,8 @@ async def test_the_final_page_waits_for_bu_to_accept_a_dialog(daemon, tmp_path):
 		assert dialog and dialog['frameId'] in r['output']  # open, in the agent's tab
 		assert (await repl.screenshot(10) or b'').startswith(b'\xff\xd8')  # a JPEG
 	finally:
-		await repl.call('exec', 'cdp("Target.closeTarget", targetId=a)', 60)
+		# no dialog left for the next test
+		await repl.call('exec', 'cdp("Target.closeTarget", targetId=a); time.sleep(0.5)', 60)
 		await repl.close()
 
 
