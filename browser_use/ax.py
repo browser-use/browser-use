@@ -303,9 +303,10 @@ class AxHelpers:
 				raise
 
 		self.cdp, self.log, self._ipc, self._on_event = pi_cdp, log, helpers._send, on_event
-		self.inflight: dict[str, dict[str, float]] = {}
+		self.inflight: dict[str, dict[str, tuple[float, str | None]]] = {}  # session -> request id -> (start, frame id)
 		self._worker_scripts: OrderedDict[tuple[str, str], None] = OrderedDict()
 		self.last_net: dict[str, float] = {}
+		self._iframes: dict[str, tuple[str | None, float]] = {}  # loading cross-site iframe's session -> (tab session, start)
 		# The net error of each session's last failed document load (a 401 Basic Auth challenge, DNS, TLS): Chrome then
 		# shows chrome-error://chromewebdata/, often with an empty accessibility tree that says nothing about why.
 		self.nav_errors: dict[str, str] = {}
@@ -357,8 +358,19 @@ class AxHelpers:
 			except Exception:
 				pass
 			return
+		if method == 'Target.attachedToTarget':
+			# A cross-site iframe (or Chrome's PDF viewer) moved to its own process: its document request started on the
+			# tab's session but finishes on the iframe's target, whose id is the frame id. settle() asks that target instead.
+			info = params.get('targetInfo') or {}
+			requests = self.inflight.get(session or '', {}) if info.get('type') == 'iframe' else {}
+			for request_id, (sent, frame) in list(requests.items()):
+				if frame == info.get('targetId'):
+					del requests[request_id]
+					self._iframes[params['sessionId']] = (session, sent)
+			return
 		if method == 'Target.detachedFromTarget':
 			gone = params.get('sessionId')
+			self._iframes.pop(gone, None)
 			for key in list(self._worker_scripts):
 				if key[0] == gone:
 					del self._worker_scripts[key]
@@ -388,7 +400,7 @@ class AxHelpers:
 					self._worker_scripts.popitem(last=False)
 				return
 			if kind not in ('WebSocket', 'EventSource', 'Media', 'Ping', 'Manifest'):
-				m[request_id] = now()
+				m[request_id] = (now(), params.get('frameId'))
 		elif method in ('Network.loadingFinished', 'Network.loadingFailed'):
 			if key in self._worker_scripts:
 				del self._worker_scripts[key]
@@ -444,6 +456,31 @@ class AxHelpers:
 	def _probe(self) -> dict:
 		return self._evaluate(PROBE_JS)
 
+	def _iframe_loading(self, child: str, deadline: float) -> bool:
+		"""Whether a cross-site iframe still loads. Asked until its document request is 1.5 s old, never past deadline."""
+		tab, sent = self._iframes.get(child, (None, 0.0))
+		left = min(sent + 1500, deadline) - now()
+		if left > 0:
+			js = "location.href !== 'about:blank' && document.readyState === 'complete'"
+			try:
+				r = self.cdp(
+					'Runtime.evaluate',
+					session_id=child,
+					expression=js,
+					returnByValue=True,
+					_response_timeout=min(500, left) / 1000,
+				)
+				if not (r.get('result') or {}).get('value'):
+					return True
+				if tab:  # like a finished request: the page often reacts to the iframe's load, so quiet_ms starts here
+					self.last_net[tab] = now()
+			except TimeoutError:  # its load keeps the main thread busy
+				return True
+			except Exception:  # the iframe is gone or shows a dialog
+				pass
+		self._iframes.pop(child, None)
+		return False
+
 	def settle(self, cap_ms: float = 800, quiet_ms: float = 80, since: float = 0) -> dict:
 		"""Event-based wait, never a fixed sleep: document parsed, no fresh in-flight requests
 		(older than 1.5 s are treated as long-poll/analytics), and no DOM mutation for quiet_ms. Bounded by cap_ms."""
@@ -458,7 +495,7 @@ class AxHelpers:
 			if not session:
 				return 0
 			with self._lock:
-				return sum(now() - t < 1500 for t in self.inflight.get(session, {}).values())
+				return sum(now() - t < 1500 for t, _ in self.inflight.get(session, {}).values())
 
 		def net_busy() -> bool:
 			nonlocal pending
@@ -467,6 +504,9 @@ class AxHelpers:
 			except Exception:
 				pass
 			pending = inflight()
+			loading = [] if pending else [child for child, (tab, _) in list(self._iframes.items()) if tab == session]
+			if loading:  # asked in parallel: on a remote browser every call costs a round trip
+				pending = sum(self._pool.map(lambda child: self._iframe_loading(child, start + limit), loading))
 			return pending > 0 or ((now() - self.last_net.get(session, 0)) if session else quiet) < quiet
 
 		while now() - start < limit:

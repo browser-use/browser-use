@@ -27,6 +27,8 @@ PAGES = {
 <button disabled>Unavailable</button>
 <div style="opacity:0">Secret success</div>
 <a href="/next">Next page</a>""",
+	'/pay': '<title>Pay</title><p>Card form</p><script src="/slow"></script>',
+	'/pay-busy': '<title>Pay</title><script>const t = Date.now(); while (Date.now() - t < 800);</script><p>Card form</p>',
 	'/next': '<title>Next</title><p>Second page</p>',
 	'/locked': """<title>Locked</title><select id=a disabled><option>A<option>B</select>
 <fieldset disabled><input id=b type=date></fieldset><div inert><select id=c><option>A<option>B</select></div>
@@ -398,6 +400,35 @@ async def test_state_keeps_non_breaking_spaces(repl, site):
 	assert '\nA B\n' in out and re.search(r'\] link\n', out), ascii(out)
 
 
+@pytest.mark.parametrize('path', ['/pay', '/pay-busy'])
+async def test_settle_waits_for_a_cross_site_iframe_only_until_it_loads(repl, site, path):
+	"""The iframe's document request starts on the tab's session and finishes on the iframe's own target, so settle waited
+	until the request was 1.5 s old. It must still wait for the iframe's 0.5 s script, or for a script that keeps its main
+	thread busy for 0.8 s, longer than one readiness check. The page reacts 40 ms after the iframe's load: settle still sees it."""
+	pay = site.replace('127.0.0.1', 'localhost') + path
+	await cell(repl, f"new_tab('{site}/next'); cdp('Page.bringToFront'); s = bu.state()")  # a hidden tab's timers run late
+	out, err = await cell(
+		repl,
+		f"import time; pay = '{pay}'"
+		+ """
+js("const f = document.createElement('iframe'); f.src = '" + pay + "'; f.onload = () => setTimeout(() => document.title = 'Paid', 40); document.body.append(f)")
+began = time.monotonic()
+r = bu._bu.settle(cap_ms=3000)
+took, returned, title = time.monotonic() - began, time.time() * 1000, r['probe']['title']
+frame = next(t for t in cdp('Target.getTargets')['targetInfos'] if (t['type'], t['url']) == ('iframe', pay))
+child = cdp('Target.attachToTarget', targetId=frame['targetId'], flatten=True)['sessionId']
+loaded = '''new Promise(done => { const check = () => {
+  const at = performance.getEntriesByType('navigation')[0].domComplete;  // 0 until it is complete
+  at ? done(performance.timeOrigin + at) : setTimeout(check, 10) }; check() })'''
+loaded = cdp('Runtime.evaluate', child, expression=loaded, awaitPromise=True, returnByValue=True)['result']['value']
+print(r['why'], took, returned - loaded, title)""",
+	)
+	assert err is None, err
+	why, took, since_loaded, title = out.split('\n')[0].split()
+	assert (why, title) == ('quiet', 'Paid') and float(took) < 1.4, out
+	assert float(since_loaded) > -50, out  # 50 ms for the difference between the two clocks
+
+
 async def test_settle_waits_for_requests(repl, site):
 	await cell(repl, f"new_tab('{site}/act'); s = bu.state()" + IDOF)
 	out, err = await cell(repl, "t = time.time(); r = bu.click(idof('Fetch')); print(round(time.time() - t, 1))")
@@ -510,6 +541,7 @@ def network_tracker():
 
 	bu = object.__new__(AxHelpers)
 	bu.inflight = {}
+	bu._iframes = {}
 	bu.last_net = {}
 	bu.nav_errors = {}
 	bu._worker_scripts = OrderedDict()
@@ -555,3 +587,16 @@ def test_worker_tracking_is_bounded_when_completions_go_elsewhere(network_tracke
 	assert 'tab' in bu.last_net  # evicted IDs conservatively restart the quiet window
 	bu._observe('Target.detachedFromTarget', {'sessionId': 'tab'}, None)
 	assert not bu._worker_scripts
+
+
+def test_a_cross_site_iframe_request_moves_to_its_own_target(network_tracker):
+	bu = network_tracker
+	for request, frame in [('doc', 'ad'), ('fetch', 'main')]:
+		bu._observe('Network.requestWillBeSent', {'type': 'Document', 'requestId': request, 'frameId': frame}, 'tab')
+	worker = {'type': 'worker', 'targetId': 'ad'}
+	bu._observe('Target.attachedToTarget', {'sessionId': 'w', 'targetInfo': worker}, 'tab')
+	assert set(bu.inflight['tab']) == {'doc', 'fetch'} and not bu._iframes
+	bu._observe('Target.attachedToTarget', {'sessionId': 'child', 'targetInfo': {**worker, 'type': 'iframe'}}, 'tab')
+	assert set(bu.inflight['tab']) == {'fetch'} and bu._iframes['child'][0] == 'tab'
+	bu._observe('Target.detachedFromTarget', {'sessionId': 'child'}, 'tab')
+	assert not bu._iframes
