@@ -9,6 +9,7 @@ Patterns follow 0.x (browser_use/browser/watchdogs/security_watchdog.py, _is_url
                           prohibited_domains on every port
   'https://*.example.com', 'http*://example.com/*', 'brave://*'   globs on scheme, host and path
   'localhost:8080'        a host with a port (new in 1.0; 0.x never matched it)
+  'example.com/docs'      any of the host patterns above with a path prefix; 'example.com/' is 'example.com'
 about:blank, the new tab page, data: and blob: are always allowed. A URL without a host (javascript:) or any file: URL
 (file://localhost/... included) is not.
 When allowed_domains is set, prohibited_domains is ignored, as in 0.x. block_ip_addresses blocks IP-literal hosts first.
@@ -137,6 +138,11 @@ def _host_matches(host: str, pattern: str) -> bool:
 	return fnmatchcase(host, _glob(pattern)) if '*' in pattern else host == canonical_host(pattern)
 
 
+def _path_matches(path: str, pattern: str) -> bool:
+	"""pattern: what follows the first '/' of a pattern, a prefix or, with a '*', a glob."""
+	return fnmatchcase(path, f'/{pattern}') if '*' in pattern else path.startswith(f'/{pattern}')
+
+
 def pattern_matches(pattern: str, u: Url, subdomains: bool = False) -> bool:
 	"""0.x _is_url_match, with the parsed URL instead of string prefixes: 'https://example.com' no longer matches
 	https://example.com.evil.com or https://example.com@evil.com. subdomains (prohibited_domains): a bare host pattern
@@ -156,10 +162,12 @@ def pattern_matches(pattern: str, u: Url, subdomains: bool = False) -> bool:
 		# 'http://evil' let http://evil:8080 through.
 		elif not subdomains and u.port and u.port != DEFAULT_PORT.get(u.scheme):
 			return False
-		if not slash:
-			return True
-		return fnmatchcase(u.path, f'/{p_path}') if '*' in p_path else u.path.startswith(f'/{p_path}')
+		return not slash or _path_matches(u.path, p_path)
 	if u.scheme not in WEB:  # 0.x: a pattern without a scheme never matches chrome://, file:, ...
+		return False
+	# The '/' stayed in the host, which then matched nothing: prohibited_domains=['evil.com/'] blocked no page.
+	p, slash, p_path = p.partition('/')
+	if slash and not _path_matches(u.path, p_path):
 		return False
 	p_host, p_port = _split_port(p)
 	if p_port and (u.port or DEFAULT_PORT[u.scheme]) != p_port:

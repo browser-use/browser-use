@@ -30,6 +30,20 @@ def test_a_prohibited_scheme_pattern_without_a_port_blocks_every_port():
 	assert DomainRules.of(allowed=['http://ok.test']).blocked('http://ok.test:8080/')  # allowed: still the exact port
 
 
+def test_a_host_pattern_takes_a_path_prefix():
+	"""prohibited_domains=['evil.test/'], as copied from the address bar, blocked no page."""
+	rules = DomainRules.of(prohibited=['evil.test/', '*.bad.test/', 'localhost:8080/', 'site.test/admin', 'glob.test/*/edit'])
+	for url in ('https://evil.test', 'http://evil.test:8080/x', 'https://en.evil.test/x', 'https://a.bad.test/x'):
+		assert rules.blocked(url)
+	assert rules.blocked('http://localhost:8080/x') and not rules.blocked('http://localhost:9090/x')
+	assert rules.blocked('https://site.test/admin/users') and not rules.blocked('https://site.test/docs')
+	assert rules.blocked('https://glob.test/1/edit') and not rules.blocked('https://glob.test/1/view')
+	allowed = DomainRules.of(allowed=['ok.test/', 'docs.test/public'])
+	assert not allowed.blocked('https://ok.test/x') and not allowed.blocked('https://www.ok.test/')
+	assert not allowed.blocked('https://docs.test/public/a') and allowed.blocked('https://docs.test/private')
+	assert allowed.blocked('https://evil.test/ok.test/')
+
+
 def test_the_0x_allowed_domains_env_var_raises_instead_of_being_ignored(monkeypatch):
 	"""M21: BROWSER_USE_ALLOWED_DOMAINS was silently ignored: the browser went anywhere."""
 	monkeypatch.setenv('BROWSER_USE_ALLOWED_DOMAINS', 'example.com')
