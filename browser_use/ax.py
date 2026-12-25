@@ -472,7 +472,9 @@ class AxHelpers:
 				)
 				if not (r.get('result') or {}).get('value'):
 					return True
-			except Exception:  # the iframe is gone, hangs or shows a dialog
+			except TimeoutError:  # its load keeps the main thread busy
+				return True
+			except Exception:  # the iframe is gone or shows a dialog
 				pass
 		self._iframes.pop(child, None)
 		return False

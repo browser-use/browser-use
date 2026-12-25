@@ -28,6 +28,7 @@ PAGES = {
 <div style="opacity:0">Secret success</div>
 <a href="/next">Next page</a>""",
 	'/pay': '<title>Pay</title><p>Card form</p><script src="/slow"></script>',
+	'/pay-busy': '<title>Pay</title><script>const t = Date.now(); while (Date.now() - t < 800);</script><p>Card form</p>',
 	'/next': '<title>Next</title><p>Second page</p>',
 	'/locked': """<title>Locked</title><select id=a disabled><option>A<option>B</select>
 <fieldset disabled><input id=b type=date></fieldset><div inert><select id=c><option>A<option>B</select></div>
@@ -408,10 +409,12 @@ async def test_settle_waits_for_requests(repl, site):
 	assert 0.5 <= float(out.split('\n')[1]) <= 1.5
 
 
-async def test_settle_waits_for_a_cross_site_iframe_only_until_it_loads(repl, site):
+@pytest.mark.parametrize('path, loads', [('/pay', 0.5), ('/pay-busy', 0.8)])
+async def test_settle_waits_for_a_cross_site_iframe_only_until_it_loads(repl, site, path, loads):
 	"""The iframe's document request starts on the tab's session and finishes on the iframe's own target, so settle waited
-	until the request was 1.5 s old. It must still wait for the iframe's 0.5 s script."""
-	pay = site.replace('127.0.0.1', 'localhost') + '/pay'
+	until the request was 1.5 s old. It must still wait for the iframe's 0.5 s script, or for a script that keeps its main
+	thread busy for 0.8 s, longer than one readiness check."""
+	pay = site.replace('127.0.0.1', 'localhost') + path
 	await cell(repl, f"new_tab('{site}/next'); s = bu.state()")
 	out, err = await cell(
 		repl,
@@ -424,7 +427,7 @@ print(r['why'], any(t['type'] == 'iframe' for t in cdp('Target.getTargets')['tar
 	assert err is None, err
 	why, cross_process, took = out.split()
 	assert (why, cross_process) == ('quiet', 'True'), out
-	assert 0.45 < float(took) < 1.3, out
+	assert loads - 0.05 < float(took) < 1.4, out
 
 
 async def test_dialogs_are_accepted_and_reported(repl, site):
