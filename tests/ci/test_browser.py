@@ -862,6 +862,21 @@ async def test_failed_download_is_retried_after_the_stop(cloud, monkeypatch, tmp
 	assert len(attempts) == 2
 
 
+async def test_short_cloud_download_without_content_length_is_retried(cloud, monkeypatch, tmp_path):
+	"""A clean EOF can leave a short copy. Use the size in the cloud listing so stop() retries it."""
+	import io
+
+	with_downloads(monkeypatch, [{'path': 'report.csv', 'size': 6, 'url': 'https://files.test/r'}])
+	copies = iter([b'a,b', b'a,b,c\n'])
+	monkeypatch.setattr(browser_mod.urllib.request, 'urlopen', lambda *a, **k: io.BytesIO(next(copies)))
+	browser = Browser()
+	await browser.start()
+	files = await browser.stop(downloads_dir=tmp_path)
+	assert files == [tmp_path / 'report.csv']
+	assert files[0].read_bytes() == b'a,b,c\n'
+	assert list(tmp_path.iterdir()) == files
+
+
 async def test_stop_waits_for_a_running_download_and_its_cloud_listing(cloud, monkeypatch, tmp_path):
 	"""C14: a 100 MB download still running when the run ended was lost: stop() never waited for it (cloud: never
 	listed; local: a .crdownload), and the cloud lists a finished download about a second after it completes."""
