@@ -1,6 +1,7 @@
 """Page.captureScreenshot with the hidden-tab fallback, for the agent's REPL worker and for the CLI and --cli-mcp."""
 
 import functools
+import threading
 from collections.abc import Callable
 
 CDP_TIMEOUT_S = 20.0  # bu-pi cdp timeout; 30s/60s waits made each stall cost more (v1b: 114 Hard timeouts)
@@ -41,7 +42,8 @@ def install() -> None:
 	Chromium stalled 10 s or timed out at 60 s (win-cli-5). Every other method waits CDP_TIMEOUT_S unless the caller
 	passes _response_timeout, as the agent's cdp() does: browser-harness's 5 s failed 5-8% of MCP devices on a click or
 	a navigation (_IPCResponseTimeout). A JS dialog freezes the page: while the daemon saw one open, a page call gets
-	DIALOG_PROBE_S, and a call that times out with one open says so, as the agent's cdp() does. Idempotent."""
+	DIALOG_PROBE_S, and a call that times out with one open says so, as the agent's cdp() does. A call that opens
+	one itself says so as soon as it opens (raced()). Idempotent."""
 	from browser_harness import admin, helpers
 
 	raw_cdp = helpers.cdp
@@ -55,7 +57,7 @@ def install() -> None:
 	def cdp(method, session_id=None, **params):
 		if method == 'Page.captureScreenshot':
 			return capture(raw_cdp, helpers.current_tab, session_id, activate=on_cloud, **params)
-		from browser_use.repl.worker import DIALOG_PROBE_S, FROZEN_BY_DIALOG
+		from browser_use.repl.worker import DIALOG_POLL_S, DIALOG_PROBE_S, FROZEN_BY_DIALOG, HELD_BY_DIALOG
 
 		def pending_dialog() -> dict | None:
 			if session_id is not None or not (method in FROZEN_BY_DIALOG or method.startswith('Input.')):
@@ -65,9 +67,33 @@ def install() -> None:
 			except Exception:  # an older daemon, or none
 				return None
 
+		def raced() -> dict:
+			"""As the worker's raced(): a click on a confirm button, or a navigation a beforeunload prompt holds, only returns
+			once the dialog it opened is handled. It stays queued: handling the dialog completes it."""
+			nonlocal dialog
+			done, box = threading.Event(), {}
+
+			def call() -> None:
+				try:
+					box['result'] = raw_cdp(method, None, _response_timeout=timeout, **params)
+				except BaseException as e:  # - handed to the caller below
+					box['error'] = e
+				finally:
+					done.set()
+
+			threading.Thread(target=call, daemon=True, name='browser-use-cdp').start()
+			while not done.wait(DIALOG_POLL_S):
+				if (dialog := pending_dialog()) and not done.is_set():
+					raise TimeoutError  # named below
+			if 'error' in box:
+				raise box['error']
+			return box['result']
+
 		dialog = pending_dialog()
 		timeout = params.pop('_response_timeout', CDP_TIMEOUT_S)
 		try:
+			if not dialog and session_id is None and (method in HELD_BY_DIALOG or method.startswith('Input.')):
+				return raced()
 			return raw_cdp(method, session_id, _response_timeout=min(timeout, DIALOG_PROBE_S) if dialog else timeout, **params)
 		except TimeoutError:
 			if not (dialog := dialog or pending_dialog()):

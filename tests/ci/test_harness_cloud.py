@@ -1008,6 +1008,38 @@ def test_cli_and_mcp_cdp_calls_on_a_page_a_dialog_froze_say_so(monkeypatch, open
 		helpers.cdp('Runtime.evaluate', expression='1')
 
 
+def test_a_cli_or_mcp_call_that_opens_a_dialog_names_it_at_once(monkeypatch):
+	"""A click on a confirm button only returns once the dialog is handled: the CLI and --cli-mcp waited the full 20 s
+	before naming it. The click stays queued with the caller's timeout, and handling the dialog completes it."""
+	import threading
+
+	from browser_harness import helpers
+
+	from browser_use.repl import capture
+
+	handled, clicked, pending, timeouts = threading.Event(), threading.Event(), [], []
+
+	def raw(method, session_id=None, **params):
+		if method == 'Page.handleJavaScriptDialog':
+			handled.set()
+			return {}
+		timeouts.append(params['_response_timeout'])
+		pending.append({'type': 'confirm', 'message': 'Delete?'})
+		if not handled.wait(10):
+			raise TimeoutError
+		clicked.set()
+		return {}
+
+	monkeypatch.setattr(helpers, 'cdp', raw)
+	monkeypatch.setattr(helpers, '_send', lambda req: {'dialog': pending[-1] if pending else None})
+	capture.install()
+	with pytest.raises(RuntimeError, match=r"A JavaScript confirm is open \('Delete\?'\).*Page.handleJavaScriptDialog"):
+		helpers.cdp('Input.dispatchMouseEvent', type='mouseReleased', x=1, y=1, _response_timeout=7)
+	assert timeouts == [7] and not clicked.is_set()  # named while the click was still held
+	helpers.cdp('Page.handleJavaScriptDialog', accept=True)
+	assert clicked.wait(10)
+
+
 @pytest.mark.parametrize('browser', ['brave', 'none', 'snap'])
 async def test_a_desktop_keeps_any_browser_it_can_set_up_and_never_installs_chromium(browser, tmp_path, monkeypatch):
 	"""1.0.1 review: on a desktop whose browser find_binary does not know (Brave, Arc, Dia, a Flatpak Chrome) --cli-mcp
