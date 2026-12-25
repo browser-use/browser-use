@@ -11,6 +11,9 @@ so it ran to its 10 s cap on any page with a Web Worker or an out-of-process (cr
   cannot. The tab's session reports the same moment as Page.frameDetached with reason 'swap' (the frame moved to
   another process): its requests are dropped, and new ones of that frame are not waited for until Page.frameAttached
   says it is back in process, when the tab reports its requests again.
+
+An EventSource (server-sent events) also ran it to the cap, on this tab: its request only finishes when the stream closes.
+#982 does not cover this, so browser-harness needs the same rule before this module goes.
 """
 
 import time
@@ -21,7 +24,8 @@ def wait_for_network_idle(timeout=10.0, idle_ms=500):
 
 	Useful after form submits, SPA route transitions, and any action that triggers XHR/fetch without a visible DOM
 	change. Returns True if idle window reached, False on timeout. Workers' scripts and out-of-process iframes'
-	documents, which finish on their own targets, are not waited for."""
+	documents, which finish on their own targets, are not waited for. An EventSource is waited for until it connects;
+	its messages then count as activity."""
 	from browser_harness import helpers
 
 	deadline = time.time() + timeout
@@ -43,6 +47,8 @@ def wait_for_network_idle(timeout=10.0, idle_ms=500):
 				inflight.pop(params.get('requestId'), None)
 				last_activity = time.time()
 			elif method.startswith('Network.'):
+				if method == 'Network.responseReceived' and params.get('type') == 'EventSource':
+					inflight.pop(params.get('requestId'), None)  # connected: never finishes while it is open
 				last_activity = time.time()
 			elif method == 'Page.frameDetached' and params.get('reason') == 'swap':
 				remote.add(params.get('frameId'))

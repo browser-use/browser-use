@@ -962,6 +962,42 @@ async def test_network_idle_ignores_workers_and_cross_site_iframes_but_waits_for
 		server.shutdown()
 
 
+@pytest.mark.parametrize('mode', ['default', 'ultrafast'])
+async def test_network_idle_does_not_wait_for_a_connected_event_source_to_close(daemon, tmp_path, mode):
+	"""An EventSource never finishes: wait_for_network_idle() ran to its cap on any page that opens one."""
+	import threading
+	from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+	release = threading.Event()
+
+	class Handler(BaseHTTPRequestHandler):
+		def do_GET(self):
+			stream = self.path == '/events'
+			self.send_response(200)
+			self.send_header('Content-Type', 'text/event-stream' if stream else 'text/html')
+			self.end_headers()
+			self.wfile.write(b'data: 1\n\n' if stream else b"<script>new EventSource('/events')</script>")
+			self.wfile.flush()
+			if stream:
+				release.wait(60)
+
+		def log_message(self, *args):
+			pass
+
+	server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+	threading.Thread(target=server.serve_forever, daemon=True).start()
+	repl = Repl(tmp_path, daemon, mode=mode)
+	try:
+		code = f"new_tab('http://127.0.0.1:{server.server_port}/'); wait_for_load(); print(wait_for_network_idle(timeout=20))"
+		r = await repl.call('exec', code, 60)
+		assert r['error'] is None and r['output'].split()[-1] == 'True', r
+		await repl.call('exec', 'close_tab()', 30)
+	finally:
+		release.set()
+		await repl.close()
+		server.shutdown()
+
+
 async def test_domain_scoped_secret_checks_the_frame_that_receives_it(daemon, tmp_path):
 	"""Roast r4-3: type_secret checked the top page's URL, but the text goes to the focused frame: an allowed page with a
 	focused attacker iframe (cross-site: its own process; or same-site, other port) received the credential."""
