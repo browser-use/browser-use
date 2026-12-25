@@ -409,8 +409,8 @@ async def test_settle_waits_for_requests(repl, site):
 	assert 0.5 <= float(out.split('\n')[1]) <= 1.5
 
 
-@pytest.mark.parametrize('path, loads', [('/pay', 0.5), ('/pay-busy', 0.8)])
-async def test_settle_waits_for_a_cross_site_iframe_only_until_it_loads(repl, site, path, loads):
+@pytest.mark.parametrize('path', ['/pay', '/pay-busy'])
+async def test_settle_waits_for_a_cross_site_iframe_only_until_it_loads(repl, site, path):
 	"""The iframe's document request starts on the tab's session and finishes on the iframe's own target, so settle waited
 	until the request was 1.5 s old. It must still wait for the iframe's 0.5 s script, or for a script that keeps its main
 	thread busy for 0.8 s, longer than one readiness check."""
@@ -418,16 +418,24 @@ async def test_settle_waits_for_a_cross_site_iframe_only_until_it_loads(repl, si
 	await cell(repl, f"new_tab('{site}/next'); s = bu.state()")
 	out, err = await cell(
 		repl,
-		f"""import time
-js("const f = document.createElement('iframe'); f.src = '{pay}'; document.body.append(f)")
+		f"import time; pay = '{pay}'"
+		+ """
+js("const f = document.createElement('iframe'); f.src = '" + pay + "'; document.body.append(f)")
 began = time.monotonic()
 r = bu._bu.settle(cap_ms=3000)
-print(r['why'], any(t['type'] == 'iframe' for t in cdp('Target.getTargets')['targetInfos']), time.monotonic() - began)""",
+took, returned = time.monotonic() - began, time.time() * 1000
+frame = next(t for t in cdp('Target.getTargets')['targetInfos'] if (t['type'], t['url']) == ('iframe', pay))
+child = cdp('Target.attachToTarget', targetId=frame['targetId'], flatten=True)['sessionId']
+loaded = '''new Promise(done => { const check = () => {
+  const at = performance.getEntriesByType('navigation')[0].domComplete;  // 0 until it is complete
+  at ? done(performance.timeOrigin + at) : setTimeout(check, 10) }; check() })'''
+loaded = cdp('Runtime.evaluate', child, expression=loaded, awaitPromise=True, returnByValue=True)['result']['value']
+print(r['why'], took, returned - loaded)""",
 	)
 	assert err is None, err
-	why, cross_process, took = out.split()
-	assert (why, cross_process) == ('quiet', 'True'), out
-	assert loads - 0.05 < float(took) < 1.4, out
+	why, took, since_loaded = out.split()
+	assert why == 'quiet' and float(took) < 1.4, out
+	assert float(since_loaded) > -50, out  # 50 ms for the difference between the two clocks
 
 
 async def test_dialogs_are_accepted_and_reported(repl, site):
