@@ -116,7 +116,7 @@ RUN echo "[*] Setting up $BROWSERUSE_USER user uid=${DEFAULT_PUID}..." \
     # https://docs.linuxserver.io/general/understanding-puid-and-pgid
 
 # Install base apt dependencies (adding backports to access more recent apt updates)
-RUN --mount=type=cache,target=/var/cache/apt,sharing=locked,id=apt-$TARGETARCH$TARGETVARIANT \
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked,id=s/2e84688f-1df5-4449-b781-ace9c250016c-/var/cache/apt \
     echo "[+] Installing APT base system dependencies for $TARGETPLATFORM..." \
 #     && echo 'deb https://deb.debian.org/debian bookworm-backports main contrib non-free' > /etc/apt/sources.list.d/backports.list \
     && mkdir -p /etc/apt/keyrings \
@@ -146,7 +146,7 @@ COPY --from=ghcr.io/astral-sh/uv:0.12.9@sha256:8b940d3a9d65bed080436972241af2e21
 WORKDIR /app
 COPY pyproject.toml uv.lock* /app/
 
-RUN --mount=type=cache,target=/root/.cache,sharing=locked,id=cache-$TARGETARCH$TARGETVARIANT \
+RUN --mount=type=cache,target=/root/.cache,sharing=locked,id=s/2e84688f-1df5-4449-b781-ace9c250016c-/root/.cache \
     echo "[+] Setting up venv using uv in $VENV_DIR..." \
     && ( \
      which uv && uv --version \
@@ -156,7 +156,7 @@ RUN --mount=type=cache,target=/root/.cache,sharing=locked,id=cache-$TARGETARCH$T
     ) | tee -a /VERSION.txt
 
 # Install Chromium browser directly from system packages
-RUN --mount=type=cache,target=/var/cache/apt,sharing=locked,id=apt-$TARGETARCH$TARGETVARIANT \
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked,id=s/2e84688f-1df5-4449-b781-ace9c250016c-/var/cache/apt \
     echo "[+] Installing chromium browser from system packages..." \
     && apt-get update -qq \
     && apt-get install -y --no-install-recommends \
@@ -176,7 +176,7 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked,id=apt-$TARGETARCH$T
         && echo -e '\n\n' \
     ) | tee -a /VERSION.txt
 
-RUN --mount=type=cache,target=/root/.cache,sharing=locked,id=cache-$TARGETARCH$TARGETVARIANT \
+RUN --mount=type=cache,target=/root/.cache,sharing=locked,id=s/2e84688f-1df5-4449-b781-ace9c250016c-/root/.cache \
      echo "[+] Installing browser-use pip sub-dependencies..." \
      && ( \
         uv sync --all-extras --no-dev --no-install-project \
@@ -187,7 +187,7 @@ RUN --mount=type=cache,target=/root/.cache,sharing=locked,id=cache-$TARGETARCH$T
 COPY . /app
 
 # Install the browser-use package and all of its optional dependencies
-RUN --mount=type=cache,target=/root/.cache,sharing=locked,id=cache-$TARGETARCH$TARGETVARIANT \
+RUN --mount=type=cache,target=/root/.cache,sharing=locked,id=s/2e84688f-1df5-4449-b781-ace9c250016c-/root/.cache \
      echo "[+] Installing browser-use pip library from source..." \
      && ( \
         uv sync --all-extras --locked --no-dev \
@@ -205,7 +205,6 @@ RUN mkdir -p "$DATA_DIR/profiles/default" \
 
 
 USER "$BROWSERUSE_USER"
-VOLUME "$DATA_DIR"
 EXPOSE 9242
 EXPOSE 9222
 
