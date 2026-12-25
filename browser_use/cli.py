@@ -1364,7 +1364,9 @@ def main() -> int | None:
 			_capture_via_harness(command=command, start_time=start_time, result=1, error_message=str(exc))
 		raise
 	finally:
-		sys.stderr = stderr_tail._wrapped
+		# an MCP server that leaves with code running put its own stream there, to keep that code's prints off stderr
+		if sys.stderr is stderr_tail or not getattr(sys.stderr, 'leaving', False):
+			sys.stderr = stderr_tail._wrapped
 
 	if not _delegated_to_harness:
 		_capture_via_harness(
