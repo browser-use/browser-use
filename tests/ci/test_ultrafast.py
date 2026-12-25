@@ -27,6 +27,7 @@ PAGES = {
 <button disabled>Unavailable</button>
 <div style="opacity:0">Secret success</div>
 <a href="/next">Next page</a>""",
+	'/pay': '<title>Pay</title><p>Card form</p><script src="/slow"></script>',
 	'/next': '<title>Next</title><p>Second page</p>',
 	'/locked': """<title>Locked</title><select id=a disabled><option>A<option>B</select>
 <fieldset disabled><input id=b type=date></fieldset><div inert><select id=c><option>A<option>B</select></div>
@@ -407,6 +408,25 @@ async def test_settle_waits_for_requests(repl, site):
 	assert 0.5 <= float(out.split('\n')[1]) <= 1.5
 
 
+async def test_settle_waits_for_a_cross_site_iframe_only_until_it_loads(repl, site):
+	"""The iframe's document request starts on the tab's session and finishes on the iframe's own target, so settle waited
+	until the request was 1.5 s old. It must still wait for the iframe's 0.5 s script."""
+	pay = site.replace('127.0.0.1', 'localhost') + '/pay'
+	await cell(repl, f"new_tab('{site}/next'); s = bu.state()")
+	out, err = await cell(
+		repl,
+		f"""import time
+js("const f = document.createElement('iframe'); f.src = '{pay}'; document.body.append(f)")
+began = time.monotonic()
+r = bu._bu.settle(cap_ms=3000)
+print(r['why'], any(t['type'] == 'iframe' for t in cdp('Target.getTargets')['targetInfos']), time.monotonic() - began)""",
+	)
+	assert err is None, err
+	why, cross_process, took = out.split()
+	assert (why, cross_process) == ('quiet', 'True'), out
+	assert 0.45 < float(took) < 1.3, out
+
+
 async def test_dialogs_are_accepted_and_reported(repl, site):
 	await cell(repl, f"new_tab('{site}/act'); s = bu.state()" + IDOF)
 	out, err = await cell(repl, "bu.click(idof('Alert'))")
@@ -510,6 +530,7 @@ def network_tracker():
 
 	bu = object.__new__(AxHelpers)
 	bu.inflight = {}
+	bu._iframes = {}
 	bu.last_net = {}
 	bu.nav_errors = {}
 	bu._worker_scripts = OrderedDict()
@@ -555,3 +576,16 @@ def test_worker_tracking_is_bounded_when_completions_go_elsewhere(network_tracke
 	assert 'tab' in bu.last_net  # evicted IDs conservatively restart the quiet window
 	bu._observe('Target.detachedFromTarget', {'sessionId': 'tab'}, None)
 	assert not bu._worker_scripts
+
+
+def test_a_cross_site_iframe_request_moves_to_its_own_target(network_tracker):
+	bu = network_tracker
+	for request, frame in [('doc', 'ad'), ('fetch', 'main')]:
+		bu._observe('Network.requestWillBeSent', {'type': 'Document', 'requestId': request, 'frameId': frame}, 'tab')
+	worker = {'type': 'worker', 'targetId': 'ad'}
+	bu._observe('Target.attachedToTarget', {'sessionId': 'w', 'targetInfo': worker}, 'tab')
+	assert set(bu.inflight['tab']) == {'doc', 'fetch'} and not bu._iframes
+	bu._observe('Target.attachedToTarget', {'sessionId': 'child', 'targetInfo': {**worker, 'type': 'iframe'}}, 'tab')
+	assert set(bu.inflight['tab']) == {'fetch'} and bu._iframes['child'][0] == 'tab'
+	bu._observe('Target.detachedFromTarget', {'sessionId': 'child'}, 'tab')
+	assert not bu._iframes
