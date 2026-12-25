@@ -54,6 +54,28 @@ def fold(s: str) -> str:
 	return re.sub(r'[\s﻿]+', ' ', s).lower()
 
 
+def _visible_matcher(visible: str | None) -> Callable[[str], bool]:
+	"""AX nodes usually follow page order. Try nearby text first, keeping exact substring semantics on a miss."""
+	cursor = 0
+
+	def matches(text: str) -> bool:
+		nonlocal cursor
+		if visible is None:
+			return True
+		pos = visible.find(text, cursor, cursor + len(text) + 256)
+		if pos < 0:
+			# A reversed run, a duplicate, or an overlapping match.
+			pos = visible.rfind(text, max(0, cursor - len(text) - 256), cursor)
+		if pos < 0:
+			pos = visible.find(text)
+		if pos < 0:
+			return False
+		cursor = pos + len(text)
+		return True
+
+	return matches
+
+
 def clip(s: str, n: int) -> str:
 	return f'{s[:n]}…' if len(s) > n else s
 
@@ -507,6 +529,7 @@ class AxHelpers:
 			files = files_job.result() if files_job else []
 		except Exception:
 			files = []
+		is_visible = _visible_matcher(visible)
 		previous = self.last
 		self.last = {}
 		lines: list[str] = []
@@ -534,7 +557,7 @@ class AxHelpers:
 					return
 				if role == 'StaticText':
 					t = fold(name)
-					if t and t not in inside and (visible is None or t in visible):
+					if t and t not in inside and is_visible(t):
 						text.append(name)
 					return
 				if role == 'heading' and name:
