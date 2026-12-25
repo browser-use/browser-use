@@ -1345,11 +1345,13 @@ def _mcp_server_left_mid_call(tmp_path, code: str, setup: str = '') -> float:
 		{'jsonrpc': '2.0', 'method': 'notifications/initialized'},
 		{'jsonrpc': '2.0', 'id': 2, 'method': 'tools/call', 'params': {'name': 'browser_exec', 'arguments': {'code': code}}},
 	]
-	main = f'import asyncio\nfrom browser_use.mcp import cli_mcp\n{setup}\nasyncio.run(cli_mcp.main())'
+	main = f'import sys\nfrom browser_use import cli\nfrom browser_use.mcp import cli_mcp\n{setup}\nsys.argv[1:] = ["--cli-mcp"]\ncli.main()'
+	output = (tmp_path / 'output').open('w')
 	server = subprocess.Popen(
 		[sys.executable, '-c', main],
 		stdin=subprocess.PIPE,
-		stdout=subprocess.DEVNULL,
+		stdout=output,
+		stderr=output,
 		env={**os.environ, 'HOME': str(tmp_path)},
 		cwd=tmp_path,
 	)
@@ -1368,12 +1370,26 @@ def _mcp_server_left_mid_call(tmp_path, code: str, setup: str = '') -> float:
 	finally:
 		server.kill()
 		server.wait(10)
+		output.close()
 
 
 def test_mcp_server_exits_when_its_client_disconnects_mid_call(tmp_path):
 	"""The server outlived its client until the code ended, up to 50 s: exit joined the thread that waited for the code."""
 	code = "if False: start_remote_daemon()\nimport time\nopen('ran', 'w').close()\ntime.sleep(20)"
 	assert _mcp_server_left_mid_call(tmp_path, code) < 10
+
+
+@pytest.mark.parametrize(
+	'code',
+	[
+		"while True: print('x' * 200)",
+		"import sys, threading\ndef f():\n\twhile True: print('x' * 200, file=sys.stderr)\nthreading.Thread(target=f, daemon=True).start()\nthreading.Event().wait()",
+	],
+	ids=['cell', 'thread'],
+)
+def test_mcp_server_exits_cleanly_when_the_code_left_running_prints(tmp_path, code):
+	"""Python aborted (SIGABRT, exit code -6) when such a print held the real stdout or stderr as it shut down."""
+	_mcp_server_left_mid_call(tmp_path, f"if False: start_remote_daemon()\nopen('ran', 'w').close()\n{code}")
 
 
 def test_mcp_server_finishes_a_cloud_start_before_it_exits(tmp_path):

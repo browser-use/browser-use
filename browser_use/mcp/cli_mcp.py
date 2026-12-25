@@ -349,13 +349,20 @@ def _cloud_hint() -> str:
 class _CellStream:
 	"""Stands in for sys.stdout/sys.stderr: a cell's thread prints into its own buffer, any other thread into stream
 	(while serving: stderr). So prints from threads a cell starts are not in its result (the browser_exec description
-	says so): per-thread capture is what lets a hung cell's prints never land in the next call's result."""
+	says so): per-thread capture is what lets a hung cell's prints never land in the next call's result.
+	Once the server leaves with a cell running, only the main thread still reaches stream: Python aborts (SIGABRT) if a
+	thread is writing to the real stdout or stderr when it shuts down."""
+
+	leaving = False
 
 	def __init__(self, stream: Any):
 		self.stream = stream
 
 	def __getattr__(self, name: str) -> Any:
-		return getattr(getattr(_cell, 'buffer', None) or self.stream, name)
+		buffer = getattr(_cell, 'buffer', None)
+		if buffer is None and _CellStream.leaving and threading.current_thread() is not threading.main_thread():
+			buffer = StringIO()  # dropped
+		return getattr(buffer or self.stream, name)
 
 
 @contextmanager
@@ -1152,7 +1159,11 @@ class CLIMCPServer:
 					self.server.create_initialization_options(),
 				)
 			finally:
-				sys.stdout = stdout
+				if all(c.done.is_set() for c in self._running):
+					sys.stdout = stdout
+				else:  # that code runs until this process ends: its prints must not reach the real stdout
+					_CellStream.leaving = True
+					sys.setswitchinterval(1e-5)  # code that keeps the CPU busy held each step of the exit up 5 ms: seconds in all
 				self._finish_starts()
 				# Windows: the client closed the session; stop the cloud browser before exiting, not only from the reaper (the
 				# client kills the server's Job Object right after it exits, and with it a reaper WMI could not start).
