@@ -149,6 +149,12 @@ def static_instructions(agent):
 	return [i.instruction for i in agent._instructions if isinstance(i.instruction, str)]
 
 
+def test_ultrafast_click_refusals():
+	[prompt] = static_instructions(build_agent(mode='ultrafast'))
+	assert 'Never retry a covered or disabled target raw' in prompt
+	assert 'If a helper fails once, do it raw.' not in prompt
+
+
 def test_default_prompt_unchanged():
 	"""Default mode is the evaluated path: its system prompt must stay byte-identical (sha256 from 0.2.0, plus the
 	finish success line that made success required, minus the finish-whole-job and verify-answer paragraphs bu-pi lacks,
