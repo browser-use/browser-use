@@ -13,7 +13,7 @@ so it ran to its 10 s cap on any page with a Web Worker or an out-of-process (cr
   says it is back in process, when the tab reports its requests again.
 
 An EventSource (server-sent events) also ran it to the cap, on this tab: its request only finishes when the stream closes.
-One the page opened while loading is mostly a live feed that never closes, so STREAM_IDLE_MS without events is enough. One
+One that the page opened while loading is mostly a live feed that never closes: STREAM_IDLE_MS without events is enough. One
 opened after the load event, for example by a click, can carry the answer to that click: it is waited for like a fetch.
 #982 does not cover this, so browser-harness needs the same rule before this module goes.
 """
