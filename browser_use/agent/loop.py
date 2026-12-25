@@ -1242,6 +1242,8 @@ async def _compact(s: Session, messages: list[ModelMessage], request_context: Mo
 		model_settings=cast(Any, settings),
 	)
 	s.summaries.append(response)
+	if response.finish_reason == 'length':
+		raise ValueError('the summary reached the output limit')
 	if not response.text or not response.text.strip():
 		raise ValueError('the summary is empty')
 	path = s.repl.workspace / '.browser-use' / 'context' / f'{uuid.uuid4()}.json'
