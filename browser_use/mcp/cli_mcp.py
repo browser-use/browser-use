@@ -33,8 +33,11 @@ import browser_use
 from browser_use import Browser, harness_cloud
 from browser_use.auth import (
 	browser_use_api_key,
+	can_open_browser,
 	harden_login_callback,
+	login_method,
 	login_outcome,
+	mark_device_login,
 	record_auth_event,
 	set_aside_corrupt_store,
 )
@@ -59,8 +62,13 @@ _NAMESPACE_IMPORTS = (
 
 _INTERNAL = tuple(os.path.dirname(m.__file__ or '') + os.sep for m in (browser_harness, browser_use))
 
-LOGIN_HINT = 'Not signed in to Browser Use Cloud. Call the browser_login tool (it opens the browser to approve), then retry.'
-LOGIN_WAIT_SECONDS = 45.0
+LOGIN_HINT = (
+	'Not signed in to Browser Use Cloud. Call the browser_login tool (it gives a link for the user to approve), then retry.'
+)
+# A browser_login call that finds a login pending waits this long for it. Under 30 s: some MCP clients cancel a call at
+# 30 s (browser_login ends in CancelledError at 30 s for them), and the 45 s it was hid the link from those agents.
+LOGIN_WAIT_SECONDS = 25.0
+SIGN_IN_WAYS = ['browser', 'device']  # browser_login's method
 LOGIN_NEXT = 'Start a cloud browser with start_remote_daemon() in browser_exec.'
 OLD_TOOLS = {  # the 0.x browser-use --mcp server's tools (it ran the removed engine); browser_screenshot is kept
 	'browser_navigate', 'browser_click', 'browser_type', 'browser_get_state', 'browser_extract_content',
@@ -419,36 +427,95 @@ def _open_url(url: str) -> bool:
 
 
 class _Login:
-	"""One browser OAuth login (browser-harness's flow and key store), finishing in a thread across tool calls. Sends
-	library_auth login_started, then login_succeeded or login_failed (entry mcp)."""
+	"""One Browser Use Cloud login, finishing in a thread across tool calls (browser-harness's flows and key store).
+	method 'browser': OAuth with a callback to this machine's 127.0.0.1, which only a browser on this machine can reach.
+	'device': a link and a code the user approves in a browser on any device (SSH, a headless box, a remote dev box).
+	Sends library_auth login_started, then login_succeeded, login_failed or login_cancelled (entry mcp)."""
 
-	def __init__(self):
+	def __init__(self, method: str):
 		from browser_harness import auth
 
 		os.environ.setdefault('BH_DEVICE_NAME', 'browser-use-mcp')
-		harden_login_callback()
-		set_aside_corrupt_store()  # a corrupt key store would make saving the new key fail after the user approved
-		record_auth_event('login_started', method='browser', entry='mcp')
-		try:
-			self.start = auth.start_browser_auth(open_url=False)
-		except Exception as e:
-			record_auth_event('login_failed', method='browser', entry='mcp', outcome=login_outcome(e))
-			raise
-		self.opened = _open_url(self.start.auth_url)
+		self.method = method
+		self.cancelled = False
 		self.error: str | None = None
+		self.outcome: str | None = None
+		if method == 'browser':
+			harden_login_callback()
+		set_aside_corrupt_store()  # a corrupt key store would make saving the new key fail after the user approved
+		record_auth_event('login_started', method=method, entry='mcp')
+		try:
+			if method == 'device':
+				self.start: Any = auth.start_device_auth(open_url=False)
+			else:
+				self.start = auth.start_browser_auth(open_url=False)
+		except Exception as e:
+			record_auth_event('login_failed', method=method, entry='mcp', outcome=login_outcome(e))
+			raise
+		# Only where a browser shows up for the user: on Linux without a display xdg-open "succeeded" (the process
+		# started) and the reply said "in the browser tab that just opened" while nothing opened.
+		self.opened = can_open_browser() and _open_url(self.url)
 		self.thread = threading.Thread(target=self._finish, daemon=True, name='browser-use-login')
 		self.thread.start()
+
+	@property
+	def url(self) -> str:
+		return self.start.open_uri if self.method == 'device' else self.start.auth_url
+
+	def instructions(self) -> str:
+		"""What the agent must show the user: the link (and the code). Never the device_code or the key."""
+		if self.method == 'device':
+			return (
+				f'Show the user this link and code, and ask them to approve Browser Use access in a browser on any device '
+				f'(phone or laptop): {self.url}  code: {self.start.user_code}'
+			)
+		where = 'A browser tab opened on this machine; if' if self.opened else 'If'
+		return (
+			f'{where} the user does not see it, show them this link to approve Browser Use access: {self.url}\n'
+			'It must be opened on this same machine. If their browser is on another machine (SSH, a remote dev box) or '
+			"approving does not finish, call browser_login with method='device' for a link and code that work anywhere."
+		)
+
+	def cancel(self) -> None:
+		"""Stop waiting (a newer login replaced it): the browser callback closes at once, a device login stops polling
+		within one poll interval. Reports login_cancelled."""
+		self.cancelled = True
+		if self.method == 'browser':
+			self.start.callback.error = 'cancelled'
+			self.start.callback.complete = True
+
+	def _complete_device(self) -> None:
+		"""auth.complete_device_auth in slices of about one poll, so a cancelled login stops polling instead of polling
+		until its code expires."""
+		from browser_harness import auth
+
+		deadline = time.monotonic() + (self.start.expires_in or auth.AUTH_TIMEOUT_SECONDS)
+		while not self.cancelled:
+			try:
+				auth.complete_device_auth(self.start, timeout=max(1, min(self.start.interval + 1, deadline - time.monotonic())))
+				return
+			except auth.AuthError as e:
+				if 'timed out waiting for device auth' not in str(e) or time.monotonic() >= deadline:
+					raise
+		raise auth.AuthError('auth failed: cancelled')
 
 	def _finish(self) -> None:
 		from browser_harness import auth
 
 		try:
-			auth.complete_browser_auth(self.start)
+			if self.method == 'device':
+				self._complete_device()
+				mark_device_login()
+			else:
+				auth.complete_browser_auth(self.start)
 		except Exception as e:  # AuthError: denied, timed out, exchange failed
-			self.error = str(e)
-			record_auth_event('login_failed', method='browser', entry='mcp', outcome=login_outcome(e))
+			self.error, self.outcome = str(e) or type(e).__name__, login_outcome(e)  # an AuthError() says nothing
+			if self.cancelled:
+				record_auth_event('login_cancelled', method=self.method, entry='mcp', outcome='cancelled')
+			else:
+				record_auth_event('login_failed', method=self.method, entry='mcp', outcome=self.outcome)
 		else:
-			record_auth_event('login_succeeded', method='browser', entry='mcp')
+			record_auth_event('login_succeeded', method=self.method, entry='mcp')
 
 
 def _refusing(fn: Any, rules: DomainRules) -> Any:
@@ -588,13 +655,23 @@ class CLIMCPServer:
 			types.Tool(
 				name='browser_login',
 				description=(
-					"Sign in to Browser Use Cloud for cloud browsers (start_remote_daemon). Opens the user's browser "
-					'to approve; the key is stored for browser-use and this server, never shown. '
-					'Returns once signed in, or with the URL to approve: call it again to finish.'
+					'Sign in to Browser Use Cloud for cloud browsers (start_remote_daemon). Replies at once with a link '
+					'(and, over SSH or on a machine without a display, a code) that you must show the user to approve. '
+					'The login keeps waiting in this server: call it again to check whether it finished. The key is '
+					'stored for browser-use and this server, never shown.'
 				),
 				input_schema={
 					'type': 'object',
 					'properties': {
+						'method': {
+							'type': 'string',
+							'enum': list(SIGN_IN_WAYS),
+							'description': (
+								'device: a link and code to approve in a browser on any device (use it when the user is on '
+								'another machine than this server, or the browser approval did not finish). browser: '
+								'approve in a browser on this machine. Default: device over SSH or without a display.'
+							),
+						},
 						'force': {
 							'type': 'boolean',
 							'description': 'Sign in again even if a key is stored (the stored key was rejected)',
@@ -649,8 +726,16 @@ class CLIMCPServer:
 				content: list[types.ContentBlock] = [types.ImageContent(type='image', data=png, mime_type='image/png')]
 				return types.CallToolResult(content=content)
 			if name == 'browser_login':
-				text, call['login_state'] = await asyncio.to_thread(self._sign_in, bool(arguments.get('force', False)))
-				failed = call['login_state'] in ('failed', 'start_failed')  # ok=True always made a failed login invisible
+				method = arguments.get('method')
+				if method is not None and method not in SIGN_IN_WAYS:
+					return types.CallToolResult(
+						content=[types.TextContent(type='text', text="Error: 'method' must be 'browser' or 'device'")],
+						is_error=True,
+					)
+				force = bool(arguments.get('force', False))
+				text, call['login_state'] = await asyncio.to_thread(self._sign_in, force, method)
+				# ok=True always made a failed login invisible; force with BROWSER_USE_API_KEY set refused to sign in (#6405)
+				failed = call['login_state'] in ('failed', 'start_failed') or (force and call['login_state'] == 'env')
 				return types.CallToolResult(content=[types.TextContent(type='text', text=text)], is_error=failed)
 			if name == 'browser_feedback':
 				text, failed = feedback.mcp_call(arguments)
@@ -683,7 +768,7 @@ class CLIMCPServer:
 
 			if not telemetry().enabled:
 				return
-			if not errors and result is not None and result.is_error and name == 'browser_login':
+			if not errors and result is not None and result.is_error and name == 'browser_login' and login_state:
 				errors = [('login_failed', '')]  # login_state is the reason: the text quotes the auth server's own
 			elif not errors and result is not None and result.is_error:  # no exception: rejected arguments, an unknown tool
 				text = next((c.text for c in result.content if isinstance(c, types.TextContent)), '') if name in TOOLS else ''
@@ -1040,15 +1125,22 @@ class CLIMCPServer:
 			text += f'. No local Chrome to use? {hint[0].upper()}{hint[1:]}'
 		return f'Error: {text}'
 
-	def _sign_in(self, force: bool, wait: float = LOGIN_WAIT_SECONDS) -> tuple[str, str]:
-		"""Start (or keep waiting on) one browser login: (the text, how it stands). The key never appears in the text.
-		The state is mcp_server_event login_state; failed and start_failed are error results."""
+	def _sign_in(self, force: bool, method: str | None = None, wait: float = LOGIN_WAIT_SECONDS) -> tuple[str, str]:
+		"""Start one login, or report the pending one: (the text, how it stands). A new login replies at once with the link
+		(and code) the agent must show the user; a call that finds it pending waits up to `wait` seconds for it. The
+		login itself keeps waiting in this server across calls (browser: 600 s, device: until its code expires).
+		method: 'browser' | 'device' | None (the CLI's rule, auth.login_method: device over SSH or without a display).
+		The state is mcp_server_event login_state: started | waiting | signed_in | already | env | failed | start_failed;
+		failed and start_failed are error results. The key and the device_code never appear in the text."""
 		from browser_harness import auth
 
 		with self._login_lock:
 			login = self._login
 			if login is not None and not login.thread.is_alive():  # finished since the last call: report it once
 				self._login = login = None if login.error is None else login
+			if login is not None and method and method != login.method and login.thread.is_alive():
+				login.cancel()  # the agent asked for the other way (the browser was on another machine): replace it
+				self._login = login = None
 			if login is None:
 				try:
 					status = auth.auth_status()
@@ -1064,22 +1156,43 @@ class CLIMCPServer:
 				if status.get('status') == 'authenticated' and not force:
 					return f'Signed in to Browser Use Cloud (key from {status.get("path")}). {LOGIN_NEXT}', 'already'
 				try:
-					login = self._login = _Login()
+					login = self._login = _Login(method or login_method())
 				except Exception as e:  # network error, auth server refused the request
-					return f'Could not start Browser Use Cloud login: {e}', 'start_failed'
+					return (
+						f'Could not start Browser Use Cloud login: {str(e) or type(e).__name__}. Call browser_login to try again.',
+						'start_failed',
+					)
+				started = True
+			else:
+				started = False
+		if started:  # reply now: the user can only approve once the agent has shown them the link
+			login.thread.join(min(wait, 1.0))  # a login the auth server ends at once (a refused client) reports below
+			if login.thread.is_alive():
+				return (
+					f'{login.instructions()}\n'
+					'This server keeps waiting for the approval across tool calls: after showing the link, call '
+					f'browser_login again to check (it waits up to {int(LOGIN_WAIT_SECONDS)} s, then says still waiting, '
+					'signed in or failed). Do not start another login.'
+				), 'started'
 		login.thread.join(wait)
 		if login.thread.is_alive():
-			how = 'in the browser tab that just opened' if login.opened else 'by opening this URL in a browser'
 			return (
-				f'Waiting for the user to approve Browser Use {how}: {login.start.auth_url}\n'
-				'Call browser_login again after approving. No browser on this machine? Run `browser-use login --device-code` '
-				'in a terminal instead.'
+				f'Still waiting for the user to approve. {login.instructions()}\n'
+				'Call browser_login again to keep waiting; it reuses this login.'
 			), 'waiting'
 		with self._login_lock:
 			if self._login is login:
 				self._login = None
 		if login.error:
-			return f'Browser Use Cloud login failed: {login.error}. Call browser_login to try again.', 'failed'
+			hint = 'Call browser_login to start a new login.'
+			if login.method == 'browser' and login.outcome == 'callback_timeout':
+				hint = (
+					"The approval never reached this machine: if the user's browser is on another machine, call "
+					"browser_login with method='device'; else call browser_login to start a new login."
+				)
+			elif login.outcome == 'device_timeout':
+				hint = 'The code expired before it was approved. Call browser_login for a new link and code.'
+			return f'Browser Use Cloud login failed: {login.error}. {hint}', 'failed'
 		return f'Signed in to Browser Use Cloud. {LOGIN_NEXT}', 'signed_in'
 
 	def _screenshot(self, full: bool, max_dim: int | None) -> str:
