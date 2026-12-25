@@ -1063,8 +1063,9 @@ def test_a_dialog_in_another_tab_does_not_fail_a_cli_or_mcp_call(monkeypatch, fr
 			if len(asked) > 3:  # the call outlived two looks at the dialog
 				release.set()
 			return {'dialog': {'type': 'alert', 'message': 'bg', 'frameId': frame} if sent.is_set() else None}
-		if req['meta'] == 'current_tab':
-			return {'targetId': 'this tab', 'url': '', 'title': ''}
+		if req['meta'] == 'connection_status':
+			return {'target_id': 'this tab', 'session_id': 'S'}
+		assert req['meta'] == 'tabs'
 		return {'tabs': [{'targetId': t, 'owner': 'you'} for t in ('this tab', 'other tab')]}
 
 	monkeypatch.setattr(helpers, 'cdp', raw)
@@ -1078,6 +1079,39 @@ def test_a_dialog_in_another_tab_does_not_fail_a_cli_or_mcp_call(monkeypatch, fr
 				helpers.cdp('Input.dispatchMouseEvent', type='mouseReleased', x=1, y=1)
 	finally:
 		release.set()
+
+
+def test_a_dialog_in_another_tab_leaves_the_crash_notice_to_the_next_cli_call(daemon):
+	"""Review: the daemon says tab-crashed (or tab-closed) once, and the check for a dialog in another tab took it: the
+	next js() did not say why the page was gone, or ran on a new blank tab."""
+	code = """
+import threading, time
+from browser_use.repl import capture
+capture.install()
+from browser_harness.helpers import *
+from browser_harness.helpers import _send
+other = new_tab("data:text/html,other")
+wait_for_load()
+session = _send({'meta': 'connection_status'})['session_id']
+new_tab("data:text/html,this")
+wait_for_load()
+def crash_then_alert():
+	time.sleep(0.5)
+	try: cdp('Page.crash', _response_timeout=1)
+	except Exception: pass
+	cdp('Runtime.evaluate', session_id=session, expression="setTimeout(() => alert('other'))")
+threading.Thread(target=crash_then_alert).start()
+try: cdp('Runtime.evaluate', expression='new Promise(() => {})', awaitPromise=True, _response_timeout=4)
+except Exception as e: print('CALL', e)
+try: print('NEXT', js('1'))
+except Exception as e: print('NEXT', e)
+switch_tab(other)
+cdp('Page.handleJavaScriptDialog', accept=True)
+"""
+	env = {k: v for k, v in os.environ.items() if not k.startswith('BU_')} | daemon
+	r = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, timeout=90, env=env)
+	assert "CALL A JavaScript alert is open ('other')" in r.stdout, (r.stdout, r.stderr)  # it was open during the call
+	assert 'NEXT tab-crashed: ' in r.stdout, (r.stdout, r.stderr)
 
 
 @pytest.mark.parametrize('browser', ['brave', 'none', 'snap'])

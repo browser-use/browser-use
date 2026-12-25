@@ -69,10 +69,11 @@ def install() -> None:
 
 		def in_another_tab(dialog: dict) -> bool:
 			"""A dialog in another tab does not hold this call. A page's top frame has its tab's targetId; any other frame
-			(an iframe) may be in this tab."""
+			(an iframe) may be in this tab. Not current_tab(): the daemon says tab-closed or tab-crashed once, and it would
+			take that from the agent's next call."""
 			try:
-				frame = dialog['frameId']
-				return frame != helpers.current_tab()['targetId'] and any(t['targetId'] == frame for t in helpers.list_tabs())
+				frame, tab = dialog['frameId'], helpers._send({'meta': 'connection_status'})['target_id']
+				return frame != tab and any(t['targetId'] == frame for t in helpers.list_tabs())
 			except Exception:  # no frameId, or no answer
 				return False
 
