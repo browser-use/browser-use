@@ -167,6 +167,12 @@ def test_default_prompt_unchanged():
 	assert build_agent(mode='ultrafast').model_settings == build_agent().model_settings
 
 
+def test_ultrafast_prompt_raw_fallback_excludes_covered_and_disabled():
+	"""bu.click refuses covered/disabled targets on purpose; the raw fallback must not undo that refusal."""
+	assert 'If a helper fails once, do it raw, unless it reports the target covered or disabled' in AX_PROMPT
+	assert 'deal with the overlay or the unmet requirement first, never force it raw' in AX_PROMPT
+
+
 async def test_default_worker_has_no_bu(daemon, tmp_path, monkeypatch):
 	monkeypatch.setenv('BU_MODE', 'ultrafast')  # a leftover shell variable must not switch the mode
 	r = Repl(tmp_path, daemon)
