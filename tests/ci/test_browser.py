@@ -1607,3 +1607,40 @@ async def test_a_cdp_url_nothing_answers_on_names_the_cdp_url(url, tmp_path):
 	assert result.status == 'error', result
 	assert 'cdp_url' in (result.error or '') and f'127.0.0.1:{port}' in result.error, result.error
 	assert 'start_remote_daemon' not in result.error and 's3cret' not in result.error, result.error
+
+
+async def test_cloud_downloads_url_encode_pagination_cursor(cloud, monkeypatch, tmp_path):
+	"""Opaque base64-style cursors carry +, /, = or &; interpolating them raw split or altered the query parameter."""
+	import io
+
+	cursor = 'a+b/c=d&extra=1#frag'
+	asked = []
+	real = browser_mod._cloud
+
+	def fake(path, method='GET', body=None):
+		if 'downloads' not in path:
+			return real(path, method, body)
+		asked.append(path)
+		if 'cursor=' not in path:
+			return {
+				'files': [{'path': '/dl/a.pdf', 'url': 'https://files.test/a', 'size': 1}],
+				'hasMore': True,
+				'nextCursor': cursor,
+			}
+		return {'files': [{'path': '/dl/b.pdf', 'url': 'https://files.test/b', 'size': 1}], 'hasMore': False}
+
+	monkeypatch.setattr(browser_mod, '_cloud', fake)
+	monkeypatch.setattr(browser_mod.urllib.request, 'urlopen', lambda url, timeout=None, context=None: io.BytesIO(b'x'))
+	browser = Browser()
+	await browser.start()
+	listed = await browser.list_downloads()
+	downloaded = await browser.download_files(tmp_path / 'downloads')
+	await browser.stop()
+	assert [f['name'] for f in listed] == ['a.pdf', 'b.pdf']
+	assert [p.name for p in downloaded] == ['a.pdf', 'b.pdf']
+	assert asked == [
+		'/browsers/b1/downloads?limit=100',
+		'/browsers/b1/downloads?limit=100&cursor=a%2Bb%2Fc%3Dd%26extra%3D1%23frag',
+		'/browsers/b1/downloads?includeUrls=true&limit=100',
+		'/browsers/b1/downloads?includeUrls=true&limit=100&cursor=a%2Bb%2Fc%3Dd%26extra%3D1%23frag',
+	]
