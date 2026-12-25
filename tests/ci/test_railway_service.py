@@ -26,3 +26,19 @@ def test_railway_service(monkeypatch):
 	response = client.post('/run', json={'task': 'Say hello'})
 	assert response.json() == {'status': 'completed', 'result': 'hello'}
 	assert agent.call_args.args == ('Say hello',)
+
+
+def test_private_preview(monkeypatch):
+	client = TestClient(service.app)
+	monkeypatch.setenv('QIWA_PREVIEW_TOKEN', 'preview-test')
+	assert client.post('/qiwa/login').status_code == 401
+	client.headers['Authorization'] = 'Bearer preview-test'
+	assert client.post('/qiwa/other').status_code == 400
+	assert client.post('/run').status_code in (401, 503)
+	process = Mock(returncode=0)
+	process.communicate = AsyncMock(return_value=(b'{"status":"verification"}', None))
+	spawn = AsyncMock(return_value=process)
+	monkeypatch.setattr(service.asyncio, 'create_subprocess_exec', spawn)
+	assert client.post('/qiwa/login').json() == {'status': 'verification'}
+	assert spawn.call_args.args[-1] == 'login'
+	assert 'QIWA_PREVIEW_TOKEN' not in spawn.call_args.kwargs['env']

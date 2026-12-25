@@ -2,7 +2,12 @@
 
 import asyncio
 import hmac
+import json
 import os
+import signal
+import sys
+from contextlib import suppress
+from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import uvicorn
@@ -52,7 +57,47 @@ async def run_task(request: Request) -> JSONResponse:
 			return JSONResponse({'status': result.status, 'result': result.final_result()})
 
 
-app = Starlette(routes=[Route('/health', health), Route('/run', run_task, methods=['POST'])])
+async def preview(request: Request) -> JSONResponse:
+	token = os.getenv('QIWA_PREVIEW_TOKEN')
+	if not token or not hmac.compare_digest(request.headers.get('authorization', '').encode(), f'Bearer {token}'.encode()):
+		return JSONResponse({'error': 'Unauthorized'}, 401)
+	page = request.path_params['page']
+	if page not in {'login', 'register', 'result', 'certificate'}:
+		return JSONResponse({'error': 'Unknown page'}, 400)
+	if busy.locked():
+		return JSONResponse({'status': 'busy'}, 429)
+	async with busy:
+		with TemporaryDirectory() as tmp:
+			# Keep harness state and credentials isolated from the service process.
+			env = {k: os.environ[k] for k in ('PATH', 'LANG', 'SSL_CERT_FILE', 'SSL_CERT_DIR') if k in os.environ}
+			env.update(HOME=tmp, BH_HOME=tmp, TMPDIR=tmp, ANONYMIZED_TELEMETRY='false', BROWSER_USE_AUTO_LOGIN='0')
+			proc = await asyncio.create_subprocess_exec(
+				sys.executable,
+				'-I',
+				str(Path(__file__).with_name('qiwa.py').resolve()),
+				page,
+				cwd=tmp,
+				env=env,
+				stdout=asyncio.subprocess.PIPE,
+				start_new_session=True,
+			)
+			try:
+				output, _ = await asyncio.wait_for(proc.communicate(), 35)
+			except TimeoutError:
+				return JSONResponse({'status': 'timeout'})
+			finally:
+				if proc.returncode is None:
+					with suppress(ProcessLookupError):
+						os.killpg(proc.pid, signal.SIGKILL)
+					await proc.wait()
+			if proc.returncode or len(output) > 1_501_000:
+				return JSONResponse({'status': 'unavailable'}, 502)
+			return JSONResponse(json.loads(output))
+
+
+app = Starlette(
+	routes=[Route('/qiwa/{page}', preview, methods=['POST']), Route('/health', health), Route('/run', run_task, methods=['POST'])]
+)
 
 if __name__ == '__main__':
 	uvicorn.run(app, host='0.0.0.0', port=int(os.getenv('PORT', '8080')))
