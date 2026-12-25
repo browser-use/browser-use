@@ -126,6 +126,7 @@ STREAM_TIMEOUT_S = 930
 # one that reaches it ends as a 'length' finish, which the loop recovers from as it did at 32k.
 GATEWAY_MAX_TOKENS = 16_384
 NOT_RUN = 'Not run: this is the delivery-only turn. Call finish or finish_from_repl now with what you have.'
+NO_BROWSER = 'Not run: the browser is gone. The next turn is delivery-only: finish or finish_from_repl with what you have.'
 NO_TIME = 'Not run: the time budget is spent. The next turn is delivery-only: finish or finish_from_repl with what you have.'
 LINK = re.compile(r'\]\(<?([^)\s>]+)>?\)')  # markdown link targets
 FILE = re.compile(r'`([\w./-]+\.(?:md|csv|json|jsonl|txt|tsv|xlsx|html|zip|pdf|png|jpe?g))`')  # `basket_brief.md`
@@ -191,6 +192,8 @@ async def python(ctx: RunContext[Session], code: str) -> list[Any]:
 	applies; checkpoint small batches before it. screenshot() returns native images.
 	"""
 	# python is sequential (one cell at a time, as bu-pi): this cell starts now
+	if ctx.deps.budget_hit == 'browser_gone':  # an earlier cell in this response failed to reattach
+		return [NO_BROWSER]
 	started, t0, repl = time.monotonic(), now(), ctx.deps.repl
 	left = ctx.deps.delivery_at() - (started - ctx.deps.started)  # a cell never runs into the delivery turn's time
 	if left <= 0:  # a later call of the same response, after an earlier one used the time up
