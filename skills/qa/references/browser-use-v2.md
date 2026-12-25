@@ -164,9 +164,10 @@ Cost: $X.XX (Browser Use v2 agent, <n> steps)
 
 ## Fan out: many flows in parallel
 
-The whole point of v2 subagents is parallel coverage. To test several flows at once, **create all
-the tasks first** (each `POST /tasks` returns immediately with an `id`), then **poll them all** —
-they run concurrently in Browser Use cloud:
+The whole point of v2 subagents is parallel coverage. To test several flows at once, **create tasks
+up to the concurrent-session cap** (each `POST /tasks` returns immediately with an `id`) and **poll
+the started tasks while more flows wait** — new flows start as slots free up, and they run
+concurrently in Browser Use cloud:
 
 ```python
 flows = [
@@ -174,14 +175,10 @@ flows = [
     {"task": "Test checkout: …", "startUrl": URL, "judgeGroundTruth": "Order confirmation shown."},
     {"task": "Test search + filters: …", "startUrl": URL, "judgeGroundTruth": "Filtered results update."},
 ]
-ids = []
-for f in flows:
-    c = call("POST", "/tasks", {**f, "judge": True, "structuredOutput": SCORE_SCHEMA, "maxSteps": 50})
-    open_local(f"https://cloud.browser-use.com/thread/{c['sessionId']}")  # one Chrome tab per flow, to watch
-    ids.append((f["task"][:40], c["id"]))
+ids, results, errors = [], {}, {}
+pending = list(flows)
 
-results = {}
-while len(results) < len(ids):
+def poll_started():
     for label, tid in ids:
         if tid in results: continue
         t = call("GET", "/tasks/" + tid)
@@ -191,10 +188,30 @@ while len(results) < len(ids):
             results[tid] = {"label": label, "passed": passed, "self_score": self_score,
                             "score": (self_score if passed else min(self_score or 2, 2)),  # judge=False caps it
                             "cost": t.get("cost")}
-    time.sleep(5)
+
+while pending or len(results) < len(ids):
+    if pending:
+        f = pending[0]
+        try:
+            c = call("POST", "/tasks", {**f, "judge": True, "structuredOutput": SCORE_SCHEMA, "maxSteps": 50})
+        except SystemExit as e:
+            if "429" in str(e):                           # cap hit: poll, then retry once a slot frees up
+                poll_started()
+                time.sleep(5)
+            else:                                         # record the failed create, keep the other tasks running
+                errors[f["task"][:40]] = str(e)
+                pending.pop(0)
+            continue
+        pending.pop(0)
+        open_local(f"https://cloud.browser-use.com/thread/{c['sessionId']}")  # one Chrome tab per flow, to watch
+        ids.append((f["task"][:40], c["id"]))
+    poll_started()
+    if len(results) < len(ids):
+        time.sleep(5)
 # Per flow: PASS only if judgeVerdict is True. A flow where the agent self-scored high but
 # judgeVerdict is False is a *caught failure* — flag it and score it low.
 # Overall = the weakest flow (min of the judge-corrected scores) — never average a failed flow up.
+# `errors` holds flows whose create call failed; they never ran, so surface them next to the results.
 ```
 
 Watch the **concurrent-session cap** (Free = 3): creating more than the cap at once yields `429` —
