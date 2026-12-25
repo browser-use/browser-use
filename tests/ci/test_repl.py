@@ -171,6 +171,11 @@ def test_redacting_a_large_value_searches_it_once_per_form_not_once_per_string()
 			searches += 1
 			return super().replace(*args)
 
+		def __contains__(self, form):
+			nonlocal searches
+			searches += 1
+			return super().__contains__(form)
+
 	secrets = {f'pw{i}': f'Pa55-word-{i:03d}!' for i in range(10)}
 	rows = [{'title': Text(f'Product {i}')} for i in range(100)]
 	assert redact(rows, secrets) == rows
