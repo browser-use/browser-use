@@ -496,18 +496,23 @@ def _add_image(data: bytes, media_type: str = 'image/png') -> bool:
 		# xAI 400s GIF and palette PNGs ("not a valid JPG, PNG, WebP"; grok bub2-008 showed an EPC graph): plain PNG
 		if img.mode not in ('1', 'L', 'LA', 'I', 'I;16', 'RGB', 'RGBA'):
 			img = img.convert('RGBA' if img.has_transparency_data else 'RGB')
-		out = io.BytesIO()
-		img.save(out, 'PNG')
-		data, media_type = out.getvalue(), 'image/png'
+		if max(img.size) <= MAX_IMAGE_SIDE:  # larger images go straight to JPEG below
+			out = io.BytesIO()
+			img.save(out, 'PNG')
+			data, media_type = out.getvalue(), 'image/png'
 	if len(data) > 5_000_000 or max(img.size) > MAX_IMAGE_SIDE:
 		if img.mode.startswith('I'):  # 16-bit gray: convert() clips it to white
 			img = img.point(lambda v: v / 256).convert('L')
-		img = img.convert('RGBA')
+		# Opaque full-page captures can shrink directly without full-size RGBA and premultiplied copies.
+		if img.mode != 'RGB' or img.has_transparency_data:
+			img = img.convert('RGBA')
 		img.thumbnail((MAX_IMAGE_SIDE, MAX_IMAGE_SIDE))
-		flat = Image.new('RGB', img.size, 'white')  # JPEG has no alpha: transparent pixels go white, not the black they hid
-		flat.paste(img, mask=img)
+		if img.mode == 'RGBA':
+			flat = Image.new('RGB', img.size, 'white')  # JPEG has no alpha: transparent pixels go white, not the black they hid
+			flat.paste(img, mask=img)
+			img = flat
 		out = io.BytesIO()
-		flat.save(out, 'JPEG', quality=80)
+		img.save(out, 'JPEG', quality=80)
 		data, media_type = out.getvalue(), 'image/jpeg'
 	images.append({'data': base64.b64encode(data).decode(), 'media_type': media_type})
 	return True
