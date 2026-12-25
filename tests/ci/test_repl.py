@@ -951,3 +951,34 @@ async def test_images_providers_take_are_sent_as_is_and_conversions_fit_the_limi
 	logo = Image.open(io.BytesIO(sent[3]))
 	assert logo.size == (2048, 68) and logo.getpixel((1000, 50)) == (255, 255, 255)
 	assert logo.convert('L').crop((0, 0, 60, 30)).getextrema()[0] < 100  # the black text stays
+
+
+def test_oversized_palette_image_goes_straight_to_jpeg(monkeypatch):
+	import base64
+	import io
+
+	from PIL import Image
+
+	from browser_use.repl import worker
+
+	source = io.BytesIO()
+	image = Image.new('P', (3072, 96))
+	image.putpalette([0, 0, 0, 255, 0, 0])
+	image.paste(1, (0, 0, 1536, 96))
+	image.save(source, 'PNG', transparency=0)
+	monkeypatch.setattr(worker, 'images', [])
+	# Recording actual encodes avoids a timing assertion on CI.
+	encodes = []
+	save = Image.Image.save
+
+	def record(self, fp, format=None, **params):
+		encodes.append(format)
+		return save(self, fp, format, **params)
+
+	monkeypatch.setattr(Image.Image, 'save', record)
+	assert worker._add_image(source.getvalue())
+	assert encodes == ['JPEG']
+	result = Image.open(io.BytesIO(base64.b64decode(worker.images[0]['data'])))
+	assert result.size == (2048, 64)
+	assert result.getpixel((1536, 32)) == (255, 255, 255)
+	assert result.getpixel((512, 32))[0] > 240 and result.getpixel((512, 32))[1] < 15
