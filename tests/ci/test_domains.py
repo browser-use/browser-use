@@ -851,3 +851,23 @@ def test_early_match_skips_long_tail(monkeypatch, option):
 	rules = DomainRules.of(patterns) if option == 'allowed' else DomainRules.of(prohibited=patterns)
 	assert (rules.blocked('https://www.second.test/') is None) == (option == 'allowed')
 	assert calls == ['www.second.test', 'first.test', 'second.test']
+
+
+@pytest.mark.parametrize('host', ['absent.test', 'x.' * 130 + 'absent.test'])
+def test_fallback_checks_each_pattern_once(monkeypatch, host):
+	calls = []
+	real = domains.pattern_matches
+
+	def record(pattern, url, subdomains):
+		calls.append(pattern)
+		return real(pattern, url, subdomains)
+
+	monkeypatch.setattr(domains, 'pattern_matches', record)
+	patterns = [f'site{i}.test' for i in range(10)]
+	if host == 'absent.test':
+		patterns.append('*.other.test')
+	rules = DomainRules.of(patterns)
+	for _ in range(2):
+		calls.clear()
+		assert rules.blocked(f'https://{host}/')
+		assert calls == patterns

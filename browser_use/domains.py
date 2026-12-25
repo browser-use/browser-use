@@ -33,6 +33,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from functools import cached_property
+from itertools import islice
 from typing import Any, NamedTuple
 from urllib.parse import unquote, urlsplit
 
@@ -235,13 +236,15 @@ class DomainRules:
 		"""any(pattern_matches(...)) over the list in force: allowed, else prohibited (with subdomains)."""
 		patterns = self.allowed or self.prohibited
 		# Keep cheap early hits cheap on a fresh large list. Once indexed, skip this scan entirely.
+		remaining = iter(patterns)
 		if len(patterns) > 8 and '_bare_hosts' not in self.__dict__:
-			for pattern in patterns[:8]:
+			for pattern in islice(remaining, 8):
 				if pattern_matches(pattern, u, subdomains=not self.allowed):
 					return True
-		hosts = self._bare_hosts
-		if hosts is None or len(u.host) > 253:  # bound suffix enumeration even for non-DNS input
-			return any(pattern_matches(p, u, subdomains=not self.allowed) for p in self.allowed or self.prohibited)
+		# Bound suffix enumeration even for non-DNS input. Resume the scan after any cold prefix.
+		hosts = self._bare_hosts if len(u.host) <= 253 else None
+		if hosts is None:
+			return any(pattern_matches(p, u, subdomains=not self.allowed) for p in remaining)
 		if u.scheme not in WEB:
 			return False
 		if self.allowed:
