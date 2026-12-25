@@ -84,6 +84,15 @@ def test_glob_edge_cases():
 	assert not ok('https://www.google.evil.com', a)
 
 
+def test_domain_glob_preserves_numeric_dns_labels():
+	pattern = 'https://*.123.example.com'
+	url = 'https://reports.123.example.com/'
+	assert ok(url, allowed=[pattern])
+	assert not ok(url, prohibited=[pattern])
+	assert ok('https://reports.123/', allowed=['*.123'])
+	assert not ok('https://reports.123/', prohibited=['*.123'])
+
+
 def test_www_is_added_only_for_one_dot_domains():
 	a = ['example.com', 'test.org']
 	assert ok('https://example.com', a) and ok('https://test.org', a)
