@@ -588,13 +588,13 @@ async def test_attach_starts_the_daemon_once_your_chrome_has_remote_debugging_on
 	debug_dirs('edge')
 	await Browser('chrome').start()
 	harness_cloud.ensure_daemon(name='butestattached')
-	assert calls == [None, 'butestattached'] and opened == []
+	assert calls == ['browser-use-tests-no-daemon', 'butestattached'] and opened == []
 	# Chrome closed: launched as browser-harness does, and attached once it writes DevToolsActivePort
 	(daemon.PROFILES[2] / 'DevToolsActivePort').unlink()
 	monkeypatch.setattr(daemon, 'supported_browser_running', lambda: False)
 	monkeypatch.setattr(admin, '_launch_browser', lambda: debug_dirs('chrome') or (None, None))
 	await Browser('chrome').start()
-	assert calls == [None, 'butestattached', None] and opened == []
+	assert calls == ['browser-use-tests-no-daemon', 'butestattached', 'browser-use-tests-no-daemon'] and opened == []
 
 
 async def test_attach_reuses_a_daemon_that_already_reaches_its_browser(attaches, monkeypatch):
@@ -609,7 +609,7 @@ async def test_attach_reuses_a_daemon_that_already_reaches_its_browser(attaches,
 	monkeypatch.setattr(admin, 'require_existing_daemon', lambda name=None: None)  # healthy, attached by BU_CDP_WS
 	harness_cloud.ensure_daemon(name='butestcdp')
 	await Browser('chrome').start()
-	assert calls == ['butestcdp', None] and opened == []
+	assert calls == ['butestcdp', 'browser-use-tests-no-daemon'] and opened == []
 
 
 # End to end with the real Chrome
