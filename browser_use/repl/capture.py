@@ -37,6 +37,43 @@ def capture(raw_cdp, current_tab, session_id=None, *, activate: bool | Callable[
 	return raw_cdp('Page.captureScreenshot', _response_timeout=timeout, **params)
 
 
+def showing_scrolled_tab(raw_cdp, helpers):
+	"""raw_cdp, but a wheel event on a hidden headless tab completes. Such a tab paints no frame and the event waits for
+	one: scroll() on a background tab waited CDP_TIMEOUT_S and failed. While one is not acked, the tab is activated, and
+	the queued event completes; again after twice the wait, as another agent's tab may have hidden it. Headless only (it
+	has no visible tab of the user's to switch), by the browser's own word: a page can fake its navigator.userAgent.
+	The daemon says tab-closed or tab-crashed once, to the next call without a session or current_tab(): the thread here
+	makes neither, or the agent would never hear it."""
+
+	def show_headless_tab(acked: threading.Event) -> None:
+		wait = WHEEL_ACK_S
+		while not acked.wait(wait):
+			wait *= 2
+			try:
+				tab = helpers._send({'meta': 'connection_status'})
+				if not (tab['target_id'] and tab['session_id']):  # gone
+					return
+				if 'HeadlessChrome' not in raw_cdp('Browser.getVersion', tab['session_id'], _response_timeout=5)['userAgent']:
+					return
+				if not acked.is_set():
+					raw_cdp('Target.activateTarget', targetId=tab['target_id'])
+			except Exception:  # unknown: the wheel event waits as before
+				pass
+
+	@functools.wraps(raw_cdp)
+	def cdp(method, session_id=None, **params):
+		if session_id or method != 'Input.dispatchMouseEvent' or params.get('type') != 'mouseWheel':
+			return raw_cdp(method, session_id, **params)
+		acked = threading.Event()
+		threading.Thread(target=show_headless_tab, args=(acked,), daemon=True, name='browser-use-show-tab').start()
+		try:
+			return raw_cdp(method, **params)
+		finally:
+			acked.set()
+
+	return cdp
+
+
 def install() -> None:
 	"""Route browser_harness.helpers.cdp's Page.captureScreenshot (capture_screenshot() uses it) through capture(), before
 	a namespace star-imports the helpers. The CLI and --cli-mcp called the bare helper: a background tab of a headless
@@ -49,35 +86,10 @@ def install() -> None:
 	raw_cdp = helpers.cdp
 	if getattr(raw_cdp, '__bu_hidden_capture__', False):
 		return
+	raw_cdp = showing_scrolled_tab(raw_cdp, helpers)
 
 	def on_cloud() -> bool:  # as the worker's activate=cloud: a cloud tab's first try waited 10 s on every new_tab()
 		return admin.daemon_browser_kind(admin.NAME) == 'cloud'
-
-	def wheel(timeout: float, params: dict) -> dict:
-		"""A hidden headless tab paints no frame, and a wheel event waits for one: scroll() on a background tab waited
-		CDP_TIMEOUT_S and failed. While one is not acked, the tab is activated, and the queued event completes; again after
-		twice the wait, as another agent's tab may have hidden it. Headless only (it has no visible tab of the user's to
-		switch), by the browser's own word: a page can fake its navigator.userAgent."""
-		acked = threading.Event()
-
-		def show_headless_tab() -> None:
-			wait = WHEEL_ACK_S
-			while not acked.wait(wait):
-				wait *= 2
-				try:
-					if 'HeadlessChrome' not in raw_cdp('Browser.getVersion', _response_timeout=5)['userAgent']:
-						return
-					target = helpers.current_tab()['targetId']
-					if not acked.is_set():
-						raw_cdp('Target.activateTarget', targetId=target)
-				except Exception:  # unknown: the wheel event waits as before
-					pass
-
-		threading.Thread(target=show_headless_tab, daemon=True, name='browser-use-show-tab').start()
-		try:
-			return raw_cdp('Input.dispatchMouseEvent', _response_timeout=timeout, **params)
-		finally:
-			acked.set()
 
 	@functools.wraps(raw_cdp)
 	def cdp(method, session_id=None, **params):
@@ -96,8 +108,6 @@ def install() -> None:
 		dialog = pending_dialog()
 		timeout = params.pop('_response_timeout', CDP_TIMEOUT_S)
 		try:
-			if method == 'Input.dispatchMouseEvent' and params.get('type') == 'mouseWheel' and not (session_id or dialog):
-				return wheel(timeout, params)
 			return raw_cdp(method, session_id, _response_timeout=min(timeout, DIALOG_PROBE_S) if dialog else timeout, **params)
 		except TimeoutError:
 			if not (dialog := dialog or pending_dialog()):

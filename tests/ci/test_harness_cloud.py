@@ -1006,6 +1006,7 @@ def test_cli_and_mcp_scroll_activates_the_tab_of_a_headless_browser_only(monkeyp
 			asked.set()
 			return {'result': {'value': True}}
 		if method == 'Browser.getVersion':
+			assert session_id == 'S'  # without a session it would take the daemon's one tab-closed notice
 			asked.set()
 			return {'product': 'Chrome/157.0.0.0', 'userAgent': f'Mozilla/5.0 {browser}/157.0.0.0 Safari/537.36'}
 		if method == 'Target.activateTarget':
@@ -1020,8 +1021,7 @@ def test_cli_and_mcp_scroll_activates_the_tab_of_a_headless_browser_only(monkeyp
 		return {}
 
 	monkeypatch.setattr(helpers, 'cdp', raw)
-	monkeypatch.setattr(helpers, 'current_tab', lambda: {'targetId': 'T'})
-	monkeypatch.setattr(helpers, '_send', lambda req: {'dialog': None})
+	monkeypatch.setattr(helpers, '_send', lambda req: {'dialog': None, 'target_id': 'T', 'session_id': 'S'})
 	capture.install()
 	if activations:
 		helpers.scroll(1, 1, dy=300)
@@ -1053,6 +1053,33 @@ print(before, took < 10, js('scrollY'))
 	r = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, timeout=90, env=env)
 	assert r.returncode == 0, r.stderr
 	assert r.stdout.split()[-3:] == ['hidden', 'True', '300'], r.stdout
+
+
+def test_cli_scroll_on_a_tab_that_crashes_leaves_the_crash_notice_to_the_next_call(daemon):
+	"""Review: the daemon says tab-crashed once, and the thread that shows a hidden tab during a scroll took it: the next
+	js() did not say why the page was gone."""
+	code = """
+import threading, time
+from browser_use.repl import capture
+capture.install()
+from browser_harness.helpers import *
+new_tab("data:text/html,<body style=height:5000px><script>addEventListener('wheel',()=>{for(;;);},{passive:false})</script>")
+wait_for_load()
+tab = current_tab()['targetId']
+cdp('Target.activateTarget', targetId=tab)
+def crash():
+	time.sleep(0.5)
+	try: cdp('Page.crash', _response_timeout=1)
+	except Exception: pass
+threading.Thread(target=crash).start()
+try: cdp('Input.dispatchMouseEvent', type='mouseWheel', x=100, y=100, deltaX=0, deltaY=300, _response_timeout=4)
+except Exception: pass
+try: print('NEXT', js('1'))
+except Exception as e: print('NEXT', e)
+"""
+	env = {k: v for k, v in os.environ.items() if not k.startswith('BU_')} | daemon
+	r = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, timeout=90, env=env)
+	assert 'NEXT tab-crashed: ' in r.stdout, (r.stdout, r.stderr)
 
 
 @pytest.mark.parametrize('opened_by', ['before', 'this call'])
