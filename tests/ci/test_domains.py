@@ -256,7 +256,7 @@ def test_indexed_decisions_match_the_pattern_scan_on_random_rules():
 		try:
 			return check(rules, url)
 		except Exception as e:
-			return type(e)
+			return type(e), str(e)
 
 	checks = indexed = 0
 	for _ in range(200):
