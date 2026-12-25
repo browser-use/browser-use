@@ -77,7 +77,16 @@ SCORE_SCHEMA = json.dumps({
     "required": ["score", "verdict"],
 })
 
-created = call("POST", "/tasks", {
+# Single task
+def single_call(method, path, body=None):
+    try:
+        return call(method, path, body)
+    except urllib.error.HTTPError as exc:
+        raise SystemExit(f"v2 API {method} {path}: HTTP {exc.code}") from None
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f"v2 API {method} {path}: {type(exc).__name__}") from None
+
+created = single_call("POST", "/tasks", {
     "task": "QA TASK HERE — e.g. 'Add an item to the cart, go to checkout, and report whether "
             "it completes. Score 1-5 (5=flawless, 1=broken) with what worked and any issues.'",
     "startUrl": "https://PUBLIC-URL-UNDER-TEST",          # tunnel localhost first; pass the public URL
@@ -97,7 +106,7 @@ print("watch:", watch_url, flush=True)
 open_local(watch_url)                                     # pop it open in the user's local Chrome to watch
 
 while True:                                               # poll to a terminal state
-    t = call("GET", "/tasks/" + tid)
+    t = single_call("GET", "/tasks/" + tid)
     if t["status"] in ("finished", "failed", "stopped"):
         break
     time.sleep(5)
@@ -162,7 +171,7 @@ Cost: $X.XX (Browser Use v2 agent, <n> steps)
 ## Fan out: many flows in parallel
 
 Keep the imports, key, helpers and schema above. Replace the single-task code starting at
-`created = call(...)` with this block. Set `URL` to the public target and choose a positive
+`# Single task` with this block. Set `URL` to the public target and choose a positive
 `CAP` within your account limit. Other sessions may already occupy slots.
 
 ```python
@@ -173,9 +182,14 @@ flows = [
 ]
 CAP = 3  # example local concurrency budget
 pending, running, results, errors = list(flows), {}, {}, []
+poll_failures, poll_errors = {}, {}
 idle_retries = 0
 while pending or running:
-    while pending and len(running) < CAP:
+    # An unreachable job may still occupy a session.
+    if len(poll_errors) >= CAP:
+        errors.extend((f["task"], "reconcile sessions first") for f in pending)
+        break
+    while pending and len(running) + len(poll_errors) < CAP:
         flow = pending[0]
         label = flow["task"]
         try:
@@ -205,8 +219,14 @@ while pending or running:
     for tid in list(running):
         try:
             t = call("GET", "/tasks/" + tid)
+            if not isinstance(t, dict) or not isinstance(t.get("status"), str):
+                raise ValueError("invalid task response")
         except (OSError, ValueError) as exc:
-            print("poll unavailable, retrying", tid, type(exc).__name__, flush=True)
+            poll_failures[tid] = poll_failures.get(tid, 0) + 1
+            if poll_failures[tid] >= 3:
+                poll_errors[tid] = {"label": running.pop(tid), "status": "poll_failed",
+                                    "reason": getattr(exc, "code", type(exc).__name__)}
+                print("poll_failed: reconcile task", tid, flush=True)
             continue
         if t["status"] not in ("finished", "failed", "stopped"):
             continue
@@ -220,11 +240,15 @@ while pending or running:
     if pending or running:
         time.sleep(5)
 
-print(json.dumps({"results": results, "errors": errors}, indent=2))
+print(json.dumps({"results": results, "errors": errors, "poll_errors": poll_errors}, indent=2))
+if poll_errors:
+    raise SystemExit(1)
 ```
 
 Report creation errors separately as untested flows. Check unconfirmed creates in the dashboard
-before resubmitting. If polling stays unavailable, use the printed IDs to reconcile tasks before
+before resubmitting. After three failed polls per task, the script reserves its slot, drains
+the remaining active tasks and exits nonzero. A `poll_failed` task may still be running.
+Use the IDs in `poll_errors` to reconcile those tasks before
 closing a shared tunnel. Score completed flows by the weakest judge-corrected score and flag
 incomplete coverage.
 
