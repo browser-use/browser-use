@@ -1331,3 +1331,63 @@ def test_harness_runs_under_this_clis_name_where_it_has_the_name_hook():
 	cli._harness_main(Hooked)
 	cli._harness_main(Old)
 	assert calls == ['browser-use', 'no hook']
+
+
+def _mcp_server_left_mid_call(tmp_path, code: str, setup: str = '') -> float:
+	"""Seconds a --cli-mcp server takes to exit once its client closes stdin while code runs (it creates tmp_path/ran)."""
+	import json
+	import subprocess
+	import time
+
+	init = {'protocolVersion': '2025-06-18', 'capabilities': {}, 'clientInfo': {'name': 't', 'version': '1'}}
+	messages = [
+		{'jsonrpc': '2.0', 'id': 1, 'method': 'initialize', 'params': init},
+		{'jsonrpc': '2.0', 'method': 'notifications/initialized'},
+		{'jsonrpc': '2.0', 'id': 2, 'method': 'tools/call', 'params': {'name': 'browser_exec', 'arguments': {'code': code}}},
+	]
+	main = f'import asyncio\nfrom browser_use.mcp import cli_mcp\n{setup}\nasyncio.run(cli_mcp.main())'
+	server = subprocess.Popen(
+		[sys.executable, '-c', main],
+		stdin=subprocess.PIPE,
+		stdout=subprocess.DEVNULL,
+		env={**os.environ, 'HOME': str(tmp_path)},
+		cwd=tmp_path,
+	)
+	try:
+		assert server.stdin
+		server.stdin.write(''.join(json.dumps(m) + '\n' for m in messages).encode())
+		server.stdin.flush()
+		deadline = time.monotonic() + 30
+		while not (tmp_path / 'ran').exists():
+			assert server.poll() is None and time.monotonic() < deadline, 'the code never ran'
+			time.sleep(0.02)
+		closed = time.monotonic()
+		server.stdin.close()
+		assert server.wait(60) == 0
+		return time.monotonic() - closed
+	finally:
+		server.kill()
+		server.wait(10)
+
+
+def test_mcp_server_exits_when_its_client_disconnects_mid_call(tmp_path):
+	"""The server outlived its client until the code ended, up to 50 s: exit joined the thread that waited for the code."""
+	code = "if False: start_remote_daemon()\nimport time\nopen('ran', 'w').close()\ntime.sleep(20)"
+	assert _mcp_server_left_mid_call(tmp_path, code) < 10
+
+
+def test_mcp_server_finishes_a_cloud_start_before_it_exits(tmp_path):
+	"""A client gone while start_remote_daemon() creates the browser: exiting at once would leave it billed, with nothing
+	that knows its id."""
+	setup = (
+		'import time\n'
+		'def start(*args):\n'
+		"\topen('ran', 'w').close()\n"
+		'\ttime.sleep(2)\n'
+		"\topen('started', 'w').close()\n"
+		'\treturn {}\n'
+		'cli_mcp.harness_cloud.start = start\n'
+		'cli_mcp.harness_cloud.stop_cloud = lambda *args: True\n'
+	)
+	_mcp_server_left_mid_call(tmp_path, 'start_remote_daemon()', setup)
+	assert (tmp_path / 'started').exists()

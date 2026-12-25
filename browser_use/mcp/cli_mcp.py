@@ -17,7 +17,7 @@ import threading
 import time
 import traceback
 import webbrowser
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from io import StringIO
 from typing import Any
 
@@ -525,6 +525,8 @@ class CLIMCPServer:
 		# _attach from a cell the client gave up on and from the next call: one Browser.start() at a time (its asyncio
 		# lock binds to one event loop, and each thread runs its own)
 		self._attach_lock = threading.Lock()
+		self._remote_lock = threading.Lock()  # held while a cloud browser starts (_finish_starts waits for it)
+		self._closing = False  # the client is gone: no browser starts any more
 		self._remote = f'mcp-{os.getpid()}'  # this server's cloud daemon name: no other server or CLI shares it
 		from browser_harness import admin
 
@@ -733,7 +735,16 @@ class CLIMCPServer:
 			run = contextvars.copy_context().run  # its failures go to this call's telemetry
 			threading.Thread(target=run, args=(self._run_cell, cell, code), daemon=True, name='browser-exec').start()
 		waited = [cell] if cell else earlier
-		await asyncio.to_thread(lambda: [c.done.wait(max(0.0, deadline - time.monotonic())) for c in waited])
+		loop, ended = asyncio.get_running_loop(), asyncio.Event()
+
+		def wait() -> None:  # a daemon thread: exit joins asyncio.to_thread's, so a client gone mid-call held it up to 50 s
+			for c in waited:
+				c.done.wait(max(0.0, deadline - time.monotonic()))
+			with suppress(RuntimeError):  # the loop is closed: the client is gone
+				loop.call_soon_threadsafe(ended.set)
+
+		threading.Thread(target=wait, daemon=True, name='browser-exec-wait').start()
+		await ended.wait()
 		blocks, failed = [], False
 		if cell is not None:
 			blocks.append(_clipped(cell.new_output()) or '(no output)')
@@ -853,6 +864,7 @@ class CLIMCPServer:
 					self._browser, self._fallback = Browser('chromium'), _setup_reason(setup)
 		with self._attach_lock:
 			if (browser := self._browser) is not None:
+				self._refuse_if_closing()
 				try:
 					harness_cloud.route(asyncio.run(self._start_own(browser))['BU_NAME'], self._namespace)
 				except Exception as e:
@@ -960,6 +972,11 @@ class CLIMCPServer:
 		return note
 
 	def _start_remote(self, name: str = 'remote', profileName: str | None = None, **create_kwargs: Any) -> dict:
+		with self._remote_lock:
+			self._refuse_if_closing()
+			return self._start_remote_locked(profileName, create_kwargs)
+
+	def _start_remote_locked(self, profileName: str | None, create_kwargs: dict[str, Any]) -> dict:
 		name = self._remote  # a caller's name could be another server's browser: stopping or driving it hijacks it
 		create_kwargs.setdefault('timeout', CLOUD_TIMEOUT_MINUTES)
 		browser = harness_cloud.start(name, profileName, create_kwargs, self._namespace)
@@ -1107,6 +1124,19 @@ class CLIMCPServer:
 			guide += f'- {NO_CLOUD_WITH_DOMAINS.format(name="start_remote_daemon")}: ignore the Cloud rules above.\n\n'
 		return guide + _harness_skill_text()
 
+	def _refuse_if_closing(self) -> None:
+		if self._closing:
+			raise RuntimeError('The MCP client disconnected: no browser starts any more.')
+
+	def _finish_starts(self) -> None:
+		"""Before exit: a browser start under way ends first (as long as a call may take), or nothing would know to stop
+		that browser. A cell still running starts no other."""
+		self._closing = True
+		deadline = time.monotonic() + CALL_SECONDS
+		for lock in (self._remote_lock, self._attach_lock):
+			if lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
+				lock.release()
+
 	async def run(self):
 		if sys.stdin is None:
 			raise RuntimeError('MCP stdio transport requires stdin, but this process was launched without one.')
@@ -1123,6 +1153,7 @@ class CLIMCPServer:
 				)
 			finally:
 				sys.stdout = stdout
+				self._finish_starts()
 				# Windows: the client closed the session; stop the cloud browser before exiting, not only from the reaper (the
 				# client kills the server's Job Object right after it exits, and with it a reaper WMI could not start).
 				# Not on POSIX: the reaper already does it there, and this stop waits up to 15 s on the daemon it spawned.
