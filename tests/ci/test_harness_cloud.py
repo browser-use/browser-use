@@ -1382,8 +1382,8 @@ def test_mcp_server_exits_when_its_client_disconnects_mid_call(tmp_path):
 @pytest.mark.parametrize(
 	'code',
 	[
-		"while True: print('x' * 200)",
-		"import sys, threading\ndef f():\n\twhile True: print('x' * 200, file=sys.stderr)\nthreading.Thread(target=f, daemon=True).start()\nthreading.Event().wait()",
+		"import time\nend = time.monotonic() + 5\nwhile time.monotonic() < end: print('x' * 200)",
+		"import sys, threading, time\nend = time.monotonic() + 5\ndef f():\n\twhile time.monotonic() < end: print('x' * 200, file=sys.stderr)\nthreading.Thread(target=f, daemon=True).start()\ntime.sleep(5)",
 	],
 	ids=['cell', 'thread'],
 )
