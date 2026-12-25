@@ -617,8 +617,11 @@ def _install(ns: dict, secrets: list) -> tuple[ax.AxHelpers | None, Captcha, Cal
 		"""Repl.screenshot(): the agent's tab for the judge as base64 JPEG, under the highlight's hide as every screenshot
 		is. No cell runs: the agent's namespace, stats and notices stay as they are. None when the capture fails or the tab
 		is hidden: a hidden tab's capture can hang (Linux headless, cloud), and activating it would switch the user's
-		visible tab."""
+		visible tab. None at once when a dialog freezes the tab: the capture would only time out."""
 		try:
+			dialog = pending_dialog('Runtime.evaluate', None)  # browser-wide: one in another tab does not freeze this one
+			if dialog and dialog.get('frameId') == AGENT_TAB['id']:  # a tab's main frame has its target's id
+				return None
 			with highlight.hidden() if highlight else contextlib.nullcontext():
 				r = raw_cdp(
 					'Runtime.evaluate', expression='document.visibilityState', returnByValue=True, _response_timeout=timeout

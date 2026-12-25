@@ -600,6 +600,36 @@ async def test_a_dialog_in_another_tab_keeps_this_tabs_cdp_errors(daemon, tmp_pa
 		await repl.close()
 
 
+async def test_the_final_page_does_not_wait_on_a_dialog_in_its_tab(daemon, tmp_path):
+	"""A run that ended with an alert open waited 10 s for the judge's final page, which a frozen tab never gives. A
+	dialog in another tab does not freeze this one: the judge still gets its page."""
+	import time
+
+	repl = Repl(tmp_path, daemon)
+	opened = (
+		'import time, browser_harness.helpers as h\n'
+		'deadline = time.monotonic() + 15\n'
+		'while not h._send({"meta": "pending_dialog"}).get("dialog") and time.monotonic() < deadline: time.sleep(0.05)\n'
+		'print(h._send({"meta": "pending_dialog"}).get("dialog"))'
+	)
+	try:
+		code = "a = new_tab('data:text/html,<p>a'); wait_for_load(); js('setTimeout(() => alert(\"in a\"), 50)')"
+		assert (await repl.call('exec', code, 60))['error'] is None
+		assert 'in a' in (await repl.call('exec', opened, 60))['output']
+		started = time.monotonic()
+		assert await repl.screenshot(10) is None
+		assert time.monotonic() - started < 5
+		code = "b = new_tab('data:text/html,<p>b'); wait_for_load(); cdp('Target.activateTarget', targetId=b)"
+		r = await repl.call('exec', code, 60)
+		assert r['error'] is None, r
+		assert 'in a' in (await repl.call('exec', opened, 60))['output']  # still open, in the other tab
+		assert (await repl.screenshot(10) or b'').startswith(b'\xff\xd8')  # a JPEG
+	finally:
+		# no dialog left for the next test
+		await repl.call('exec', 'cdp("Target.closeTarget", targetId=a); time.sleep(0.5)', 60)
+		await repl.close()
+
+
 async def test_a_navigation_held_by_a_beforeunload_prompt_names_it(daemon, tmp_path):
 	"""Leaving a dirty form: Page.navigate (goto_url) waits on the beforeunload prompt; every try took 20 s and ended in
 	an opaque '_IPCResponseTimeout Page.navigate timed out'. It now names the prompt within seconds, also the first
