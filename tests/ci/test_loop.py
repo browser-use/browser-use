@@ -640,7 +640,7 @@ async def test_the_final_page_waits_for_bu_to_accept_a_dialog(daemon, tmp_path):
 	def ask(request):
 		c, token = ipc.connect(daemon['BU_NAME'], timeout=5)
 		with c:
-			return ipc.request(c, token, request)
+			return ipc.request(c, token, {**request, 'owner': 'test'})  # the worker's owner, so its tab
 
 	def opened():
 		deadline = time.monotonic() + 15
@@ -648,7 +648,7 @@ async def test_the_final_page_waits_for_bu_to_accept_a_dialog(daemon, tmp_path):
 			time.sleep(0.02)
 		return dialog
 
-	repl = Repl(tmp_path, daemon, mode='ultrafast')
+	repl = Repl(tmp_path, {**daemon, 'BH_OWNER': 'test'}, mode='ultrafast')
 	slow_accept = (
 		"import time\na = new_tab('data:text/html,<p>a'); wait_for_load(); cdp('Target.activateTarget', targetId=a)\n"
 		'fast = bu.cdp\n'
