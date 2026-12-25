@@ -1040,6 +1040,46 @@ def test_a_cli_or_mcp_call_that_opens_a_dialog_names_it_at_once(monkeypatch):
 	assert clicked.wait(10)
 
 
+@pytest.mark.parametrize('frame', ['other tab', 'this tab', 'iframe'])
+def test_a_dialog_in_another_tab_does_not_fail_a_cli_or_mcp_call(monkeypatch, frame):
+	"""Review: an alert() in a background tab failed a slow click on the current tab, which it does not hold, and lost
+	its result. A dialog in this tab, or in an iframe (no tab has its id), still ends the call at once."""
+	import threading
+
+	from browser_harness import helpers
+
+	from browser_use.repl import capture
+
+	release, sent, asked = threading.Event(), threading.Event(), []
+
+	def raw(method, session_id=None, **params):
+		sent.set()
+		assert release.wait(10)
+		return {'ok': True}
+
+	def send(req):
+		if req['meta'] == 'pending_dialog':
+			asked.append(req)
+			if len(asked) > 3:  # the call outlived two looks at the dialog
+				release.set()
+			return {'dialog': {'type': 'alert', 'message': 'bg', 'frameId': frame} if sent.is_set() else None}
+		if req['meta'] == 'current_tab':
+			return {'targetId': 'this tab', 'url': '', 'title': ''}
+		return {'tabs': [{'targetId': t, 'owner': 'you'} for t in ('this tab', 'other tab')]}
+
+	monkeypatch.setattr(helpers, 'cdp', raw)
+	monkeypatch.setattr(helpers, '_send', send)
+	capture.install()
+	try:
+		if frame == 'other tab':
+			assert helpers.cdp('Input.dispatchMouseEvent', type='mouseReleased', x=1, y=1) == {'ok': True}
+		else:
+			with pytest.raises(RuntimeError, match='A JavaScript alert is open'):
+				helpers.cdp('Input.dispatchMouseEvent', type='mouseReleased', x=1, y=1)
+	finally:
+		release.set()
+
+
 @pytest.mark.parametrize('browser', ['brave', 'none', 'snap'])
 async def test_a_desktop_keeps_any_browser_it_can_set_up_and_never_installs_chromium(browser, tmp_path, monkeypatch):
 	"""1.0.1 review: on a desktop whose browser find_binary does not know (Brave, Arc, Dia, a Flatpak Chrome) --cli-mcp

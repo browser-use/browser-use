@@ -67,6 +67,15 @@ def install() -> None:
 			except Exception:  # an older daemon, or none
 				return None
 
+		def in_another_tab(dialog: dict) -> bool:
+			"""A dialog in another tab does not hold this call. A page's top frame has its tab's targetId; any other frame
+			(an iframe) may be in this tab."""
+			try:
+				frame = dialog['frameId']
+				return frame != helpers.current_tab()['targetId'] and any(t['targetId'] == frame for t in helpers.list_tabs())
+			except Exception:  # no frameId, or no answer
+				return False
+
 		def raced() -> dict:
 			"""As the worker's raced(): a click on a confirm button, or a navigation a beforeunload prompt holds, only returns
 			once the dialog it opened is handled. It stays queued: handling the dialog completes it."""
@@ -83,7 +92,8 @@ def install() -> None:
 
 			threading.Thread(target=call, daemon=True, name='browser-use-cdp').start()
 			while not done.wait(DIALOG_POLL_S):
-				if (dialog := pending_dialog()) and not done.is_set():
+				if (opened := pending_dialog()) and not in_another_tab(opened) and not done.is_set():
+					dialog = opened
 					raise TimeoutError  # named below
 			if 'error' in box:
 				raise box['error']
