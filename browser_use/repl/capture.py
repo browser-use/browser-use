@@ -1,11 +1,14 @@
 """Page.captureScreenshot with the hidden-tab fallback, for the agent's REPL worker and for the CLI and --cli-mcp."""
 
 import functools
+import threading
 from collections.abc import Callable
 
 CDP_TIMEOUT_S = 20.0  # bu-pi cdp timeout; 30s/60s waits made each stall cost more (v1b: 114 Hard timeouts)
 SCREENSHOT_TIMEOUT_S = 60.0  # browser-harness's own screenshot timeout: cloud screenshots routinely take longer
 HIDDEN_CAPTURE_TRY_S = 10.0  # a hidden tab's first capture try; Linux headless never answers it
+WHEEL_ACK_S = 0.25  # a visible tab acks a wheel event in milliseconds; later than this, ask whether the tab is hidden
+HIDDEN_HEADLESS = "document.visibilityState === 'hidden' && navigator.userAgent.includes('HeadlessChrome')"
 
 
 def capture(raw_cdp, current_tab, session_id=None, *, activate: bool | Callable[[], bool] = False, frozen=False, **params):
@@ -51,6 +54,26 @@ def install() -> None:
 	def on_cloud() -> bool:  # as the worker's activate=cloud: a cloud tab's first try waited 10 s on every new_tab()
 		return admin.daemon_browser_kind(admin.NAME) == 'cloud'
 
+	def show_hidden_headless_tab() -> None:
+		try:
+			r = raw_cdp('Runtime.evaluate', expression=HIDDEN_HEADLESS, returnByValue=True, _response_timeout=5)
+			if r['result'].get('value') is True:
+				raw_cdp('Target.activateTarget', targetId=helpers.current_tab()['targetId'])
+		except Exception:  # unknown: the wheel event waits as before
+			pass
+
+	def wheel(timeout: float, params: dict) -> dict:
+		"""A hidden headless tab paints no frame, and a wheel event waits for one: scroll() on a background tab waited
+		CDP_TIMEOUT_S and failed. One not acked soon activates the tab, and the queued event completes. Headless only: it
+		has no visible tab of the user's to switch."""
+		timer = threading.Timer(WHEEL_ACK_S, show_hidden_headless_tab)
+		timer.daemon = True
+		timer.start()
+		try:
+			return raw_cdp('Input.dispatchMouseEvent', _response_timeout=timeout, **params)
+		finally:
+			timer.cancel()
+
 	@functools.wraps(raw_cdp)
 	def cdp(method, session_id=None, **params):
 		if method == 'Page.captureScreenshot':
@@ -68,6 +91,8 @@ def install() -> None:
 		dialog = pending_dialog()
 		timeout = params.pop('_response_timeout', CDP_TIMEOUT_S)
 		try:
+			if method == 'Input.dispatchMouseEvent' and params.get('type') == 'mouseWheel' and not (session_id or dialog):
+				return wheel(timeout, params)
 			return raw_cdp(method, session_id, _response_timeout=min(timeout, DIALOG_PROBE_S) if dialog else timeout, **params)
 		except TimeoutError:
 			if not (dialog := dialog or pending_dialog()):

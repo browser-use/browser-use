@@ -982,6 +982,68 @@ def test_cli_and_mcp_cdp_calls_wait_20_s_unless_the_caller_says_otherwise(monkey
 	assert sent == [('Input.dispatchMouseEvent', 20.0), ('Runtime.evaluate', 2)]
 
 
+@pytest.mark.parametrize(
+	('answer', 'activated'), [(True, True), (False, False)], ids=['hidden headless', "visible, or the user's own Chrome"]
+)
+def test_cli_and_mcp_scroll_activates_only_a_hidden_headless_tab(monkeypatch, answer, activated):
+	"""A hidden headless tab paints no frame, so scroll() waited 20 s for its ack and failed. A wheel event not acked soon
+	activates the tab once; a tab the probe does not call hidden and headless (a user's visible Chrome) is never switched,
+	and a scroll acked in time asks nothing."""
+	import threading
+
+	from browser_harness import helpers
+
+	from browser_use.repl import capture
+
+	sent, probed, shown, acks_at_once = [], threading.Event(), threading.Event(), [False]
+
+	def raw(method, session_id=None, **params):
+		sent.append(method)
+		if method == 'Runtime.evaluate':
+			assert params['expression'] == capture.HIDDEN_HEADLESS
+			probed.set()
+			return {'result': {'value': answer}}
+		if method == 'Target.activateTarget':
+			assert params['targetId'] == 'T'
+			shown.set()
+		if method == 'Input.dispatchMouseEvent' and not acks_at_once[0]:
+			assert probed.wait(10)
+			if shown.wait(10 if answer else 0.3) is not answer:
+				raise TimeoutError
+		return {}
+
+	monkeypatch.setattr(helpers, 'cdp', raw)
+	monkeypatch.setattr(helpers, 'current_tab', lambda: {'targetId': 'T'})
+	monkeypatch.setattr(helpers, '_send', lambda req: {'dialog': None})
+	capture.install()
+	helpers.scroll(1, 1, dy=300)
+	assert sent == ['Input.dispatchMouseEvent', 'Runtime.evaluate', *(['Target.activateTarget'] if activated else [])]
+	sent.clear()
+	acks_at_once[0] = True
+	monkeypatch.setattr(capture, 'WHEEL_ACK_S', 60)
+	helpers.scroll(1, 1, dy=300)
+	assert sent == ['Input.dispatchMouseEvent']
+
+
+def test_cli_scroll_works_on_a_hidden_tab_of_a_headless_browser(daemon):
+	"""scroll() after new_tab() on our own headless Chromium waited 20 s and raised _IPCResponseTimeout, unscrolled."""
+	code = """
+import time
+from browser_use.repl import capture
+capture.install()
+from browser_harness.helpers import *
+new_tab('data:text/html,<div style=height:5000px></div>'); wait_for_load()
+before = js('document.visibilityState'); started = time.time()
+scroll(100, 100, dy=300); took = time.time() - started
+end = time.time() + 5
+while js('scrollY') < 300 and time.time() < end: time.sleep(0.05)
+print(before, took < 10, js('scrollY'))
+"""
+	r = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, timeout=90, env={**os.environ, **daemon})
+	assert r.returncode == 0, r.stderr
+	assert r.stdout.split()[-3:] == ['hidden', 'True', '300'], r.stdout
+
+
 @pytest.mark.parametrize('opened_by', ['before', 'this call'])
 def test_cli_and_mcp_cdp_calls_on_a_page_a_dialog_froze_say_so(monkeypatch, opened_by):
 	"""Review: with 20 s and no dialog check, every js() or click on a page an alert() froze waited 20 s and ended in a
