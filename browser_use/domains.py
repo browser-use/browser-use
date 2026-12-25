@@ -32,6 +32,7 @@ import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
+from functools import cached_property
 from typing import Any, NamedTuple
 from urllib.parse import unquote, urlsplit
 
@@ -211,6 +212,37 @@ class DomainRules:
 	def __bool__(self) -> bool:
 		return bool(self.allowed or self.prohibited or self.block_ips)
 
+	@cached_property
+	def _bare_hosts(self) -> frozenset[str] | None:
+		"""The hosts of the list in force, canonical (allowed: with the www ones), when every pattern is a bare host: one
+		lookup instead of a scan. None when a pattern has a scheme, a port or a '*'."""
+		hosts: set[str] = set()
+		for pattern in self.allowed or self.prohibited:
+			p = pattern.strip()
+			p_host, p_port = _split_port(p)
+			if '://' in p or '*' in p or p_port:
+				return None
+			try:
+				h = canonical_host(p_host)
+			except ValueError:  # malformed pattern: preserve short-circuiting of the original scan
+				return None
+			hosts.add(h)
+			if self.allowed and p_host.count('.') == 1:
+				hosts.add(f'www.{h}')
+		return frozenset(hosts)
+
+	def _matches(self, u: Url) -> bool:
+		"""any(pattern_matches(...)) over the list in force: allowed, else prohibited (with subdomains)."""
+		hosts = self._bare_hosts
+		if hosts is None or len(u.host) > 253:  # bound suffix enumeration even for non-DNS input
+			return any(pattern_matches(p, u, subdomains=not self.allowed) for p in self.allowed or self.prohibited)
+		if u.scheme not in WEB:
+			return False
+		if self.allowed:
+			return u.host in hosts
+		labels = u.host.split('.')
+		return any('.'.join(labels[i:]) in hosts for i in range(len(labels)))
+
 	def blocked(self, url: str) -> str | None:
 		"""None when the browser may open url, else the one-line reason the model sees."""
 		url = str(url)
@@ -224,9 +256,8 @@ class DomainRules:
 		if self.block_ips and is_ip(u.host):
 			return f'blocked: {u.host} is an IP address (block_ip_addresses=True)'
 		if self.allowed:
-			ok = any(pattern_matches(p, u) for p in self.allowed)
-			return None if ok else f'blocked: {u.host} is not in allowed_domains ({self._list(self.allowed)})'
-		if any(pattern_matches(p, u, subdomains=True) for p in self.prohibited):
+			return None if self._matches(u) else f'blocked: {u.host} is not in allowed_domains ({self._list(self.allowed)})'
+		if self.prohibited and self._matches(u):
 			return f'blocked: {u.host} is in prohibited_domains ({self._list(self.prohibited)})'
 		return None
 

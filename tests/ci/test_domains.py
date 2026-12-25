@@ -16,8 +16,8 @@ import pytest
 from pydantic_ai.messages import ModelRequest, ToolReturnPart
 from websockets.sync.client import connect
 
-from browser_use import Agent, Browser
-from browser_use.domains import DomainRules, Guard, disallowed_tabs, sweep
+from browser_use import Agent, Browser, domains
+from browser_use.domains import DomainRules, Guard, disallowed_tabs, parse_url, pattern_matches, sweep
 from browser_use.repl import Repl
 from tests.ci.conftest import script
 
@@ -141,6 +141,41 @@ def test_large_lists_and_sets_keep_patterns():
 	assert not ok('https://mail.google.com', prohibited=p) and ok('https://blocked100.com', prohibited=p)
 	a = [f'allowed{i}.com' for i in range(100)]
 	assert ok('https://www.allowed0.com', a) and ok('https://allowed99.com', a) and not ok('https://example.com', a)
+
+
+@pytest.mark.parametrize('option', ['allowed', 'prohibited'])
+def test_bare_hosts_are_canonicalized_once_per_rules(monkeypatch, option):
+	"""Every check canonicalized every pattern again: 46 ms per URL against 10k bare hosts."""
+	calls = []
+	real = domains.canonical_host
+	monkeypatch.setattr(domains, 'canonical_host', lambda host: calls.append(host) or real(host))
+	patterns = [f'site{i}.com' for i in range(50)]
+	rules = DomainRules.of(patterns) if option == 'allowed' else DomainRules.of(prohibited=patterns)
+	rules.blocked('https://other.com/')
+	calls.clear()
+	assert (rules.blocked('https://www.site49.com/') is None) == (option == 'allowed')
+	assert calls == ['www.site49.com']  # the URL's own host only
+
+
+def test_later_malformed_host_does_not_break_an_earlier_match():
+	assert DomainRules.of(['example.com', 'a\x00.1']).blocked('https://example.com/') is None
+
+
+def test_the_bare_host_lookup_agrees_with_pattern_matches():
+	bare = ['example.com', ' Example.ORG. ', 'mail.example.net', 'a.co.uk', 'localhost', 'port.com:', 'faß.de', '0x7f.1', '::1',
+			'[2001:db8::1]', '.dot.com', 'com.', '.']  # fmt: skip
+	other = ['*.example.com', 'https://example.com', 'localhost:8080', 'ftp://*']
+	hosts = ['example.com', 'example.org', 'mail.example.net', 'a.co.uk', 'localhost', 'port.com', 'xn--fa-hia.de', '127.0.0.1',
+			 '[::1]', '[2001:db8::1]', 'dot.com', '.dot.com', 'com', 'net', 'notexample.com', 'a.' * 130 + 'example.com', 'example.com.evil.io', '.', 'x..']  # fmt: skip
+	hosts += [f'{sub}.{h}' for sub in ('www', 'a.b') for h in hosts if '[' not in h]
+	urls = [f'{scheme}://{h}{port}/' for scheme in ('http', 'https', 'ftp') for h in hosts for port in ('', ':8080')]
+	for patterns in [[p] for p in bare] + [bare, *([*bare, p] for p in other)]:
+		allowed, prohibited = DomainRules.of(patterns), DomainRules.of(prohibited=patterns)
+		for url in urls:
+			u = parse_url(url)
+			assert u is not None, url
+			assert (allowed.blocked(url) is None) == any(pattern_matches(p, u) for p in patterns), (patterns, url)
+			assert (prohibited.blocked(url) is not None) == any(pattern_matches(p, u, True) for p in patterns), (patterns, url)
 
 
 # 0.x test_ip_blocking.py
