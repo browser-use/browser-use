@@ -585,14 +585,11 @@ class BrowserLoop(AbstractCapability[Session]):
 		# instead (bu-pi answers the bad call and goes on; max_steps bounds it), so the call takes the normal
 		# validation path and its retry prompt, as it did before 2.80.
 		if response.finish_reason == 'length' and response.parts and isinstance(call := response.parts[-1], ToolCallPart):
-			args = call.args
-			cut_off = not args
-			if isinstance(args, str) and args:
-				try:
-					json.loads(args)
-				except ValueError:
-					cut_off = True
-			if cut_off:
+			try:
+				call.args_as_dict(raise_if_invalid=True)
+			except (ValueError, AssertionError):  # malformed JSON or a non-object
+				return replace(response, finish_reason='tool_call')
+			if not call.args:
 				return replace(response, finish_reason='tool_call')
 		return response
 

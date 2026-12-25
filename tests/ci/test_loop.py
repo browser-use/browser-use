@@ -923,6 +923,19 @@ async def test_unknown_tool_names_are_retried_without_ending_the_run(tmp_path):
 	assert "Unknown tool name: 'code'" in str(seen[3][-1].parts[0].content)
 
 
+async def test_length_limited_non_object_arguments_are_recorded_as_a_retryable_call(tmp_path):
+	def fn(messages, info: AgentInfo):
+		if len(messages) == 1:
+			return ModelResponse(parts=[ToolCallPart('python', '[]')], finish_reason='length')
+		return ModelResponse(parts=[ToolCallPart('finish', {'result': 'ok', 'success': True})])
+
+	agent = build_agent(FunctionModel(fn))
+	result = await run(agent, 'task', Session(repl=FakeRepl(tmp_path)), 'function:x')
+	assert result.status == 'completed'
+	response = result.messages[1]
+	assert isinstance(response, ModelResponse) and response.finish_reason == 'tool_call'
+
+
 async def test_repeated_bad_tool_arguments_do_not_end_the_run(tmp_path):
 	"""python and custom Tools had one retry of their own: two rejected calls in a row (a cell truncated at the output
 	cap, a JSON slip, a wrong key) ended the run with UnexpectedModelBehavior / IncompleteToolCall."""
