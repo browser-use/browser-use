@@ -502,6 +502,8 @@ def test_worker_requests_do_not_hold_settle_open():
 	bu = object.__new__(AxHelpers)
 	bu.inflight = {}
 	bu.last_net = {}
-	for request_id, loader_id in [('worker', ''), ('page', 'loader')]:
-		bu._observe('Network.requestWillBeSent', {'type': 'Script', 'requestId': request_id, 'loaderId': loader_id}, 'tab')
-	assert set(bu.inflight['tab']) == {'page'}
+	bu._observe('Network.requestWillBeSent', {'type': 'Script', 'requestId': 'worker', 'loaderId': ''}, 'tab')
+	assert 'tab' not in bu.last_net
+	for kind, loader_id in [('Preflight', ''), ('Script', 'loader')]:
+		bu._observe('Network.requestWillBeSent', {'type': kind, 'requestId': kind, 'loaderId': loader_id}, 'tab')
+	assert set(bu.inflight['tab']) == {'Preflight', 'Script'}

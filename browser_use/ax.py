@@ -350,13 +350,10 @@ class AxHelpers:
 		m = self.inflight.setdefault(session, {})
 		if method == 'Network.requestWillBeSent':
 			# CDP reports a worker script with an empty loaderId. It finishes on another target.
-			if params.get('loaderId') != '' and params.get('type', '') not in (
-				'WebSocket',
-				'EventSource',
-				'Media',
-				'Ping',
-				'Manifest',
-			):
+			kind = params.get('type', '')
+			if kind == 'Script' and params.get('loaderId') == '':
+				return
+			if kind not in ('WebSocket', 'EventSource', 'Media', 'Ping', 'Manifest'):
 				m[params.get('requestId')] = now()
 		elif method in ('Network.loadingFinished', 'Network.loadingFailed'):
 			m.pop(params.get('requestId'), None)
