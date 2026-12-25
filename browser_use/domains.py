@@ -214,9 +214,9 @@ class DomainRules:
 	def _bare_hosts(self) -> frozenset[str] | None:
 		"""Every host the list in force matches (allowed: plus www. for a one-dot pattern), canonical, when each pattern is
 		a bare host: pattern_matches then only compares hosts, and a set lookup decides as the scan does. None (scan) for
-		a scheme, a port, a '*', a pattern canonical_host rejects, or a list that is not a tuple of str. Built on first
+		a scheme, a path, a port, a '*', a pattern canonical_host rejects, or a list that is not a tuple of str. Built on first
 		use and kept for these exact list objects: a list replaced later is indexed again."""
-		cached = self.__dict__.get('_index')
+		cached = self.__dict__.get('_index_cache')
 		if cached is None or cached[0] is not self.allowed or cached[1] is not self.prohibited:
 			patterns = self.allowed or self.prohibited
 			hosts: frozenset[str] | None = None
@@ -226,7 +226,7 @@ class DomainRules:
 				except Exception:  # the scan raises or short-circuits as before
 					hosts = None
 			cached = (self.allowed, self.prohibited, hosts)
-			object.__setattr__(self, '_index', cached)  # frozen dataclass: a cache, not a field
+			object.__setattr__(self, '_index_cache', cached)  # frozen dataclass: a cache, not a field
 		return cached[2]
 
 	@staticmethod
@@ -237,7 +237,7 @@ class DomainRules:
 				return None
 			p = pattern.strip()
 			p_host, p_port = _split_port(p)
-			if '://' in p or '*' in p or p_port:  # the only pattern_matches branches that are not a host comparison
+			if '/' in p or '*' in p or p_port:  # schemes, paths, globs and ports need the full parser
 				return None
 			h = canonical_host(p_host)
 			hosts.add(h)
