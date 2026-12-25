@@ -160,7 +160,7 @@ async def live(ws: WebSocket):
 						with suppress(ProcessLookupError):
 							os.killpg(proc.pid, signal.SIGKILL)
 						await proc.wait()
-					with suppress(RuntimeError, OSError):
+					with suppress(RuntimeError, OSError, WebSocketDisconnect):
 						await ws.close(code=1000)
 	finally:
 		live_count -= 1
