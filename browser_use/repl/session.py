@@ -173,9 +173,16 @@ def secret_forms(values: Secrets) -> list[tuple[str, str]]:
 		if len(value) >= 4:  # encodings of a 1-3 character value would redact ordinary text
 			b = value.encode()
 			b64 = base64.b64encode(b).decode()
-			for form in (value[::-1], b64, b64.rstrip('='), base64.urlsafe_b64encode(b).decode(), b.hex(), b.hex().upper(),
-						 urllib.parse.quote(value, safe=''), urllib.parse.quote_plus(value)):  # fmt: skip
+			for form in (value[::-1], b64, b64.rstrip('='), base64.urlsafe_b64encode(b).decode(), b.hex(), b.hex().upper()):
 				forms.setdefault(form, name)
+			for quoted in (
+				urllib.parse.quote(value, safe=''),
+				urllib.parse.quote_plus(value),
+				urllib.parse.quote(value, safe="!~*'()"),  # JavaScript encodeURIComponent
+			):
+				forms.setdefault(quoted, name)
+				# Lowercase only the percent escapes, preserving literal letters.
+				forms.setdefault(re.sub(r'%[0-9A-F]{2}', lambda m: m[0].lower(), quoted), name)
 		if len(value) >= 6:  # shorter values give cores of 4-6 characters, which occur by chance in any base64 blob
 			for text in dict.fromkeys((value, escaped[0])):  # as is, and as it sits in base64 of JSON
 				for form in _base64_cores(text.encode()):

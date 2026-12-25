@@ -117,8 +117,9 @@ async def test_timeout_returns_partial(daemon, tmp_path):
 
 async def test_screenshots_pruned_in_one_batch(daemon, tmp_path, monkeypatch):
 	monkeypatch.setattr(loop, 'PRUNE_IMAGES_AT', 3)
-	shot = ('python', {'code': "new_tab('data:text/html,<h1>x</h1>') if not list_tabs(False) else None\nscreenshot()\n'shot'"})
-	result, seen = await go(daemon, tmp_path, [shot, shot, shot, shot, ('finish', {'success': True, 'result': 'ok'})])
+	first = ('python', {'code': "new_tab('data:text/html,<h1>x</h1>'); screenshot(); 'shot'"})
+	shot = ('python', {'code': "screenshot(); 'shot'"})
+	result, seen = await go(daemon, tmp_path, [first, shot, shot, shot, ('finish', {'success': True, 'result': 'ok'})])
 	assert result.output == 'ok'
 	returns = [
 		p for m in result.messages for p in getattr(m, 'parts', []) if isinstance(p, ToolReturnPart) and p.tool_name == 'python'
