@@ -430,6 +430,15 @@ def _shutdown_daemon(name: str) -> bool:
 			c.settimeout(20.0)  # a cloud daemon stops its browser first (one API call, 15 s timeout)
 			if ipc.request(c, token, {'meta': 'shutdown'}).get('ok'):
 				return True
+			# It answered, but could not stop its cloud browser (it has no key when only the model was given one, or the API
+			# fails). It keeps running, so restart_daemon would wait 15 s for its exit and then send this same SIGTERM. The
+			# caller stops the browser itself.
+			if (pid := ipc.identify(name, timeout=5.0)) is not None:
+				os.kill(pid, signal.SIGTERM)
+				ipc.cleanup_endpoint(name)
+				ipc.clear_remote_marker(name)  # the daemon only clears it on an acknowledged shutdown
+				ipc.pid_path(name).unlink(missing_ok=True)
+				return False
 		finally:
 			c.close()
 	except Exception:  # - fall back to the slow, forceful path
