@@ -494,3 +494,14 @@ async def test_agent_ultrafast_end_to_end(chrome, site, tmp_path):
 	text = ret.content[0]
 	assert re.search(r'\[ok\] click \[\d+\] button "Go" -> page changed\n\[state\] Act', text), text
 	assert '\nClicked\n' in text
+
+
+def test_worker_requests_do_not_hold_settle_open():
+	from browser_use.ax import AxHelpers
+
+	bu = object.__new__(AxHelpers)
+	bu.inflight = {}
+	bu.last_net = {}
+	for request_id, loader_id in [('worker', ''), ('page', 'loader')]:
+		bu._observe('Network.requestWillBeSent', {'type': 'Script', 'requestId': request_id, 'loaderId': loader_id}, 'tab')
+	assert set(bu.inflight['tab']) == {'page'}

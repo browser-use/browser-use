@@ -349,7 +349,14 @@ class AxHelpers:
 				self.nav_errors[session] = str(params['errorText'])
 		m = self.inflight.setdefault(session, {})
 		if method == 'Network.requestWillBeSent':
-			if params.get('type', '') not in ('WebSocket', 'EventSource', 'Media', 'Ping', 'Manifest'):
+			# CDP reports a worker script with an empty loaderId. It finishes on another target.
+			if params.get('loaderId') != '' and params.get('type', '') not in (
+				'WebSocket',
+				'EventSource',
+				'Media',
+				'Ping',
+				'Manifest',
+			):
 				m[params.get('requestId')] = now()
 		elif method in ('Network.loadingFinished', 'Network.loadingFailed'):
 			m.pop(params.get('requestId'), None)
