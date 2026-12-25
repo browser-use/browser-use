@@ -234,7 +234,7 @@ async def test_transient_provider_error_is_retried_once(tmp_path, monkeypatch, e
 	from types import SimpleNamespace
 
 	from pydantic_ai import exceptions as x
-	from pydantic_ai.models.openai import _response_error  # pyright: ignore[reportPrivateUsage]
+	from pydantic_ai.models.openai._errors import response_error as _response_error  # pyright: ignore[reportPrivateUsage]
 
 	make = {
 		'rate': lambda: x.ModelRateLimitError('grok-4.7', 'The model is currently at capacity', retry_after=2),
@@ -922,6 +922,19 @@ async def test_unknown_tool_names_are_retried_without_ending_the_run(tmp_path):
 	result = await run(build_agent(model), 'task', Session(repl=FakeRepl(tmp_path)), 'function:x')
 	assert result.status == 'completed' and result.output == 'ok', result.error
 	assert "Unknown tool name: 'code'" in str(seen[3][-1].parts[0].content)
+
+
+async def test_length_limited_non_object_arguments_are_recorded_as_a_retryable_call(tmp_path):
+	def fn(messages, info: AgentInfo):
+		if len(messages) == 1:
+			return ModelResponse(parts=[ToolCallPart('python', '[]')], finish_reason='length')
+		return ModelResponse(parts=[ToolCallPart('finish', {'result': 'ok', 'success': True})])
+
+	agent = build_agent(FunctionModel(fn))
+	result = await run(agent, 'task', Session(repl=FakeRepl(tmp_path)), 'function:x')
+	assert result.status == 'completed'
+	response = result.messages[1]
+	assert isinstance(response, ModelResponse) and response.finish_reason == 'tool_call'
 
 
 async def test_repeated_bad_tool_arguments_do_not_end_the_run(tmp_path):

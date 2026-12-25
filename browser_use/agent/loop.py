@@ -578,6 +578,22 @@ class BrowserLoop(AbstractCapability[Session]):
 		finally:
 			hooks.remove(count)
 
+	async def after_model_request(
+		self, ctx: RunContext[Session], *, request_context: ModelRequestContext, response: ModelResponse
+	) -> ModelResponse:
+		# pydantic-ai 2.80 raises IncompleteToolCall for a tool call the token limit cut off, ending the run:
+		# re-prompting at the same limit would only cut it off again. Here the model can send a shorter cell
+		# instead (bu-pi answers the bad call and goes on; max_steps bounds it), so the call takes the normal
+		# validation path and its retry prompt, as it did before 2.80.
+		if response.finish_reason == 'length' and response.parts and isinstance(call := response.parts[-1], ToolCallPart):
+			try:
+				call.args_as_dict(raise_if_invalid=True)
+			except (ValueError, AssertionError):  # malformed JSON or a non-object
+				return replace(response, finish_reason='tool_call')
+			if not call.args:
+				return replace(response, finish_reason='tool_call')
+		return response
+
 	async def before_model_request(self, ctx: RunContext[Session], request_context: ModelRequestContext):
 		s = ctx.deps
 		s.compact_on_retry = False
