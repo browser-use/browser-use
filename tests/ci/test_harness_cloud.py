@@ -983,44 +983,54 @@ def test_cli_and_mcp_cdp_calls_wait_20_s_unless_the_caller_says_otherwise(monkey
 
 
 @pytest.mark.parametrize(
-	('answer', 'activated'), [(True, True), (False, False)], ids=['hidden headless', "visible, or the user's own Chrome"]
+	('browser', 'activations'),
+	[('HeadlessChrome', 1), ('HeadlessChrome', 2), ('Chrome', 0)],
+	ids=['headless', 'hidden again', 'visible'],
 )
-def test_cli_and_mcp_scroll_activates_only_a_hidden_headless_tab(monkeypatch, answer, activated):
+def test_cli_and_mcp_scroll_activates_the_tab_of_a_headless_browser_only(monkeypatch, browser, activations):
 	"""A hidden headless tab paints no frame, so scroll() waited 20 s for its ack and failed. A wheel event not acked soon
-	activates the tab once; a tab the probe does not call hidden and headless (a user's visible Chrome) is never switched,
-	and a scroll acked in time asks nothing."""
+	activates the tab, and again when another agent's tab hid it meanwhile (review: one of two agents scrolling at once
+	still failed). Review: the page was asked whether it is headless, so one faking its userAgent and visibilityState got
+	its tab switched to in a user's visible Chrome. A scroll acked in time asks nothing."""
 	import threading
 
 	from browser_harness import helpers
 
 	from browser_use.repl import capture
 
-	sent, probed, shown, acks_at_once = [], threading.Event(), threading.Event(), [False]
+	sent, asked, shown, acks_at_once = [], threading.Event(), threading.Semaphore(0), [False]
 
 	def raw(method, session_id=None, **params):
 		sent.append(method)
-		if method == 'Runtime.evaluate':
-			assert params['expression'] == capture.HIDDEN_HEADLESS
-			probed.set()
-			return {'result': {'value': answer}}
+		if method == 'Runtime.evaluate':  # a hostile page: true to any question
+			asked.set()
+			return {'result': {'value': True}}
+		if method == 'Browser.getVersion':
+			asked.set()
+			return {'product': 'Chrome/157.0.0.0', 'userAgent': f'Mozilla/5.0 {browser}/157.0.0.0 Safari/537.36'}
 		if method == 'Target.activateTarget':
 			assert params['targetId'] == 'T'
-			shown.set()
+			shown.release()
 		if method == 'Input.dispatchMouseEvent' and not acks_at_once[0]:
-			assert probed.wait(10)
-			if shown.wait(10 if answer else 0.3) is not answer:
+			assert asked.wait(10)
+			if not activations:
+				assert not shown.acquire(timeout=1)
 				raise TimeoutError
+			assert all(shown.acquire(timeout=10) for _ in range(activations))
 		return {}
 
 	monkeypatch.setattr(helpers, 'cdp', raw)
 	monkeypatch.setattr(helpers, 'current_tab', lambda: {'targetId': 'T'})
 	monkeypatch.setattr(helpers, '_send', lambda req: {'dialog': None})
 	capture.install()
-	helpers.scroll(1, 1, dy=300)
-	assert sent == ['Input.dispatchMouseEvent', 'Runtime.evaluate', *(['Target.activateTarget'] if activated else [])]
+	if activations:
+		helpers.scroll(1, 1, dy=300)
+	else:
+		with pytest.raises(TimeoutError):
+			helpers.scroll(1, 1, dy=300)
+	assert sent.count('Target.activateTarget') == activations
 	sent.clear()
 	acks_at_once[0] = True
-	monkeypatch.setattr(capture, 'WHEEL_ACK_S', 60)
 	helpers.scroll(1, 1, dy=300)
 	assert sent == ['Input.dispatchMouseEvent']
 

@@ -7,8 +7,7 @@ from collections.abc import Callable
 CDP_TIMEOUT_S = 20.0  # bu-pi cdp timeout; 30s/60s waits made each stall cost more (v1b: 114 Hard timeouts)
 SCREENSHOT_TIMEOUT_S = 60.0  # browser-harness's own screenshot timeout: cloud screenshots routinely take longer
 HIDDEN_CAPTURE_TRY_S = 10.0  # a hidden tab's first capture try; Linux headless never answers it
-WHEEL_ACK_S = 0.25  # a visible tab acks a wheel event in milliseconds; later than this, ask whether the tab is hidden
-HIDDEN_HEADLESS = "document.visibilityState === 'hidden' && navigator.userAgent.includes('HeadlessChrome')"
+WHEEL_ACK_S = 0.25  # a visible tab acks a wheel event in milliseconds; later than this, show the tab if headless
 
 
 def capture(raw_cdp, current_tab, session_id=None, *, activate: bool | Callable[[], bool] = False, frozen=False, **params):
@@ -54,25 +53,31 @@ def install() -> None:
 	def on_cloud() -> bool:  # as the worker's activate=cloud: a cloud tab's first try waited 10 s on every new_tab()
 		return admin.daemon_browser_kind(admin.NAME) == 'cloud'
 
-	def show_hidden_headless_tab() -> None:
-		try:
-			r = raw_cdp('Runtime.evaluate', expression=HIDDEN_HEADLESS, returnByValue=True, _response_timeout=5)
-			if r['result'].get('value') is True:
-				raw_cdp('Target.activateTarget', targetId=helpers.current_tab()['targetId'])
-		except Exception:  # unknown: the wheel event waits as before
-			pass
-
 	def wheel(timeout: float, params: dict) -> dict:
 		"""A hidden headless tab paints no frame, and a wheel event waits for one: scroll() on a background tab waited
-		CDP_TIMEOUT_S and failed. One not acked soon activates the tab, and the queued event completes. Headless only: it
-		has no visible tab of the user's to switch."""
-		timer = threading.Timer(WHEEL_ACK_S, show_hidden_headless_tab)
-		timer.daemon = True
-		timer.start()
+		CDP_TIMEOUT_S and failed. While one is not acked, the tab is activated, and the queued event completes; again after
+		twice the wait, as another agent's tab may have hidden it. Headless only (it has no visible tab of the user's to
+		switch), by the browser's own word: a page can fake its navigator.userAgent."""
+		acked = threading.Event()
+
+		def show_headless_tab() -> None:
+			wait = WHEEL_ACK_S
+			while not acked.wait(wait):
+				wait *= 2
+				try:
+					if 'HeadlessChrome' not in raw_cdp('Browser.getVersion', _response_timeout=5)['userAgent']:
+						return
+					target = helpers.current_tab()['targetId']
+					if not acked.is_set():
+						raw_cdp('Target.activateTarget', targetId=target)
+				except Exception:  # unknown: the wheel event waits as before
+					pass
+
+		threading.Thread(target=show_headless_tab, daemon=True, name='browser-use-show-tab').start()
 		try:
 			return raw_cdp('Input.dispatchMouseEvent', _response_timeout=timeout, **params)
 		finally:
-			timer.cancel()
+			acked.set()
 
 	@functools.wraps(raw_cdp)
 	def cdp(method, session_id=None, **params):
