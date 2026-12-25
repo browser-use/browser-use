@@ -189,7 +189,7 @@ raises while it is set.
 | `'mail.example.com'` | exactly that host |
 | `'*.example.com'` | example.com and every subdomain, http and https |
 | `'https://example.com'` | that scheme and host on the default port (in `prohibited_domains`: on every port); a path in the pattern is a path prefix |
-| `'https://*.example.com'`, `'http*://example.com/*'`, `'brave://*'` | globs on scheme, host and path |
+| `'https://*.example.com'`, `'http*://example.com/*'`, `'brave://*'` | globs on scheme, host and path. A partial host glob like `app*.example.com` matches within one label. `https://*.example.com` requires one or more subdomain labels |
 | `'localhost:8080'` | that host and port (new: 0.x never matched a port) |
 
 As in 0.x: `about:blank`, the new tab page, `data:` and `blob:` URLs are always allowed; URLs without a host

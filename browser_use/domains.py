@@ -128,13 +128,21 @@ def _split_port(host: str) -> tuple[str, str]:
 	return host, ''
 
 
-def _glob(pattern: str) -> str:
-	"""A host glob with every label that has no '*' canonical ('*.bücher.de' -> '*.xn--bcher-kva.de')."""
-	return '.'.join(label.lower() if '*' in label else canonical_host(label) for label in pattern.split('.'))
-
-
-def _host_matches(host: str, pattern: str) -> bool:
-	return fnmatchcase(host, _glob(pattern)) if '*' in pattern else host == canonical_host(pattern)
+def _host_matches(host: str, pattern: str, *, bare: bool = False) -> bool:
+	"""Only a whole-host '*' or an explicit '*.domain' can span multiple labels."""
+	if pattern == '*':
+		return True
+	if '*' not in pattern:
+		return host == canonical_host(pattern)
+	if pattern.startswith('*.') and '*' not in pattern[2:]:
+		base = canonical_host(pattern[2:])
+		return (bare and host == base) or host.endswith(f'.{base}')
+	labels = host.split('.')
+	parts = pattern.split('.')
+	return len(labels) == len(parts) and all(
+		fnmatchcase(label, part.lower()) if '*' in part else label == canonical_host(part)
+		for label, part in zip(labels, parts, strict=True)
+	)
 
 
 def pattern_matches(pattern: str, u: Url, subdomains: bool = False) -> bool:
@@ -146,7 +154,7 @@ def pattern_matches(pattern: str, u: Url, subdomains: bool = False) -> bool:
 		p_scheme, rest = p.split('://', 1)
 		p_host, slash, p_path = rest.partition('/')
 		p_host, p_port = _split_port(p_host)
-		if not fnmatchcase(u.scheme, p_scheme.lower()) or not (p_host == '*' or _host_matches(u.host, p_host)):
+		if not fnmatchcase(u.scheme, p_scheme.lower()) or not _host_matches(u.host, p_host):
 			return False
 		port = u.port or DEFAULT_PORT.get(u.scheme, '')
 		if p_port:
@@ -164,11 +172,8 @@ def pattern_matches(pattern: str, u: Url, subdomains: bool = False) -> bool:
 	p_host, p_port = _split_port(p)
 	if p_port and (u.port or DEFAULT_PORT[u.scheme]) != p_port:
 		return False
-	if p_host.startswith('*.'):
-		base = canonical_host(p_host[2:])
-		return u.host == base or u.host.endswith(f'.{base}')
 	if '*' in p_host:
-		return fnmatchcase(u.host, _glob(p_host))
+		return _host_matches(u.host, p_host, bare=True)
 	h = canonical_host(p_host)
 	if subdomains:
 		return u.host == h or u.host.endswith(f'.{h}')
