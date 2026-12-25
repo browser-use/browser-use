@@ -124,10 +124,10 @@ Ultrafast: the global `bu` in the python REPL. Each model call costs ~1 s, so ch
 - alert/confirm/prompt/beforeunload dialogs are accepted automatically; their text is printed as [dialog ...].
 """
 
-# URL, title, document identity, a counter of DOM mutations (style aside) and form input/change events. Same-origin
-# iframes (any depth) count as the page: Pi watched only the top document, so a click in jqueryui.com's datepicker iframe
-# printed "no change" while the calendar moved. A frame document the probe has not seen yet (a frame navigated) is a
-# change too. Cross-origin frames cannot be watched from here.
+# URL, title, document identity, a counter of DOM mutations (style and SVG loops aside) and form input/change events.
+# Same-origin iframes (any depth) count as the page: Pi watched only the top document, so a click in jqueryui.com's
+# datepicker iframe printed "no change" while the calendar moved. A frame document the probe has not seen yet (a frame
+# navigated) is a change too. Cross-origin frames cannot be watched from here.
 PROBE_JS = r"""() => {
   const w = window;
   const watch = (win, counted) => {
@@ -141,12 +141,25 @@ PROBE_JS = r"""() => {
     // A style change counts only as the first on its element in 200 ms: a menu shown via style.display is a
     // change, an animation loop goes quiet.
     const styled = new WeakMap();
+    // SVG attributes (Lottie redraws transform every frame) follow the same rule, but only once their element has been
+    // redrawn for a second without a 200 ms pause: chart entrances and quick toggles count in full.
+    const drawn = new WeakMap();
     new MutationObserver((records) => {
       const now = performance.now();
       let real = false;
       for (const r of records) {
         // Writing an attribute's current value changes nothing (Google Flights rewrites a class every frame).
         if (r.attributeName && r.oldValue === r.target.getAttributeNS(r.attributeNamespace, r.attributeName)) continue;
+        if (r.attributeName && r.attributeName !== 'style' && r.target.namespaceURI === 'http://www.w3.org/2000/svg') {
+          const d = drawn.get(r.target) ?? {at: -1e9, since: now, loop: false};
+          drawn.set(r.target, d);
+          const resumed = now - d.at > 200;
+          if (resumed) d.since = now;
+          d.at = now;
+          d.loop ||= now - d.since > 1000;
+          if (resumed || !d.loop) real = true;
+          continue;
+        }
         if (r.attributeName !== 'style') real = true;
         else if (now - (styled.get(r.target) ?? -1e9) > 200) real = true;
         if (r.attributeName === 'style') styled.set(r.target, now);
