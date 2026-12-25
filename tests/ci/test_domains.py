@@ -247,6 +247,13 @@ def test_host_glob_patterns_do_not_cross_domain_label_boundaries():
 	assert not ok('https://foo.example.com.evil.com/', ['https://*.exa?ple.com'])
 	# Bare/scheme wildcard '*' still matches all non-file web URLs
 	assert ok('https://any.example.com/', ['*']) and ok('https://any.example.com/', ['https://*'])
+	# prohibited_domains preserves full-host glob matching so label boundaries never weaken blocklists
+	assert not ok('https://evil.com/', prohibited=['*evil*'])
+	assert not ok('https://www.evil.com/', prohibited=['*evil.com'])
+	assert not ok('https://evil.co.uk/', prohibited=['evil.*'])
+	assert not ok('https://evil.com/', prohibited=['https://*evil*'])
+	assert not ok('https://foo.example.com/', prohibited=['https://*.exa?ple.com'])
+	assert ok('https://good.com/', prohibited=['*evil*', '*evil.com', 'evil.*'])
 
 
 def test_dot_segments_cannot_escape_a_path_prefix():

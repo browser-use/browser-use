@@ -133,10 +133,12 @@ def _glob(pattern: str) -> str:
 	return '.'.join(label.lower() if '*' in label else canonical_host(label) for label in pattern.split('.'))
 
 
-def _host_matches(host: str, pattern: str) -> bool:
+def _host_matches(host: str, pattern: str, subdomains: bool = False) -> bool:
 	if '*' not in pattern:
 		return host == canonical_host(pattern)
 	if pattern.strip('*') == '':
+		return True
+	if subdomains and fnmatchcase(host, _glob(pattern)):
 		return True
 	if pattern.startswith('*.') and '*' not in pattern[2:]:
 		suffix_labels = _glob(pattern[2:]).split('.')
@@ -161,7 +163,7 @@ def pattern_matches(pattern: str, u: Url, subdomains: bool = False) -> bool:
 		p_scheme, rest = p.split('://', 1)
 		p_host, slash, p_path = rest.partition('/')
 		p_host, p_port = _split_port(p_host)
-		if not fnmatchcase(u.scheme, p_scheme.lower()) or not _host_matches(u.host, p_host):
+		if not fnmatchcase(u.scheme, p_scheme.lower()) or not _host_matches(u.host, p_host, subdomains=subdomains):
 			return False
 		port = u.port or DEFAULT_PORT.get(u.scheme, '')
 		if p_port:
@@ -183,7 +185,7 @@ def pattern_matches(pattern: str, u: Url, subdomains: bool = False) -> bool:
 		base = canonical_host(p_host[2:])
 		return u.host == base or u.host.endswith(f'.{base}')
 	if '*' in p_host:
-		return _host_matches(u.host, p_host)
+		return _host_matches(u.host, p_host, subdomains=subdomains)
 	h = canonical_host(p_host)
 	if subdomains:
 		return u.host == h or u.host.endswith(f'.{h}')
