@@ -146,7 +146,7 @@ def no_daemon(monkeypatch):
 
 	calls = []
 	monkeypatch.setattr(admin, 'ensure_daemon', lambda *a, **k: calls.append(('start', k.get('name'), k.get('env'))))
-	monkeypatch.setattr(browser_mod, '_shutdown_daemon', lambda name: calls.append(('stop', name)))
+	monkeypatch.setattr(browser_mod, '_shutdown_daemon', lambda name, _: calls.append(('stop', name)))
 	yield calls
 	browser_mod._LIVE.clear()
 

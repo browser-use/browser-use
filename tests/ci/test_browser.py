@@ -1,6 +1,7 @@
 """Browser lifecycle with the Browser Use Cloud HTTP API and the harness daemon mocked. No network, no browser."""
 
 import json
+import os
 import subprocess
 import sys
 
@@ -1534,11 +1535,80 @@ async def test_cloud_daemon_knows_its_browser_id(cloud, monkeypatch):
 
 
 async def test_a_daemon_that_acknowledged_shutdown_already_stopped_the_cloud_browser(cloud, monkeypatch):
-	monkeypatch.setattr(browser_mod, '_shutdown_daemon', lambda name: True)
+	monkeypatch.setattr(browser_mod, '_shutdown_daemon', lambda name, stop_browser: True)
 	browser = Browser()
 	await browser.start()
 	await browser.stop()
 	assert browser.stopped and stops(cloud) == [] and not browser_mod._LIVE
+
+
+@pytest.fixture
+def keyless(chrome, monkeypatch):
+	"""A Browser whose real daemon has no key, as when only ChatBrowserUse(api_key=...) got one: its stop of the cloud
+	browser fails before any request. calls: what the parent did, in order."""
+	from browser_harness import admin
+
+	monkeypatch.delenv('BROWSER_USE_API_KEY', raising=False)
+	calls = []
+	monkeypatch.setattr(browser_mod, '_cloud', lambda *args: calls.append(args))
+	monkeypatch.setattr(admin, 'restart_daemon', lambda name=None, **k: calls.append('restart_daemon'))
+	browser = Browser()
+	browser.name = name = f'bunokey{os.getpid()}'
+	browser.id, browser._cloud_key = 'no-such-browser', ('model-key',)
+	browser._daemon_env = {'BU_CDP_WS': chrome['ws'], 'BU_BROWSER_ID': browser.id}
+	admin.ensure_daemon(name=name, env=browser._daemon_env)
+	yield browser, name, calls
+	browser_mod._LIVE.discard(browser)
+	browser_mod._kill_daemon(name)
+
+
+PATCH_STOP = ('/browsers/no-such-browser', 'PATCH', {'action': 'stop'}, 'model-key')
+
+
+@pytest.mark.chrome
+def test_stop_does_not_wait_for_a_daemon_that_has_no_key(keyless):
+	"""stop() waited 15 s in admin.restart_daemon for an exit that never came, before it stopped the (billed) browser
+	with the model's key."""
+	from browser_harness import _ipc as ipc
+
+	browser, name, calls = keyless
+	assert ipc.read_remote_marker(name)
+	assert browser._stop_now() and browser.stopped
+	assert calls == [PATCH_STOP]
+	assert ipc.identify(name) is None and ipc.read_remote_marker(name) is None
+
+
+@pytest.mark.chrome
+def test_a_failed_stop_for_a_daemon_that_has_no_key_still_waits_and_retries(keyless, monkeypatch):
+	"""Review: without restart_daemon's wait, a 10 s outage of the stop API left the cloud browser running."""
+	browser, _, calls = keyless
+
+	def cloud(*args):
+		calls.append(args)
+		if 'restart_daemon' not in calls:
+			raise RuntimeError('503')
+
+	monkeypatch.setattr(browser_mod, '_cloud', cloud)
+	assert browser._stop_now() and browser.stopped
+	assert calls == [PATCH_STOP, 'restart_daemon', PATCH_STOP]
+
+
+def test_a_daemon_whose_stop_request_failed_is_still_restarted(monkeypatch):
+	"""Review: a daemon with a key refuses on an API error too. It keeps restart_daemon's wait, then the retry."""
+	import socket
+
+	from browser_harness import _ipc as ipc
+	from browser_harness import admin
+
+	calls = []
+	monkeypatch.setattr(ipc, 'connect', lambda *a, **k: (socket.socket(), None))
+	error = 'failed to stop remote browser b1: HTTP Error 500: Internal Server Error'
+	monkeypatch.setattr(ipc, 'request', lambda *a: {'error': error})
+	monkeypatch.setattr(ipc, 'identify', lambda *a, **k: 2**30)
+	monkeypatch.setattr(os, 'kill', lambda *a: calls.append('killed at once'))
+	monkeypatch.setattr(admin, 'restart_daemon', lambda name: calls.append(name))
+	assert not browser_mod._shutdown_daemon('some-daemon', lambda: calls.append('stopped here'))
+	assert calls == ['some-daemon']
 
 
 def test_signal_handlers_are_installed_on_the_main_thread_after_a_start_on_another(monkeypatch):

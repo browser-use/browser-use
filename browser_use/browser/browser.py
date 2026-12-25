@@ -32,6 +32,7 @@ import urllib.parse
 import urllib.request
 import uuid
 import webbrowser
+from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
@@ -415,9 +416,10 @@ def _kill_daemon(name: str) -> None:
 		time.sleep(0.1)
 
 
-def _shutdown_daemon(name: str) -> bool:
+def _shutdown_daemon(name: str, stop_browser: Callable[[], None] | None = None) -> bool:
 	"""Ask our daemon to shut down without waiting for its process to exit. True when it acknowledged: a daemon
-	started with BU_BROWSER_ID acknowledges only once it stopped that cloud browser.
+	started with BU_BROWSER_ID acknowledges only once it stopped that cloud browser. stop_browser stops it from here,
+	for a daemon that has no key.
 
 	browser-harness 0.1.13 daemons exit ~20 s after acknowledging shutdown, and admin.restart_daemon waits 15 s for
 	that, which would add 15 s to every Agent.run(). The acknowledged daemon closes its tab and endpoint itself."""
@@ -428,8 +430,20 @@ def _shutdown_daemon(name: str) -> bool:
 		c, token = ipc.connect(name, timeout=5.0)
 		try:
 			c.settimeout(20.0)  # a cloud daemon stops its browser first (one API call, 15 s timeout)
-			if ipc.request(c, token, {'meta': 'shutdown'}).get('ok'):
+			reply = ipc.request(c, token, {'meta': 'shutdown'})
+			if reply.get('ok'):
 				return True
+			# Only the model was given a key, so the daemon can never stop its cloud browser or acknowledge: restart_daemon
+			# would wait 15 s for its exit, then send this same SIGTERM. A stop that fails here raises into that slow path,
+			# whose wait lets the caller's retries outlast a short API outage.
+			if stop_browser is not None and 'cloud-auth-required' in str(reply.get('error')):
+				stop_browser()
+				if (pid := ipc.identify(name, timeout=5.0)) is not None:
+					os.kill(pid, signal.SIGTERM)
+					ipc.cleanup_endpoint(name)
+					ipc.clear_remote_marker(name)  # the daemon only clears it on an acknowledged shutdown
+					ipc.pid_path(name).unlink(missing_ok=True)
+					return False
 		finally:
 			c.close()
 	except Exception:  # - fall back to the slow, forceful path
@@ -1113,6 +1127,10 @@ class Browser:
 			reset = []
 		return notices + reset, blocks + len(reset)
 
+	def _stop_cloud(self) -> None:
+		_cloud(f'/browsers/{self.id}', 'PATCH', {'action': 'stop'}, *self._cloud_key)
+		self.stopped = True
+
 	def _stop_now(self) -> bool:
 		"""Stop our daemon, then the cloud browser (PATCH stop ends billing and saves the profile).
 		False when the cloud browser could not be stopped: it stays owned, so stop() again or process exit retries."""
@@ -1134,7 +1152,8 @@ class Browser:
 				with contextlib.suppress(OSError):
 					os.unlink(tabs_file)
 			name, self.name, self._agent_tab = self.name, None, None
-			if name and _shutdown_daemon(name) and self.id and self._daemon_env.get('BU_BROWSER_ID') == self.id:
+			owns = self.use_cloud and self.id and self._daemon_env.get('BU_BROWSER_ID') == self.id
+			if name and _shutdown_daemon(name, self._stop_cloud if owns else None) and owns:
 				self.stopped = True  # the daemon stopped it before it acknowledged
 			launched, self._local = self._local, None
 			if launched is not None:  # after the daemon: it never reconnects to a Chrome that is going away
@@ -1150,8 +1169,7 @@ class Browser:
 				error: Exception | None = None
 				for attempt in range(3):
 					try:
-						_cloud(f'/browsers/{self.id}', 'PATCH', {'action': 'stop'}, *self._cloud_key)
-						self.stopped = True
+						self._stop_cloud()
 						break
 					except Exception as e:
 						error = e
