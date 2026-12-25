@@ -332,12 +332,16 @@ Check the local setup: browser-use --doctor"""
 
 
 def _run_install_command(argv: list[str]) -> int:
-	if any(arg in {'-h', '--help'} for arg in argv):
+	if argv in (['-h'], ['--help']):
 		print('usage: browser-use install')
 		print()
 		print("Install Playwright's Chromium (+ system dependencies on Linux) for Browser('chromium').")
 		print('Not needed for the default cloud browser or a Chrome you already have.')
 		return 0
+	if argv:
+		print('usage: browser-use install', file=sys.stderr)
+		print('browser-use install takes no arguments. See browser-use install --help.', file=sys.stderr)
+		return 2
 	import platform
 	import shutil
 	import subprocess
