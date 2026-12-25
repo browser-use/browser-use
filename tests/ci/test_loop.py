@@ -1248,3 +1248,51 @@ async def test_a_none_delivered_for_a_nullable_schema_is_the_result(tmp_path):
 	result = await run(build_agent(model, output_type=_Authors | None), 'task', session, 'function:x')
 	assert (len(seen), result.status, result.output, result.text, result.success) == (3, 'completed', None, 'null', False)
 	assert result.partial == {'authors': ['partial']}  # still there to read, never the result
+
+
+async def test_agent_history_list_exposes_budget_hit_and_finish_via_on_natural_completion(tmp_path):
+	model, _ = script(('python', {'code': 'x = 1'}), ('finish', {'result': 'done', 'success': True}))
+	result = await run(build_agent(model), 'task', Session(repl=FakeRepl(tmp_path)), 'function:x')
+	assert (result.status, result.success, result.final_result()) == ('completed', True, 'done')
+	assert (result.budget_hit, result.finish_via) == (None, 'finish')
+
+
+async def test_agent_history_list_exposes_budget_hit_on_max_steps_delivery(tmp_path):
+	model, _ = script(
+		('python', {'code': 'x = 1'}),
+		('python', {'code': 'x = 2'}),
+		('finish', {'result': 'partial answer', 'success': False}),
+	)
+	result = await run(build_agent(model), 'task', Session(repl=FakeRepl(tmp_path), max_steps=2), 'function:x')
+	assert (result.status, result.success, result.final_result()) == ('completed', False, 'partial answer')
+	assert (result.budget_hit, result.finish_via) == ('max_steps', 'finish')
+
+
+async def test_agent_history_list_exposes_budget_hit_on_timeout_delivery(tmp_path):
+	import asyncio
+
+	calls = 0
+
+	async def fn(_messages, _info: AgentInfo):
+		nonlocal calls
+		calls += 1
+		if calls == 1:
+			await asyncio.sleep(0.15)
+			return ModelResponse(parts=[ToolCallPart('python', {'code': 'x = 1'})])
+		return ModelResponse(parts=[ToolCallPart('finish', {'result': 'ran out of time', 'success': False})])
+
+	result = await run(build_agent(FunctionModel(fn)), 'task', Session(repl=FakeRepl(tmp_path), timeout_s=0.2), 'function:x')
+	assert (result.status, result.success, result.final_result()) == ('completed', False, 'ran out of time')
+	assert (result.budget_hit, result.finish_via) == ('timeout', 'finish')
+
+
+async def test_agent_history_list_exposes_budget_hit_and_clears_finish_via_on_timeout(tmp_path):
+	import asyncio
+
+	async def slow(_messages, _info: AgentInfo):
+		await asyncio.sleep(5)
+		return ModelResponse(parts=[ToolCallPart('finish', {'result': 'late', 'success': True})])
+
+	result = await run(build_agent(FunctionModel(slow)), 'task', Session(repl=FakeRepl(tmp_path), timeout_s=0.2), 'function:x')
+	assert (result.status, result.success, result.final_result()) == ('timeout', None, None)
+	assert (result.budget_hit, result.finish_via) == (None, None)
