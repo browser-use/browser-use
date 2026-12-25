@@ -288,20 +288,20 @@ async def test_a_summarizer_that_keeps_failing_is_not_asked_before_every_step(tm
 	assert asked == [4, 5, 6, 8, 12, 20, 22, 23, 24, 25] and checkpoint_text(agent_requests[21])
 
 
-@pytest.mark.parametrize('outage', range(1, 7))
-async def test_the_wait_ends_before_the_history_is_too_big_to_summarize(tmp_path, outage):
+@pytest.mark.parametrize('window,outage', [(128_000, 5), (128_000, 9), (128_000, 11), (64_000, 3), (64_000, 4)])
+async def test_the_wait_ends_before_the_history_is_too_big_to_summarize(tmp_path, window, outage):
 	"""A provider that rejects prompt + max_tokens over the window also rejects the summary of a nearly full one, so a
 	wait counted in steps alone turned a summarizer outage the run survives into ModelContextWindowExceededError."""
 	from pydantic_ai.exceptions import ModelContextWindowExceededError
 
 	from browser_use.agent.loop import _estimate
 
-	inner, agent_requests, _ = scripted(big=set(), steps=40)
+	inner, agent_requests, _ = scripted(big=set(), steps=50)
 	asked, fixed = [], 2200  # fixed: the system prompt and the tools
 
 	def fn(messages, info: AgentInfo):
-		reserved = 0 if info.function_tools else 5000
-		if _estimate(messages) + fixed + reserved > 40_000:
+		reserved = (info.model_settings or {}).get('max_tokens', 0)
+		if _estimate(messages) + fixed + reserved > window:
 			raise ModelContextWindowExceededError('x', 'prompt + max_tokens is over the context window')
 		if not info.function_tools:
 			asked.append(len(agent_requests) + 1)
@@ -310,7 +310,7 @@ async def test_the_wait_ends_before_the_history_is_too_big_to_summarize(tmp_path
 		return inner(messages, info)
 
 	fn.settings = inner.settings
-	result = await go(tmp_path, fn, window=40_000, pad=6000)  # 1.5k tokens a step: due from 26k
+	result = await go(tmp_path, fn, window=window, pad=12_000)  # 3k tokens a step, the REPL's cap
 	assert result.status == 'completed' and result.output == 'done', result.error
 
 

@@ -1029,11 +1029,12 @@ class Compaction(AbstractCapability[Session]):
 	redacted evidence archive, the user messages verbatim. Only the request is projected; the transcript stays whole
 	(usage, follow-ups). A failure keeps the full history for this request and compaction is tried again on the next
 	(bu-pi agent.ts); from the third failure in a row the next try waits 2, 4, 8, then 16 steps, as each one can hold a
-	step for 120 s, or until the request has grown by 10% or a quarter of the way to 90% of the context window: past the
-	window the summary request is rejected too. A provider's context-window error forces one compaction, waiting or not, and the same request again
-	(bu-pi agent.ts overflow recovery); a second one in that step ends the run. max_chars: bu-pi maxContextChars, default 4
-	characters per token of the context window (bu-pi), 240k when the window is unknown. token_threshold: bu-pi
-	compactAtTokens, which replaces both triggers. overflow_only: compact on a context-window error alone (Responses
+	step for 120 s, or until the request has grown by 10% or a quarter of the way to the largest history that surely
+	leaves the summary its 12k output tokens: past the window the summary request is rejected too. A provider's
+	context-window error forces one compaction, waiting or not, and the same request again (bu-pi agent.ts overflow
+	recovery); a second one in that step ends the run. max_chars: bu-pi maxContextChars, default 4 characters per token
+	of the context window (bu-pi), 240k when the window is unknown. token_threshold: bu-pi compactAtTokens, which
+	replaces both triggers. overflow_only: compact on a context-window error alone (Responses
 	models, which the server compacts; it cannot rescue a request already over the window: 400 with or without
 	context_management, live gpt-5-nano)."""
 
@@ -1058,7 +1059,9 @@ class Compaction(AbstractCapability[Session]):
 				if s.compact_failures >= 3:
 					s.compact_after_step = ctx.run_step + min(2 ** (s.compact_failures - 2), 16)
 					tokens, window = self._size(s, request_context)[0], request_context.model.context_window
-					s.compact_after_tokens = tokens + min(tokens / 10, (0.9 * window - tokens) / 4 if window else math.inf)
+					s.compact_after_tokens = tokens + min(
+						tokens / 10, (0.9 * window - 12_000 - tokens) / 4 if window else math.inf
+					)
 				logger.warning(
 					redact(f'Compaction failed, continuing with the full history: {type(e).__name__}: {e}', s.repl.secrets)
 				)
