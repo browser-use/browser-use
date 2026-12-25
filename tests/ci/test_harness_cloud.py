@@ -1049,7 +1049,8 @@ end = time.time() + 5
 while js('scrollY') < 300 and time.time() < end: time.sleep(0.05)
 print(before, took < 10, js('scrollY'))
 """
-	r = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, timeout=90, env={**os.environ, **daemon})
+	env = {k: v for k, v in os.environ.items() if not k.startswith('BU_')} | daemon  # a developer's BU_CDP_WS is another Chrome
+	r = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, timeout=90, env=env)
 	assert r.returncode == 0, r.stderr
 	assert r.stdout.split()[-3:] == ['hidden', 'True', '300'], r.stdout
 
