@@ -2,8 +2,8 @@
 
 import functools
 import threading
-import time
 from collections.abc import Callable
+from time import monotonic
 
 CDP_TIMEOUT_S = 20.0  # bu-pi cdp timeout; 30s/60s waits made each stall cost more (v1b: 114 Hard timeouts)
 SCREENSHOT_TIMEOUT_S = 60.0  # browser-harness's own screenshot timeout: cloud screenshots routinely take longer
@@ -69,8 +69,11 @@ def install() -> None:
 			except Exception:  # an older daemon, or none
 				return None
 
+		started = monotonic()
+
 		def ask(meta: str) -> dict:  # a stalled browser must not hold the call past its own timeout
-			return helpers._send({'meta': meta}, response_timeout=max(0.01, min(WHICH_TAB_S, ends - time.monotonic())))
+			left = started + (timeout or CDP_TIMEOUT_S) - monotonic()
+			return helpers._send({'meta': meta}, response_timeout=max(0.01, min(WHICH_TAB_S, left)))
 
 		def attached_tab() -> str | None:
 			"""Not current_tab(): the daemon says tab-closed or tab-crashed once, and it would take that from the next call."""
@@ -123,7 +126,6 @@ def install() -> None:
 
 		dialog = pending_dialog()
 		timeout = params.pop('_response_timeout', CDP_TIMEOUT_S)
-		ends = time.monotonic() + (timeout or CDP_TIMEOUT_S)
 		try:
 			if not dialog and session_id is None and (method in HELD_BY_DIALOG or method.startswith('Input.')):
 				return raced()
