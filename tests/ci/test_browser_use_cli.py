@@ -52,6 +52,16 @@ def test_every_dependency_is_an_exact_pin():
 	assert loose == []
 
 
+def test_pydantic_ai_slim_pin_is_at_or_above_the_cve_fixed_release():
+	# #6775: pydantic-ai <2.80.0 is affected by CVE-2026-148142 and CVE-2026-148247, and the exact
+	# pin blocks downstream users from upgrading past them. The engine uses the capabilities API,
+	# so the pin also stays below 3.
+	project = tomllib.loads((ROOT / 'pyproject.toml').read_text())['project']
+	pin = next(d for d in project['dependencies'] if d.startswith('pydantic-ai-slim'))
+	version = tuple(int(part) for part in pin.rsplit('==', 1)[1].split('.'))
+	assert (2, 80, 0) <= version < (3,)
+
+
 def test_the_cli_extra_still_resolves():
 	# 0.x docs and install-script.yml install `browser-use[cli]`; without the extra uv and pip warn on every install.
 	extras = tomllib.loads((ROOT / 'pyproject.toml').read_text())['project']['optional-dependencies']
