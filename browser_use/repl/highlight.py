@@ -33,6 +33,7 @@ class Highlighter:
 		self.session = session
 		self.dialog = dialog  # a JS dialog is open: the page answers no Runtime call until it is handled
 		self.lock = threading.Lock()  # one draw or one capture at a time
+		self.generation_lock = threading.Lock()  # an action never waits for the overlay's CDP calls
 		self.generation = 0  # a newer action supersedes a draw still resolving its node
 		self.shown: tuple[str | None, int] | None = None  # (session, generation) of the one box on screen
 
@@ -42,10 +43,14 @@ class Highlighter:
 			or method in ('DOM.focus', 'Input.insertText')
 		):
 			return
-		with self.lock:
+		with self.generation_lock:
 			self.generation += 1
 			generation = self.generation
 		threading.Thread(target=self._draw, args=(generation, method, session_id, params), daemon=True).start()
+
+	def _current(self, generation: int) -> bool:
+		with self.generation_lock:
+			return generation == self.generation
 
 	def _call(self, method: str, session_id: str | None, **params: Any) -> dict:
 		return self.cdp(method, session_id, _response_timeout=TIMEOUT_S, **params)
@@ -71,13 +76,15 @@ class Highlighter:
 				)
 				node = {'objectId': r['result']['objectId']}
 			rect = self._rect(session_id, node)
-			if generation != self.generation:
+			if not self._current(generation):
 				return
 			with self.lock:
-				if generation != self.generation:
+				if not self._current(generation):
 					return
 				# DOM is enabled on every tab the daemon attaches; Overlay is per session and idempotent
 				self._call('Overlay.enable', session_id)
+				if not self._current(generation):  # a newer action arrived while enabling the overlay
+					return
 				self._call('Overlay.highlightRect', session_id, **rect, **BOX)
 				if self.shown and self.shown[0] != session_id:  # a box in another tab or frame session
 					self._hide(self.shown[0])

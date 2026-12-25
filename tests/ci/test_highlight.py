@@ -5,7 +5,7 @@ from conftest import script
 from PIL import Image
 
 from browser_use import Agent, Browser
-from browser_use.repl.highlight import BOX
+from browser_use.repl.highlight import BOX, Highlighter
 
 PAGE = (
 	"data:text/html,<body style='margin:0;background:white'>"
@@ -36,6 +36,87 @@ click_at_xy(200, 140)
 shown = wait_on()
 """
 )
+
+
+def test_a_new_action_does_not_wait_for_the_previous_overlay():
+	"""A slow, best-effort overlay must not block the next successful action."""
+	import threading
+
+	entered, release, returned, drawn = (threading.Event() for _ in range(4))
+	painted = []
+
+	def cdp(method, session_id=None, **params):
+		if method == 'DOM.getContentQuads':
+			return {'quads': [[0, 0, 10, 0, 10, 10, 0, 10]]}
+		if method == 'Overlay.enable' and session_id == 'first':
+			entered.set()
+			release.wait(5)
+		if method == 'Overlay.highlightRect':
+			painted.append(session_id)
+			if session_id == 'second':
+				drawn.set()
+		return {}
+
+	highlighter = Highlighter(cdp, lambda: None, lambda: None)
+	highlighter.after('DOM.focus', 'first', {'nodeId': 1})
+	assert entered.wait(5)
+
+	def next_action():
+		highlighter.after('DOM.focus', 'second', {'nodeId': 2})
+		returned.set()
+
+	thread = threading.Thread(target=next_action, daemon=True)
+	thread.start()
+	try:
+		assert returned.wait(1), 'the action waited for the previous overlay CDP command'
+	finally:
+		release.set()
+		thread.join(5)
+	assert drawn.wait(5)
+	with highlighter.hidden():
+		assert painted == ['second']  # the draw superseded while enabling never paints
+		assert highlighter.shown is None
+
+
+def test_a_screenshot_holds_new_draws_without_blocking_actions():
+	"""The screenshot's overlay lock must not delay scheduling the next action or admit a new draw."""
+	import threading
+
+	first_drawn, second_resolved, second_drawn, returned = (threading.Event() for _ in range(4))
+	calls = []
+
+	def cdp(method, session_id=None, **params):
+		calls.append((method, session_id))
+		if method == 'DOM.getContentQuads':
+			if session_id == 'second':
+				second_resolved.set()
+			return {'quads': [[0, 0, 10, 0, 10, 10, 0, 10]]}
+		if method == 'Overlay.highlightRect':
+			(first_drawn if session_id == 'first' else second_drawn).set()
+		return {}
+
+	highlighter = Highlighter(cdp, lambda: None, lambda: None)
+	highlighter.after('DOM.focus', 'first', {'nodeId': 1})
+	assert first_drawn.wait(5)
+
+	def next_action():
+		highlighter.after('DOM.focus', 'second', {'nodeId': 2})
+		returned.set()
+
+	thread = threading.Thread(target=next_action, daemon=True)
+	try:
+		with highlighter.hidden():
+			assert ('Overlay.hideHighlight', 'first') in calls and highlighter.shown is None
+			thread.start()
+			assert returned.wait(1), 'the action waited for the screenshot to complete'
+			assert second_resolved.wait(5)
+			assert not second_drawn.is_set()  # no overlay painted during capture
+	finally:
+		if thread.ident is not None:
+			thread.join(5)
+	assert second_drawn.wait(5)
+	with highlighter.hidden():
+		assert ('Overlay.hideHighlight', 'second') in calls and highlighter.shown is None
 
 
 def orange(path) -> int:
