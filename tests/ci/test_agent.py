@@ -968,7 +968,7 @@ async def test_network_idle_does_not_wait_for_a_connected_event_source_to_close(
 	import threading
 	from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-	release = threading.Event()
+	connected, release = threading.Event(), threading.Event()
 
 	class Handler(BaseHTTPRequestHandler):
 		def do_GET(self):
@@ -979,6 +979,7 @@ async def test_network_idle_does_not_wait_for_a_connected_event_source_to_close(
 			self.wfile.write(b'data: 1\n\n' if stream else b"<script>new EventSource('/events')</script>")
 			self.wfile.flush()
 			if stream:
+				connected.set()
 				release.wait(60)
 
 		def log_message(self, *args):
@@ -991,6 +992,7 @@ async def test_network_idle_does_not_wait_for_a_connected_event_source_to_close(
 		code = f"new_tab('http://127.0.0.1:{server.server_port}/'); wait_for_load(); print(wait_for_network_idle(timeout=20))"
 		r = await repl.call('exec', code, 60)
 		assert r['error'] is None and r['output'].split()[-1] == 'True', r
+		assert connected.is_set(), 'the page never opened its EventSource'
 		await repl.call('exec', 'close_tab()', 30)
 	finally:
 		release.set()
