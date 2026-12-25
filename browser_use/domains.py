@@ -211,6 +211,54 @@ class DomainRules:
 	def __bool__(self) -> bool:
 		return bool(self.allowed or self.prohibited or self.block_ips)
 
+	def _bare_hosts(self) -> frozenset[str] | None:
+		"""Every host the list in force matches (allowed: plus www. for a one-dot pattern), canonical, when each pattern is
+		a bare host: pattern_matches then only compares hosts, and a set lookup decides as the scan does. None (scan) for
+		a scheme, a port, a '*', a pattern canonical_host rejects, or a list that is not a tuple of str. Built on first
+		use and kept for these exact list objects: a list replaced later is indexed again."""
+		cached = self.__dict__.get('_index')
+		if cached is None or cached[0] is not self.allowed or cached[1] is not self.prohibited:
+			patterns = self.allowed or self.prohibited
+			hosts: frozenset[str] | None = None
+			if type(patterns) is tuple:  # a list could change after it was indexed
+				try:
+					hosts = self._index(patterns, www=bool(self.allowed))
+				except Exception:  # the scan raises or short-circuits as before
+					hosts = None
+			cached = (self.allowed, self.prohibited, hosts)
+			object.__setattr__(self, '_index', cached)  # frozen dataclass: a cache, not a field
+		return cached[2]
+
+	@staticmethod
+	def _index(patterns: tuple[str, ...], www: bool) -> frozenset[str] | None:
+		hosts: set[str] = set()
+		for pattern in patterns:
+			if type(pattern) is not str:
+				return None
+			p = pattern.strip()
+			p_host, p_port = _split_port(p)
+			if '://' in p or '*' in p or p_port:  # the only pattern_matches branches that are not a host comparison
+				return None
+			h = canonical_host(p_host)
+			hosts.add(h)
+			if www and p_host.count('.') == 1:
+				hosts.add(f'www.{h}')
+		return frozenset(hosts)
+
+	def _matches(self, u: Url) -> bool:
+		"""any(pattern_matches(...)) over the list in force: allowed, else prohibited (with subdomains)."""
+		patterns, subdomains = self.allowed or self.prohibited, not self.allowed
+		hosts = self._bare_hosts() if len(u.host) <= 253 else None  # 253 (DNS): bounds the suffix walk below
+		if hosts is None:
+			return any(pattern_matches(p, u, subdomains) for p in patterns)
+		if u.scheme not in WEB:  # pattern_matches: a bare host never matches chrome://, ftp:, ...
+			return False
+		if not subdomains:
+			return u.host in hosts
+		# pattern_matches: u.host == h or u.host.endswith(f'.{h}'), i.e. the host or a suffix after one of its dots
+		labels = u.host.split('.')
+		return any('.'.join(labels[i:]) in hosts for i in range(len(labels)))
+
 	def blocked(self, url: str) -> str | None:
 		"""None when the browser may open url, else the one-line reason the model sees."""
 		url = str(url)
@@ -224,9 +272,8 @@ class DomainRules:
 		if self.block_ips and is_ip(u.host):
 			return f'blocked: {u.host} is an IP address (block_ip_addresses=True)'
 		if self.allowed:
-			ok = any(pattern_matches(p, u) for p in self.allowed)
-			return None if ok else f'blocked: {u.host} is not in allowed_domains ({self._list(self.allowed)})'
-		if any(pattern_matches(p, u, subdomains=True) for p in self.prohibited):
+			return None if self._matches(u) else f'blocked: {u.host} is not in allowed_domains ({self._list(self.allowed)})'
+		if self.prohibited and self._matches(u):
 			return f'blocked: {u.host} is in prohibited_domains ({self._list(self.prohibited)})'
 		return None
 
