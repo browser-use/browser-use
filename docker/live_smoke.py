@@ -84,12 +84,16 @@ if __name__ == '__main__':
 					assert step({'kind': 'continue'})['status'] == 'submitted'
 					assert step()['status'] == 'otp'
 					assert step({'kind': 'continue'})['status'] == 'otp'
+					assert step({'kind': 'afterOtp'})['status'] == 'waiting'
+					assert step()['status'] == 'waiting'
+					assert step({'kind': 'cancel'})['status'] == 'manual'
+					assert step({'kind': 'afterOtp'})['status'] == 'waiting'
 					step(
 						{'kind': 'click', 'x': 50, 'y': 20},
 						{'kind': 'text', 'text': '123456'},
 						{'kind': 'click', 'x': 50, 'y': 75},
 					)
-					frame = step({'kind': 'continue'})
+					frame = step()
 					assert frame['status'] == 'booking', frame['status']
 					pixel = Image.open(BytesIO(base64.b64decode(frame['image']))).getpixel((500, 500))
 					assert pixel[1] > 220, pixel

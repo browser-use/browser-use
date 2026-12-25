@@ -119,9 +119,20 @@ async def run(origin=ORIGIN):
 			if h.js('location.origin') != origin:
 				break
 			if events:
-				until = 0
-				status = 'manual'
+				if status != 'waiting':
+					until = 0
+					status = 'manual'
 				for event in events:
+					if event['kind'] == 'afterOtp':
+						# Only navigate the menu. The operator submits the code.
+						until = time.monotonic() + 120
+						status = 'waiting'
+						break
+					if event['kind'] == 'cancel':
+						until, status = 0, 'manual'
+						break
+					if status == 'waiting' and event['kind'] in ('continue', 'select'):
+						break
 					if event['kind'] == 'select':
 						choice = event['choice']
 						if isinstance(choice, str) and 0 < len(choice.strip()) <= 120:
@@ -138,7 +149,7 @@ async def run(origin=ORIGIN):
 					until, status = 0, 'manual'
 				else:
 					next_step = h.js(ADVANCE.replace('ALLOW_LOGIN', 'false'))
-					if next_step in ('otp', 'booking', 'review'):
+					if next_step in ('booking', 'review') or (next_step == 'otp' and status != 'waiting'):
 						until, status = 0, next_step
 			image = h.cdp('Page.captureScreenshot', format='jpeg', quality=70)['data']
 			if h.js('location.origin') != origin:
