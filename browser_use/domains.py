@@ -32,8 +32,6 @@ import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
-from functools import cached_property
-from itertools import islice
 from typing import Any, NamedTuple
 from urllib.parse import unquote, urlsplit
 
@@ -213,42 +211,51 @@ class DomainRules:
 	def __bool__(self) -> bool:
 		return bool(self.allowed or self.prohibited or self.block_ips)
 
-	@cached_property
 	def _bare_hosts(self) -> frozenset[str] | None:
-		"""The hosts of the list in force, canonical (allowed: with the www ones), when every pattern is a bare host: one
-		lookup instead of a scan. None when a pattern has a scheme, a port or a '*'."""
+		"""Every host the list in force matches (allowed: plus www. for a one-dot pattern), canonical, when each pattern is
+		a bare host: pattern_matches then only compares hosts, and a set lookup decides as the scan does. None (scan) for
+		a scheme, a port, a '*', a pattern canonical_host rejects, or a list that is not a tuple of str. Built on first
+		use and kept for these exact list objects: a list replaced later is indexed again."""
+		cached = self.__dict__.get('_index')
+		if cached is None or cached[0] is not self.allowed or cached[1] is not self.prohibited:
+			patterns = self.allowed or self.prohibited
+			hosts: frozenset[str] | None = None
+			if type(patterns) is tuple:  # a list could change after it was indexed
+				try:
+					hosts = self._index(patterns, www=bool(self.allowed))
+				except Exception:  # the scan raises or short-circuits as before
+					hosts = None
+			cached = (self.allowed, self.prohibited, hosts)
+			object.__setattr__(self, '_index', cached)  # frozen dataclass: a cache, not a field
+		return cached[2]
+
+	@staticmethod
+	def _index(patterns: tuple[str, ...], www: bool) -> frozenset[str] | None:
 		hosts: set[str] = set()
-		for pattern in self.allowed or self.prohibited:
+		for pattern in patterns:
+			if type(pattern) is not str:
+				return None
 			p = pattern.strip()
 			p_host, p_port = _split_port(p)
-			if '://' in p or '*' in p or p_port:
+			if '://' in p or '*' in p or p_port:  # the only pattern_matches branches that are not a host comparison
 				return None
-			try:
-				h = canonical_host(p_host)
-			except ValueError:  # malformed pattern: preserve short-circuiting of the original scan
-				return None
+			h = canonical_host(p_host)
 			hosts.add(h)
-			if self.allowed and p_host.count('.') == 1:
+			if www and p_host.count('.') == 1:
 				hosts.add(f'www.{h}')
 		return frozenset(hosts)
 
 	def _matches(self, u: Url) -> bool:
 		"""any(pattern_matches(...)) over the list in force: allowed, else prohibited (with subdomains)."""
-		patterns = self.allowed or self.prohibited
-		# Keep cheap early hits cheap on a fresh large list. Once indexed, skip this scan entirely.
-		remaining = iter(patterns)
-		if len(patterns) > 8 and '_bare_hosts' not in self.__dict__:
-			for pattern in islice(remaining, 8):
-				if pattern_matches(pattern, u, subdomains=not self.allowed):
-					return True
-		# Bound suffix enumeration even for non-DNS input. Resume the scan after any cold prefix.
-		hosts = self._bare_hosts if len(u.host) <= 253 else None
+		patterns, subdomains = self.allowed or self.prohibited, not self.allowed
+		hosts = self._bare_hosts() if len(u.host) <= 253 else None  # 253 (DNS): bounds the suffix walk below
 		if hosts is None:
-			return any(pattern_matches(p, u, subdomains=not self.allowed) for p in remaining)
-		if u.scheme not in WEB:
+			return any(pattern_matches(p, u, subdomains) for p in patterns)
+		if u.scheme not in WEB:  # pattern_matches: a bare host never matches chrome://, ftp:, ...
 			return False
-		if self.allowed:
+		if not subdomains:
 			return u.host in hosts
+		# pattern_matches: u.host == h or u.host.endswith(f'.{h}'), i.e. the host or a suffix after one of its dots
 		labels = u.host.split('.')
 		return any('.'.join(labels[i:]) in hosts for i in range(len(labels)))
 

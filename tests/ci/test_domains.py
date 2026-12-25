@@ -9,6 +9,7 @@ import asyncio
 import contextlib
 import http.server
 import json
+import random
 import threading
 import time
 
@@ -172,14 +173,100 @@ def test_the_bare_host_lookup_agrees_with_pattern_matches():
 	urls = [f'{scheme}://{h}{port}/' for scheme in ('http', 'https', 'ftp') for h in hosts for port in ('', ':8080')]
 	for patterns in [[p] for p in bare] + [bare, *([*bare, p] for p in other)]:
 		allowed, prohibited = DomainRules.of(patterns), DomainRules.of(prohibited=patterns)
-		# Exercise indexed decisions even for hosts that would short-circuit a fresh list.
-		allowed.blocked('https://absent.invalid/')
-		prohibited.blocked('https://absent.invalid/')
 		for url in urls:
 			u = parse_url(url)
 			assert u is not None, url
 			assert (allowed.blocked(url) is None) == any(pattern_matches(p, u) for p in patterns), (patterns, url)
 			assert (prohibited.blocked(url) is not None) == any(pattern_matches(p, u, True) for p in patterns), (patterns, url)
+
+
+@pytest.mark.parametrize('change', ['list', 'field'])
+def test_rules_changed_after_a_check_are_not_answered_from_a_stale_index(change):
+	"""The index was built once per instance: a host prohibited after the first check still opened."""
+	patterns = ['a.test']
+	rules = DomainRules(prohibited=patterns) if change == 'list' else DomainRules(prohibited=('a.test',))  # type: ignore[arg-type]
+	assert rules.blocked('https://evil.test/') is None
+	if change == 'list':
+		patterns.append('evil.test')
+	else:
+		object.__setattr__(rules, 'prohibited', ('a.test', 'evil.test'))
+	assert rules.blocked('https://evil.test/') == 'blocked: evil.test is in prohibited_domains (a.test, evil.test)'
+
+
+def _scan_blocked(rules: DomainRules, url: str) -> str | None:
+	"""DomainRules.blocked before the index (68dd14f) for a URL with a host: every pattern through pattern_matches."""
+	u = parse_url(url)
+	assert u is not None
+	if rules.allowed:
+		ok = any(pattern_matches(p, u) for p in rules.allowed)
+		return None if ok else f'blocked: {u.host} is not in allowed_domains ({rules._list(rules.allowed)})'
+	if any(pattern_matches(p, u, subdomains=True) for p in rules.prohibited):
+		return f'blocked: {u.host} is in prohibited_domains ({rules._list(rules.prohibited)})'
+	return None
+
+
+def test_indexed_decisions_match_the_pattern_scan_on_random_rules():
+	"""Random hosts, patterns and URLs: the indexed blocked() gives the scan's answer, message or exception."""
+	rng = random.Random(6797)
+	labels = ['a', 'b', 'www', 'com', 'uk', 'Example', 'EXAMPLE', 'xn--fa-hia', 'faß', 'ｅｘａｍｐｌｅ', '127', '0', '1', '0x7f', '１',
+			  '', '%2e', 'a%2eb', 'localhost', 'x\x00', '٣']  # fmt: skip
+	literals = ['[::1]', '[2001:db8::1]', '::1', '127.0.0.1', '0x7f.1', '127.1']
+
+	def host() -> str:
+		if rng.random() < 0.08:
+			return rng.choice(literals)
+		h = ''.join(rng.choice(labels) + rng.choice(['.', '.', '.', '。', '．']) for _ in range(rng.randint(0, 3)))
+		return h + rng.choice(labels) + ('.' if rng.random() < 0.1 else '')
+
+	def pattern() -> str:
+		h, r = host(), rng.random()
+		if r < 0.05:
+			return rng.choice(['*.', '*', 'w*.']) + h
+		if r < 0.08:
+			return rng.choice(['http', 'https', 'ftp', 'http*']) + '://' + h + rng.choice(['', '/', '/p', '/*'])
+		if r < 0.11:
+			return h + rng.choice([':80', ':443', ':8080', ':'])
+		return f' {h.upper()} ' if r < 0.16 else h
+
+	def outcome(check, rules, url):
+		try:
+			return check(rules, url)
+		except Exception as e:
+			return type(e)
+
+	checks = indexed = 0
+	for _ in range(200):
+		patterns = tuple(pattern() for _ in range(rng.choice([1, 2, 3, 9, 30])))
+		if rng.random() < 0.6:  # mostly lists the index takes
+			patterns = tuple(p for p in patterns if '*' not in p and '://' not in p and not p.strip().endswith(':')) or ('a.com',)
+		option = rng.choice(['allowed', 'prohibited'])
+
+		def fresh() -> DomainRules:
+			return DomainRules(patterns) if option == 'allowed' else DomainRules(prohibited=patterns)
+
+		warm = fresh()
+		urls = [
+			f'{rng.choice(["http", "https", "HTTPS", "ftp", "ws", "chrome"])}://{rng.choice(["", "", "u@", "a.com@", "u:p@"])}'
+			f'{(h if ":" not in h or h.startswith("[") else f"[{h}]")}{rng.choice(["", ":80", ":443", ":8080"])}/'
+			for h in [host() for _ in range(8)]
+		]
+		listed = [domains._split_port(rng.choice(patterns).strip())[0] for _ in range(3)]
+		urls += [
+			f'{rng.choice(["http", "https"])}://{sub}{h}{rng.choice(["", ":80", ":8080"])}/'
+			for h in listed
+			for sub in ('', 'www.', 'x.')
+		]
+		for url in urls:
+			if not isinstance(
+				outcome(lambda _, url: parse_url(url), None, url), domains.Url
+			):  # blocked() stops before the patterns
+				continue
+			expected = outcome(_scan_blocked, fresh(), url)
+			assert outcome(DomainRules.blocked, warm, url) == expected, (option, patterns, url)
+			assert outcome(DomainRules.blocked, fresh(), url) == expected, (option, patterns, url)
+			checks += 1
+		indexed += warm._bare_hosts() is not None
+	assert checks > 3000 and indexed > 100
 
 
 # 0.x test_ip_blocking.py
@@ -840,17 +927,6 @@ async def test_guard_reconnects_after_its_connection_drops(chrome, daemon, site,
 		await repl.close()
 		guard.close()
 	assert guard._ws is None and blocks == 1 and evil_hits() == []
-
-
-@pytest.mark.parametrize('option', ['allowed', 'prohibited'])
-def test_early_match_skips_long_tail(monkeypatch, option):
-	calls = []
-	real = domains.canonical_host
-	monkeypatch.setattr(domains, 'canonical_host', lambda host: calls.append(host) or real(host))
-	patterns = ['first.test', 'second.test'] + [f'site{i}.com' for i in range(1000)]
-	rules = DomainRules.of(patterns) if option == 'allowed' else DomainRules.of(prohibited=patterns)
-	assert (rules.blocked('https://www.second.test/') is None) == (option == 'allowed')
-	assert calls == ['www.second.test', 'first.test', 'second.test']
 
 
 @pytest.mark.parametrize('host', ['absent.test', 'x.' * 130 + 'absent.test'])
