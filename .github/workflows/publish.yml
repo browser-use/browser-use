@@ -27,13 +27,14 @@ on:
         type: boolean
 
 permissions:
-  contents: write
-  id-token: write
+  contents: read
 
 jobs:
   tag_pre_release:
     if: github.event_name == 'workflow_dispatch' && inputs.create_tag
     runs-on: ubuntu-latest
+    permissions:
+      contents: write    # git push of the new pre-release tag
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Tag the pyproject version
