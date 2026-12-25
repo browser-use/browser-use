@@ -16,7 +16,7 @@ from typing import Any
 
 from pydantic_ai.messages import CompactionPart, ModelResponse, ToolCallPart
 
-from browser_use.telemetry.stats import MAX_NAME, RunStats, error_class
+from browser_use.telemetry.stats import CREDENTIAL, MAX_NAME, RunStats, error_class
 
 now = time.perf_counter_ns
 MS = 1_000_000
@@ -315,12 +315,18 @@ class RunRecorder:
 		return out
 
 	def _model_name(self, name: str) -> str:
-		"""The model a response named, when it cannot be a local path or text a custom endpoint made up: through the
-		gateway, or a name that starts with the configured model's last path segment."""
+		"""The model a response named, when it cannot be a local path, an API key or text a custom endpoint made up:
+		through the gateway, the configured model's last path segment itself, or a name that starts with that segment
+		without its provider prefix."""
 		if not name or not MODEL_NAME.fullmatch(name):
 			return 'other' if name else ''
-		base = self.model.rsplit('/', 1)[-1].rsplit(':', 1)[-1]
-		return name if self.gateway or (base and name.startswith(base)) else 'other'
+		if CREDENTIAL.search(name):
+			return 'other'
+		if self.gateway:
+			return name
+		segment = self.model.rsplit('/', 1)[-1]
+		base = segment.split(':', 1)[-1]
+		return name if base and (name == segment or name.startswith(base)) else 'other'
 
 
 def _code(code: Any) -> str:
