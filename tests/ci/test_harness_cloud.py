@@ -1100,6 +1100,27 @@ def test_only_a_dialog_known_to_be_in_this_tab_ends_a_cli_or_mcp_call(monkeypatc
 		release.set()
 
 
+def test_a_stalled_browser_does_not_hold_a_cli_or_mcp_call_past_its_timeout(monkeypatch):
+	"""Review: asking a stalled browser which tab the call is on took up to 1 s more than a call with a short timeout."""
+	import time
+
+	from browser_harness import helpers
+
+	from browser_use.repl import capture
+
+	def stalled(*args, response_timeout=None, _response_timeout=None, **kwargs):
+		time.sleep(response_timeout or _response_timeout)
+		raise TimeoutError
+
+	monkeypatch.setattr(helpers, 'cdp', stalled)
+	monkeypatch.setattr(helpers, '_send', lambda req, **kw: {} if req['meta'] == 'pending_dialog' else stalled(**kw))
+	capture.install()
+	started = time.monotonic()
+	with pytest.raises(TimeoutError):
+		helpers.cdp('Runtime.evaluate', expression='1', _response_timeout=0.5)
+	assert time.monotonic() - started < 1
+
+
 def test_a_dialog_in_another_tab_leaves_the_crash_notice_to_the_next_cli_call(daemon):
 	"""Review: the daemon says tab-crashed (or tab-closed) once, and the check for a dialog in another tab took it: the
 	next js() did not say why the page was gone, or ran on a new blank tab."""

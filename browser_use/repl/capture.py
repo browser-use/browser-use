@@ -2,11 +2,12 @@
 
 import functools
 import threading
+import time
 from collections.abc import Callable
 
 CDP_TIMEOUT_S = 20.0  # bu-pi cdp timeout; 30s/60s waits made each stall cost more (v1b: 114 Hard timeouts)
 SCREENSHOT_TIMEOUT_S = 60.0  # browser-harness's own screenshot timeout: cloud screenshots routinely take longer
-WHICH_TAB_S = 1.0  # to ask which tab a dialog is in: a stalled browser must not hold a call past its own timeout
+WHICH_TAB_S = 1.0  # to ask which tab a call is on; no answer: any dialog may be in another tab
 HIDDEN_CAPTURE_TRY_S = 10.0  # a hidden tab's first capture try; Linux headless never answers it
 
 
@@ -68,10 +69,13 @@ def install() -> None:
 			except Exception:  # an older daemon, or none
 				return None
 
+		def ask(meta: str) -> dict:  # a stalled browser must not hold the call past its own timeout
+			return helpers._send({'meta': meta}, response_timeout=max(0.01, min(WHICH_TAB_S, ends - time.monotonic())))
+
 		def attached_tab() -> str | None:
 			"""Not current_tab(): the daemon says tab-closed or tab-crashed once, and it would take that from the next call."""
 			try:
-				return helpers._send({'meta': 'connection_status'}, response_timeout=WHICH_TAB_S)['target_id']
+				return ask('connection_status')['target_id']
 			except Exception:  # not known
 				return None
 
@@ -84,7 +88,7 @@ def install() -> None:
 			if not tab or frame == tab:
 				return bool(tab)
 			try:
-				tabs = helpers._send({'meta': 'tabs'}, response_timeout=WHICH_TAB_S)['tabs']
+				tabs = ask('tabs')['tabs']
 				if [t['targetId'] for t in tabs if t['owner'] == 'you'] != [tab] or any(t['targetId'] == frame for t in tabs):
 					return False
 				return pending_dialog() == dialog  # else it was in a tab that closed since
@@ -119,6 +123,7 @@ def install() -> None:
 
 		dialog = pending_dialog()
 		timeout = params.pop('_response_timeout', CDP_TIMEOUT_S)
+		ends = time.monotonic() + (timeout or CDP_TIMEOUT_S)
 		try:
 			if not dialog and session_id is None and (method in HELD_BY_DIALOG or method.startswith('Input.')):
 				return raced()
