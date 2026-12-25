@@ -73,6 +73,21 @@ ChatGoogle('gemini-3.5-flash')                     # GOOGLE_API_KEY
 Agent(task, llm='groq:llama-3.3-70b-versatile')    # any Pydantic AI model string (groq: pip install 'pydantic-ai-slim[groq]'), or a Pydantic AI Model
 ```
 
+Opper (EU-hosted OpenAI-compatible gateway with 700+ models from 50+ providers):
+
+```python
+import os
+from browser_use import ChatOpenAI
+
+llm = ChatOpenAI(
+    model='claude-sonnet-4-6',
+    base_url='https://api.opper.ai/v3/compat',
+    api_key=os.environ['OPPER_API_KEY'],
+)
+```
+
+Use the `/v3/compat` base URL (not `/v3/compat/chat/completions`). Get a key at https://platform.opper.ai; model names such as `claude-sonnet-4-6` or `gpt-5.4-mini` work across providers (models: https://opper.ai/models).
+
 ## Browser
 
 ```python
