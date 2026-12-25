@@ -68,6 +68,26 @@ PAGES = {
 <footer style="position:fixed;bottom:0;left:0;right:0;height:120px;background:#eee">Site footer</footer>""",
 	# the-internet.herokuapp.com/basic_auth: a 401 Basic Auth challenge fails the navigation to a blank error page.
 	'/dead': '<title>Dead</title><a href="/auth">Staging site</a>',
+	# A Lottie SVG animation: an attribute rewritten every frame, forever.
+	'/lottie': """<title>Lottie</title><svg width=100 height=100><rect id=r width=20 height=20 /></svg><button>Noop</button>
+<script>(function f(t) { r.setAttribute('transform', `rotate(${t / 10})`); requestAnimationFrame(f); })(0)</script>""",
+	# An SVG seat toggled through an attribute, and a bar that moves for `ms` and counts its frames. Zoom moves it for
+	# 250 ms (the d3 default) and labels it at the end.
+	'/chart': """<title>Chart</title><button onclick="enter(250).then(() => label.textContent = `Zoom ${++zoom}`)">Zoom</button>
+<p id=label></p><svg width=300 height=200><rect id=bar height=50 />
+<rect role=button aria-label=Seat tabindex=0 y=100 width=80 height=80 fill=red
+  onclick="this.setAttribute('fill', this.getAttribute('fill') === 'red' ? 'blue' : 'red')" /></svg>
+<script>let zoom = 0;
+function enter(ms) {
+  const start = performance.now();
+  let drawn = 0;
+  return new Promise((done) => (function f() {
+    const t = Math.min(ms, performance.now() - start);
+    bar.setAttribute('width', 1 + t / 20);
+    drawn++;
+    requestAnimationFrame(t < ms ? f : () => done(drawn));
+  })());
+}</script>""",
 	'/long': '<title>Long</title>' + ''.join(f'<button>Item number {i}</button>' for i in range(60)),
 }
 
@@ -123,6 +143,9 @@ def idof(name):
     with contextlib.redirect_stdout(io.StringIO()):  # look up an id without printing the state
         return int(re.search(r'\\[(\\d+)\\] \\w+ "' + re.escape(name), bu.state()).group(1))
 """
+
+
+VISIBLE_TAB = "new_tab('about:blank'); cdp('Page.bringToFront'); "  # a hidden tab gets no animation frames
 
 
 def ids(text):
@@ -405,6 +428,45 @@ async def test_settle_waits_for_requests(repl, site):
 	assert re.search(r'\[ok\] click \[\d+\] button "Fetch" -> page changed', out), out
 	assert 'Loaded' in out.split('[state]')[1]  # no sleep: the settle waited for /slow (500 ms) and its DOM update
 	assert 0.5 <= float(out.split('\n')[1]) <= 1.5
+
+
+async def test_a_looping_svg_animation_does_not_hold_settle_to_its_cap(repl, site):
+	"""A Lottie SVG loop rewrites attributes every frame, so the page was never quiet: each action ran to the 800 ms cap
+	and the state printed after its cell to the 3 s cap."""
+	await cell(repl, f"{VISIBLE_TAB}goto_url('{site}/lottie'); s = bu.state()" + IDOF + "noop = idof('Noop')")
+	# The loop is ignored once it has run for 3 s; a stalled frame on a busy runner starts that over.
+	wait = "end = time.time() + 20\nwhile (idle := bu._bu._probe()['idle']) < 300 and time.time() < end: time.sleep(0.05)"
+	out, err = await cell(repl, f'{wait}\nprint(idle >= 300)')
+	assert err is None and out.startswith('True'), (out, err)
+	start = time.monotonic()
+	out, err = await cell(repl, 'bu.click(noop)')
+	assert err is None and '[state] Lottie' in out, (out, err)
+	assert time.monotonic() - start < 3  # both caps: 3.8 s
+
+
+async def test_svg_entrances_and_toggles_still_count_as_changes(repl, site):
+	out, err = await cell(repl, f"{VISIBLE_TAB}goto_url('{site}/chart'); s = bu.state()" + IDOF + "seat = idof('Seat')")
+	assert err is None, err
+	out, err = await cell(repl, 'for _ in range(4): bu.click(seat)')
+	assert err is None and out.count('button "Seat" -> page changed') == 4, (out, err)
+	# Every frame of an entrance keeps the page busy: 1.5 s is the Recharts default.
+	code = "n = bu._bu._probe()['n']; drawn = js('enter(1500)'); print(drawn > 1, bu._bu._probe()['n'] - n - drawn)"
+	out, err = await cell(repl, code)
+	assert err is None and out.startswith('True 0\n'), (out, err)
+	# A loop that stopped is forgotten: the same element's next transition counts in full.
+	out, err = await cell(repl, f"js('enter(3500)'); time.sleep(0.3); {code.replace('1500', '500')}")
+	assert err is None and out.startswith('True 0\n'), (out, err)
+
+
+async def test_chained_clicks_on_an_animated_svg_are_not_a_loop(repl, site):
+	"""Each click starts a 250 ms transition before the last one is 200 ms old, so the element never pauses. Without the
+	reset on user input, clicks after the first seconds print "no change" and the state misses the last label."""
+	await cell(repl, f"{VISIBLE_TAB}goto_url('{site}/chart'); s = bu.state()" + IDOF + "zoom = idof('Zoom')")
+	code = 'end, n = time.time() + 5, 0\nwhile time.time() < end: bu.click(zoom); n += 1\nprint("CLICKS", n)'
+	out, err = await cell(repl, code)
+	assert err is None and 'no change' not in out, (out, err)
+	clicks = int(out.split('CLICKS ')[1].split()[0])
+	assert out.count('button "Zoom" -> page changed') == clicks and f'Zoom {clicks}' in out.split('[state]')[1], out
 
 
 async def test_dialogs_are_accepted_and_reported(repl, site):
