@@ -415,10 +415,12 @@ def extra_hint(extra: str) -> str:
 
 
 def model_ref(llm: Any) -> Any:
-	"""'openai/gpt-5.6-luna' (bu-pi style) -> 'openai-responses:gpt-5.6-luna'. Pydantic AI strings and models pass through."""
-	if not isinstance(llm, str) or ':' in llm or '/' not in llm:
+	"""'openai/gpt-5.6-luna' (bu-pi style) -> 'openai-responses:gpt-5.6-luna'. Pydantic AI `provider:model`, `gateway/<api_format>:<model>` strings and models pass through."""
+	if not isinstance(llm, str) or '/' not in llm:
 		return llm
 	provider, name = llm.split('/', 1)
+	if provider == 'gateway' or ':' in provider:
+		return llm
 	return f'{"openai-responses" if provider == "openai" else provider}:{name}'
 
 
