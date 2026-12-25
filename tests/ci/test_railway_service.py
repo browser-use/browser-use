@@ -42,3 +42,17 @@ def test_private_preview(monkeypatch):
 	assert client.post('/qiwa/login').json() == {'status': 'verification'}
 	assert spawn.call_args.args[-1] == 'login'
 	assert 'QIWA_PREVIEW_TOKEN' not in spawn.call_args.kwargs['env']
+
+
+def test_live_requires_private_bearer(monkeypatch):
+	from pytest import raises
+	from starlette.websockets import WebSocketDisconnect
+
+	monkeypatch.setenv('QIWA_PREVIEW_TOKEN', 'private-test')
+	with TestClient(service.app) as client:
+		with raises(WebSocketDisconnect):
+			with client.websocket_connect('/live'):
+				pass
+		monkeypatch.setattr(service, 'live_count', 2)
+		with client.websocket_connect('/live', headers={'Authorization': 'Bearer private-test'}) as ws:
+			assert ws.receive()['code'] == 1013
