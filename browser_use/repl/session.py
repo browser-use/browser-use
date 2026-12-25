@@ -198,18 +198,51 @@ def redact(text: Any, values: Secrets) -> Any:
 
 def redact_forms(text: Any, forms: list[tuple[str, str]]) -> Any:
 	"""redact() with precomputed secret_forms()."""
+	if isinstance(text, str) or not forms:
+		return _redact(text, forms, list(range(len(forms))))
+	# Most forms occur nowhere in a large value: look for each once in all its strings joined, not once per string.
+	strings: list[str] = []
+	_collect_strings(text, strings)
+	joined = '\0'.join(strings)
+	return _redact(text, forms, [i for i, (form, _) in enumerate(forms) if form in joined])
+
+
+def _collect_strings(value: Any, out: list[str]) -> None:
+	"""Every string _redact() reaches in value, dict keys included."""
+	if isinstance(value, str):
+		out.append(value)
+	elif isinstance(value, list):
+		for v in value:
+			_collect_strings(v, out)
+	elif isinstance(value, dict):
+		for k, v in value.items():
+			_collect_strings(k, out)
+			_collect_strings(v, out)
+
+
+def _redact(text: Any, forms: list[tuple[str, str]], present: list[int]) -> Any:
+	"""present: the indexes of the forms found in the original value. No other form can be the first to match a string."""
 	if isinstance(text, list):
-		return [redact_forms(t, forms) for t in text]
+		return [_redact(t, forms, present) for t in text]
 	if isinstance(text, dict):
-		return {redact_forms(k, forms): redact_forms(v, forms) for k, v in text.items()}
-	if not isinstance(text, str):
+		return {_redact(k, forms, present): _redact(v, forms, present) for k, v in text.items()}
+	if not isinstance(text, str) or not forms:
 		return text
-	for form, name in forms:
-		if len(form) < SHORT_SECRET:  # a 1-3 character value only as a whole word: '9' must not turn 2019 into 201<secret>
-			text = re.sub(rf'(?<![^\W_]){re.escape(form)}(?![^\W_])', f'<secret:{name}>', text)
-		else:
-			text = text.replace(form, f'<secret:{name}>')
-	return text
+	for i in present:
+		redacted = _replace_form(text, *forms[i])
+		if redacted != text:
+			for form, name in forms[i + 1 :]:  # '<secret:name>' can complete a match for any later form: try them all
+				redacted = _replace_form(redacted, form, name)
+			return redacted
+	return text[:]  # a str subclass becomes a plain str, as with str.replace
+
+
+def _replace_form(text: str, form: str, name: str) -> str:
+	if form not in text:
+		return text
+	if len(form) < SHORT_SECRET:  # a 1-3 character value only as a whole word: '9' must not turn 2019 into 201<secret>
+		return re.sub(rf'(?<![^\W_]){re.escape(form)}(?![^\W_])', f'<secret:{name}>', text)
+	return text.replace(form, f'<secret:{name}>')
 
 
 def clip(text: str, path: Path | str) -> str:
