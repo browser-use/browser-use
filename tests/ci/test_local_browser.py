@@ -777,8 +777,9 @@ async def test_two_downloads_with_one_name_both_survive(chrome_binary, tmp_path,
 	assert {p.name: p.read_text() for p in result.downloads} == expected
 
 
-@pytest.fixture
-def slow_download_url():
+async def test_a_download_that_finishes_after_the_run_is_named_at_the_stop(chrome_binary, tmp_path):
+	"""The worker is closed when a download still running at the end of a run finishes: Browser.stop() waits for it
+	and names it, so result.downloads lists slow.bin, not a guid."""
 	import http.server
 
 	class Slow(http.server.BaseHTTPRequestHandler):
@@ -802,34 +803,51 @@ def slow_download_url():
 			pass
 
 	server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Slow)
-	threading.Thread(target=server.serve_forever, kwargs={'poll_interval': 0.02}, daemon=True).start()
-	try:
-		yield f'http://127.0.0.1:{server.server_address[1]}/'
-	finally:
-		server.shutdown()
-		server.server_close()
-
-
-async def test_a_download_that_finishes_after_the_run_is_named_at_the_stop(chrome_binary, tmp_path, slow_download_url):
-	"""The worker is closed when a download still running at the end of a run finishes: Browser.stop() waits for it
-	and names it, so result.downloads lists slow.bin, not a guid."""
-	code = f'new_tab({slow_download_url!r}); wait_for_load(); js(\'document.getElementById("a").click()\')'
+	threading.Thread(target=server.serve_forever, daemon=True).start()
+	code = (
+		f"new_tab('http://127.0.0.1:{server.server_address[1]}/'); wait_for_load(); js('document.getElementById(\"a\").click()')"
+	)
 	model, _ = script(('python', {'code': code}), ('finish', {'success': True, 'result': 'ok'}))
 	browser = Browser('chromium', headless=True, executable_path=chrome_binary)
-	result = await Agent('t', model, browser=browser, workspace=tmp_path).run()
+	try:
+		result = await Agent('t', model, browser=browser, workspace=tmp_path).run()
+	finally:
+		server.shutdown()
 	assert result.final_result() == 'ok', result.error
 	assert [(p.name, p.stat().st_size) for p in result.downloads] == [('slow.bin', 30000)]
 
 
-async def test_a_keep_alive_download_that_finishes_after_the_run_never_holds_the_stop(
-	chrome_binary, tmp_path, monkeypatch, slow_download_url
-):
+async def test_a_keep_alive_download_that_finishes_after_the_run_never_holds_the_stop(chrome_binary, tmp_path, monkeypatch):
 	"""rc5 local-download-keepalive-1: with Browser(keep_alive=True) the run's REPL worker keeps running and drains the
 	daemon's events, so it took the 'completed' event of a download still running as run() returned. browser.stop()
 	waited DOWNLOADS_TIMEOUT_S (300 s) and warned the finished slow.bin was lost."""
+	import http.server
+
+	class Slow(http.server.BaseHTTPRequestHandler):
+		def do_GET(self):
+			if self.path == '/f':
+				self.send_response(200)
+				self.send_header('Content-Disposition', 'attachment; filename="slow.bin"')
+				self.send_header('Content-Length', '30000')
+				self.end_headers()
+				for _ in range(15):
+					self.wfile.write(b'x' * 2000)
+					self.wfile.flush()
+					time.sleep(0.2)
+			else:
+				self.send_response(200)
+				self.send_header('Content-Type', 'text/html')
+				self.end_headers()
+				self.wfile.write(b'<a id=a href="/f">slow</a>')
+
+		def log_message(self, *args):
+			pass
+
 	monkeypatch.setattr(browser_mod, 'DOWNLOADS_TIMEOUT_S', 30)  # a failure waits 30 s, not 300 s
+	server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Slow)
+	threading.Thread(target=server.serve_forever, daemon=True).start()
 	code = (
-		f'new_tab({slow_download_url!r}); wait_for_load(); js(\'document.getElementById("a").click()\'); '
+		f"new_tab('http://127.0.0.1:{server.server_address[1]}/'); wait_for_load(); js('document.getElementById(\"a\").click()'); "
 		"import glob, time; [time.sleep(0.1) for _ in range(50) if not glob.glob('downloads/*')]"  # begun, as by a next step
 	)
 	model, _ = script(('python', {'code': code}), ('finish', {'success': True, 'result': 'ok'}))
@@ -843,6 +861,7 @@ async def test_a_keep_alive_download_that_finishes_after_the_run_never_holds_the
 		await browser.stop()
 		stop_s = time.monotonic() - started
 	finally:
+		server.shutdown()
 		await agent.close()
 		await browser.stop()
 	assert stop_s < 10, stop_s
