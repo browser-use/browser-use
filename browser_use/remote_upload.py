@@ -88,13 +88,17 @@ def set_files(cdp, object_id: str, path, remote: bool) -> int:
 		i, n, k = part
 		call(PUT, key, i, n, base64.b64encode(files[i][k : k + UPLOAD_PART]).decode())
 
+	deleted = False
 	try:
 		with concurrent.futures.ThreadPoolExecutor(8) as pool:  # each part is one round trip to the browser
 			list(pool.map(put, parts))
-		return call(SET, key, [[Path(p).name, mimetypes.guess_type(p)[0] or 'application/octet-stream'] for p in paths])
-	finally:  # SET deletes the parts; a failed part must not leave them in the page either
-		with contextlib.suppress(Exception):
-			call('function (key) { delete this.ownerDocument.defaultView[key] }', key)
+		count = call(SET, key, [[Path(p).name, mimetypes.guess_type(p)[0] or 'application/octet-stream'] for p in paths])
+		deleted = type(count) is int  # SET deletes the parts before it returns the count, which may be 0
+		return count
+	finally:  # after a failed or malformed call the parts may still be in the page
+		if not deleted:
+			with contextlib.suppress(Exception):
+				call('function (key) { delete this.ownerDocument.defaultView[key] }', key)
 
 
 def uploader(cdp, remote: Callable[[], bool]):
