@@ -43,7 +43,7 @@ def install() -> None:
 	passes _response_timeout, as the agent's cdp() does: browser-harness's 5 s failed 5-8% of MCP devices on a click or
 	a navigation (_IPCResponseTimeout). A JS dialog freezes the page: while the daemon saw one open, a page call gets
 	DIALOG_PROBE_S, and a call that times out with one open says so, as the agent's cdp() does. A call that opens
-	one itself says so as soon as it opens (raced()). Idempotent."""
+	one itself says so as soon as it opens, when that dialog is known to be in this tab (raced()). Idempotent."""
 	from browser_harness import admin, helpers
 
 	raw_cdp = helpers.cdp
@@ -67,14 +67,27 @@ def install() -> None:
 			except Exception:  # an older daemon, or none
 				return None
 
-		def in_another_tab(dialog: dict) -> bool:
-			"""A dialog in another tab does not hold this call. A page's top frame has its tab's targetId; any other frame
-			(an iframe) may be in this tab. Not current_tab(): the daemon says tab-closed or tab-crashed once, and it would
-			take that from the agent's next call."""
+		def attached_tab() -> str | None:
+			"""Not current_tab(): the daemon says tab-closed or tab-crashed once, and it would take that from the next call."""
 			try:
-				frame, tab = dialog['frameId'], helpers._send({'meta': 'connection_status'})['target_id']
-				return frame != tab and any(t['targetId'] == frame for t in helpers.list_tabs())
-			except Exception:  # no frameId, or no answer
+				return helpers._send({'meta': 'connection_status'})['target_id']
+			except Exception:  # not known
+				return None
+
+		def in_tab(tab: str | None, dialog: dict) -> bool:
+			"""Whether the dialog is known to be in this tab. The daemon reports one from any tab the agent holds, and a call
+			that another tab's dialog does not hold must keep its result: a click reported as failed gets sent twice. A page's
+			top frame has its tab's targetId. An iframe's id names no tab, and asking a frozen page for its frames hangs: it
+			is in this tab only when the agent holds no other."""
+			frame = dialog.get('frameId')
+			if not tab or frame == tab:
+				return bool(tab)
+			try:
+				tabs = helpers._send({'meta': 'tabs'})['tabs']
+				if [t['targetId'] for t in tabs if t['owner'] == 'you'] != [tab] or any(t['targetId'] == frame for t in tabs):
+					return False
+				return pending_dialog() == dialog  # else it was in a tab that closed since
+			except Exception:  # not known
 				return False
 
 		def raced() -> dict:
@@ -92,10 +105,13 @@ def install() -> None:
 					done.set()
 
 			threading.Thread(target=call, daemon=True, name='browser-use-cdp').start()
-			while not done.wait(DIALOG_POLL_S):
-				if (opened := pending_dialog()) and not in_another_tab(opened) and not done.is_set():
-					dialog = opened
-					raise TimeoutError  # named below
+			if not done.wait(DIALOG_POLL_S):
+				tab = attached_tab()  # once: another thread or command of this agent may switch tabs during the call
+				while not done.is_set():
+					if (opened := pending_dialog()) and in_tab(tab, opened) and not done.is_set():
+						dialog = opened
+						raise TimeoutError  # named below
+					done.wait(DIALOG_POLL_S)
 			if 'error' in box:
 				raise box['error']
 			return box['result']

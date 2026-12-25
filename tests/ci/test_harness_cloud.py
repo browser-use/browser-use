@@ -1024,14 +1024,18 @@ def test_a_cli_or_mcp_call_that_opens_a_dialog_names_it_at_once(monkeypatch):
 			handled.set()
 			return {}
 		timeouts.append(params['_response_timeout'])
-		pending.append({'type': 'confirm', 'message': 'Delete?'})
+		pending.append({'type': 'confirm', 'message': 'Delete?', 'frameId': 'T'})
 		if not handled.wait(10):
 			raise TimeoutError
 		clicked.set()
 		return {}
 
 	monkeypatch.setattr(helpers, 'cdp', raw)
-	monkeypatch.setattr(helpers, '_send', lambda req: {'dialog': pending[-1] if pending else None})
+	answers = {
+		'pending_dialog': lambda: {'dialog': pending[-1] if pending else None},
+		'connection_status': lambda: {'target_id': 'T'},
+	}
+	monkeypatch.setattr(helpers, '_send', lambda req: answers[req['meta']]())
 	capture.install()
 	with pytest.raises(RuntimeError, match=r"A JavaScript confirm is open \('Delete\?'\).*Page.handleJavaScriptDialog"):
 		helpers.cdp('Input.dispatchMouseEvent', type='mouseReleased', x=1, y=1, _response_timeout=7)
@@ -1040,43 +1044,58 @@ def test_a_cli_or_mcp_call_that_opens_a_dialog_names_it_at_once(monkeypatch):
 	assert clicked.wait(10)
 
 
-@pytest.mark.parametrize('frame', ['other tab', 'this tab', 'iframe'])
-def test_a_dialog_in_another_tab_does_not_fail_a_cli_or_mcp_call(monkeypatch, frame):
-	"""Review: an alert() in a background tab failed a slow click on the current tab, which it does not hold, and lost
-	its result. A dialog in this tab, or in an iframe (no tab has its id), still ends the call at once."""
+@pytest.mark.parametrize(
+	('frame', 'current', 'tabs', 'ends'),
+	[
+		('this', 'this', {'this': 'you', 'other': 'you'}, True),
+		('iframe', 'this', {'this': 'you', 'person': None, 'agent': 'taken'}, True),  # their dialogs never reach this agent
+		(None, 'this', {'this': 'you'}, True),  # a Chrome that names no frame
+		('other', 'this', {'this': 'you', 'other': 'you'}, False),
+		('iframe', 'this', {'this': 'you', 'other': 'you'}, False),  # of either tab
+		(None, 'this', {'this': 'you', 'other': 'you'}, False),
+		('person', 'this', {'this': 'you', 'person': None}, False),
+		('iframe', None, {'other': 'you'}, False),  # this tab closed during the call
+		('other', 'this, then other', {'this': 'you', 'other': 'you'}, False),  # another thread switched tabs meanwhile
+		('iframe', 'this', None, False),  # the daemon does not say
+	],
+)
+def test_only_a_dialog_known_to_be_in_this_tab_ends_a_cli_or_mcp_call(monkeypatch, frame, current, tabs, ends):
+	"""Review: an alert() in a background tab, then one in an iframe of a background tab, failed a slow click on the
+	current tab that had run, so an agent may submit twice. Any dialog not known to be in this tab waits for the result."""
 	import threading
 
 	from browser_harness import helpers
 
 	from browser_use.repl import capture
 
-	release, sent, asked = threading.Event(), threading.Event(), []
+	release, asked = threading.Event(), []
 
 	def raw(method, session_id=None, **params):
-		sent.set()
 		assert release.wait(10)
 		return {'ok': True}
 
 	def send(req):
 		if req['meta'] == 'pending_dialog':
 			asked.append(req)
-			if len(asked) > 3:  # the call outlived two looks at the dialog
+			if len(asked) > 4:  # the call outlived two looks at the dialog
 				release.set()
-			return {'dialog': {'type': 'alert', 'message': 'bg', 'frameId': frame} if sent.is_set() else None}
+			return {'dialog': {'type': 'alert', 'message': 'bg', 'frameId': frame} if len(asked) > 2 else None}
 		if req['meta'] == 'connection_status':
-			return {'target_id': 'this tab', 'session_id': 'S'}
+			return {'target_id': ('this' if len(asked) < 2 else 'other') if current == 'this, then other' else current}
 		assert req['meta'] == 'tabs'
-		return {'tabs': [{'targetId': t, 'owner': 'you'} for t in ('this tab', 'other tab')]}
+		if tabs is None:
+			raise RuntimeError('timed out')
+		return {'tabs': [{'targetId': t, 'owner': owner} for t, owner in tabs.items()]}
 
 	monkeypatch.setattr(helpers, 'cdp', raw)
 	monkeypatch.setattr(helpers, '_send', send)
 	capture.install()
 	try:
-		if frame == 'other tab':
-			assert helpers.cdp('Input.dispatchMouseEvent', type='mouseReleased', x=1, y=1) == {'ok': True}
-		else:
+		if ends:
 			with pytest.raises(RuntimeError, match='A JavaScript alert is open'):
 				helpers.cdp('Input.dispatchMouseEvent', type='mouseReleased', x=1, y=1)
+		else:
+			assert helpers.cdp('Input.dispatchMouseEvent', type='mouseReleased', x=1, y=1) == {'ok': True}
 	finally:
 		release.set()
 
