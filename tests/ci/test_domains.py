@@ -38,6 +38,8 @@ def test_a_host_pattern_takes_a_path_prefix():
 	assert rules.blocked('http://localhost:8080/x') and not rules.blocked('http://localhost:9090/x')
 	assert rules.blocked('https://site.test/admin/users') and not rules.blocked('https://site.test/docs')
 	assert rules.blocked('https://glob.test/1/edit') and not rules.blocked('https://glob.test/1/view')
+	redirect = DomainRules.of(prohibited=['site.test/redirect://next'])  # this '://' is in the path, not after a scheme
+	assert redirect.blocked('https://site.test/redirect://next') and not redirect.blocked('https://site.test/')
 	allowed = DomainRules.of(allowed=['ok.test/', 'docs.test/public'])
 	assert not allowed.blocked('https://ok.test/x') and not allowed.blocked('https://www.ok.test/')
 	assert not allowed.blocked('https://docs.test/public/a') and allowed.blocked('https://docs.test/private')

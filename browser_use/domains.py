@@ -148,8 +148,8 @@ def pattern_matches(pattern: str, u: Url, subdomains: bool = False) -> bool:
 	https://example.com.evil.com or https://example.com@evil.com. subdomains (prohibited_domains): a bare host pattern
 	also matches every subdomain, as '*.example.com' does."""
 	p = pattern.strip()
-	if '://' in p:
-		p_scheme, rest = p.split('://', 1)
+	p_scheme, sep, rest = p.partition('://')
+	if sep and '/' not in p_scheme:  # 'example.com/redirect://next' has its '://' in the path
 		p_host, slash, p_path = rest.partition('/')
 		p_host, p_port = _split_port(p_host)
 		if not fnmatchcase(u.scheme, p_scheme.lower()) or not (p_host == '*' or _host_matches(u.host, p_host)):
