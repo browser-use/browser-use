@@ -677,8 +677,9 @@ async def test_downloads_lists_a_cloud_browsers_finished_files(cloud, monkeypatc
 	monkeypatch.setattr(browser_mod.urllib.request, 'urlopen', lambda url, timeout=None, context=None: io.BytesIO(b'data'))
 	log = tmp_path / '.browser-use' / 'downloads.jsonl'  # what the worker logs when the tab shows a JSON page
 	log.parent.mkdir(parents=True)
-	log.write_text('{"json_page": "https://api.test/data?q=1"}\n{"name": "data.json", "url": "https://api.test/data.json"}\n')
-	model, seen = script(('python', {'code': 'print(downloads())'}), ('finish', {'success': True, 'result': 'ok'}))
+	records = '{"json_page": "https://api.test/data?q=1"}\n{"name": "data.json", "url": "https://api.test/data.json"}\n'
+	code = f'from pathlib import Path; Path({str(log)!r}).write_text({records!r}); print(downloads())'
+	model, seen = script(('python', {'code': code}), ('finish', {'success': True, 'result': 'ok'}))
 	agent = Agent('t', model, browser=Browser(), workspace=tmp_path)
 	result = await agent.run()
 	assert result.final_result() == 'ok', result.error
@@ -1614,3 +1615,127 @@ def test_json_page_copies_skip_taken_numbers_and_keep_numbering_per_name():
 	for name in ('a.csv', 'a (2).csv', 'a.csv', 'a.csv', 'a (2).csv', 'a.csv'):
 		records.append({'name': name, 'url': 'https://example.org/page' if len(records) >= 4 else 'https://example.org/file'})
 	assert browser_mod.json_page_copies(records) == {'a (3).csv', 'a (2) (1).csv', 'a (4).csv'}
+
+
+@pytest.mark.parametrize(
+	'record_order,expected',
+	[
+		(('page', 'copy', 'real'), {'report.json'}),
+		(('page', 'copy', 'copy', 'real'), {'report.json'}),
+		(('page', 'copy', 'copy', 'copy', 'real'), {'report.json'}),
+		(('copy', 'copy', 'page', 'real'), {'report.json'}),
+		(('page', 'copy', 'real', 'copy'), {'report.json'}),
+		(('page', 'copy', 'real', 'real', 'copy2'), {'report.json', 'report (2).json'}),
+		(('page', 'copy', 'copy2', 'real'), {'report.json', 'report (1).json'}),
+		(('page', 'copy', 'copy2', 'copy2', 'real'), {'report.json', 'report (1).json'}),
+		(('page', 'copy', 'numbered', 'copy', 'copy2', 'real'), {'report.json', 'report (2).json'}),
+		(('page', 'unnamed', 'copy', 'real'), {'report.json'}),
+		(('page', 'legacy', 'legacy', 'real'), {'report.json', 'report (1).json'}),
+		(('page', 'copy', 'other', 'copy', 'real'), {'report.json'}),
+	],
+)
+def test_json_page_copy_numbering_counts_each_download_guid_once(record_order, expected):
+	"""A download can be announced twice across REPL workers. A repeated event is not a second filename."""
+	page = {'json_page': 'https://example.test/report'}
+	copy = {'guid': 'copy', 'name': 'report.json', 'url': 'https://example.test/report.json'}
+	records = {
+		'page': page,
+		'copy': copy,
+		'copy2': {**copy, 'guid': 'copy-2'},
+		'real': {'guid': 'real', 'name': 'report.json', 'url': 'https://example.test/files/report.json'},
+		'numbered': {'guid': 'numbered', 'name': 'report (1).json', 'url': 'https://example.test/files/numbered'},
+		'unnamed': {'guid': 'copy', 'url': copy['url']},
+		'legacy': {'name': copy['name'], 'url': copy['url']},
+		'other': {'guid': 'other', 'name': 'other.json', 'url': 'https://example.test/files/other'},
+	}
+	assert browser_mod.json_page_copies([records[key].copy() for key in record_order]) == expected
+
+
+async def test_duplicate_download_events_do_not_hide_a_real_download(cloud, monkeypatch, tmp_path):
+	"""The visible JSON page and a real file sharing its name are separate downloads, even after a worker restart."""
+	import io
+
+	browser = Browser()
+	await browser.start()
+	copy = {'guid': 'copy', 'name': 'report.json', 'url': 'https://example.test/report.json'}
+	page = {'json_page': 'https://example.test/report'}
+	first, second = tmp_path / 'first.jsonl', tmp_path / 'second.jsonl'
+	first.write_text(''.join(json.dumps(record) + '\n' for record in (page, copy)))
+	browser.note_downloads(first)
+	second.write_text(
+		''.join(
+			json.dumps(record) + '\n'
+			for record in (copy, {'guid': 'real', 'name': 'report.json', 'url': 'https://example.test/files/report.json'})
+		)
+	)
+	browser.note_downloads(second)
+	with_downloads(monkeypatch, [{'path': 'report.json', 'url': 'copy'}, {'path': 'report (1).json', 'url': 'real'}])
+	monkeypatch.setattr(browser_mod.urllib.request, 'urlopen', lambda url, timeout=None, context=None: io.BytesIO(url.encode()))
+	assert await browser.list_downloads() == [{'name': 'report (1).json', 'size': None}]
+	copied = await browser.download_files(tmp_path / 'output')
+	assert [(p.name, p.read_bytes()) for p in copied] == [('report (1).json', b'real')]
+	await browser.stop()
+
+
+@pytest.mark.parametrize('case', range(15))
+async def test_new_browser_session_ignores_previous_workspace_downloads(cloud, monkeypatch, tmp_path, case):
+	"""A fresh Browser must not use an earlier session's filename numbering, even when an Agent reuses its workspace."""
+	import io
+
+	from pydantic_ai.messages import ModelResponse, ToolCallPart
+	from pydantic_ai.models.function import FunctionModel
+
+	page = {'json_page': 'https://example.test/report'}
+	old = {'guid': 'old-copy', 'name': 'report.json', 'url': 'https://example.test/report.json'}
+	new = {**old, 'guid': 'new-copy'}
+	real = {'guid': 'new-real', 'name': 'report.json', 'url': 'https://example.test/files/report.json'}
+	other = {'guid': 'other', 'name': 'report.json', 'url': 'https://example.test/files/other.json'}
+	history, records = [], [real]
+	files = [{'path': 'report.json', 'url': 'real'}]
+	expected = {'report.json': b'real'}
+	if case == 1:
+		history = [page]
+	elif case == 2:
+		history = [other]
+	elif case == 3:
+		history = [page, {**old, 'name': 'unrelated.json'}]
+	elif case == 4:
+		history = [{'done': 'historic', 'state': 'completed'}]
+	elif case == 5:
+		history = [page, old]
+	elif case == 6:
+		history = [page, {k: v for k, v in old.items() if k != 'guid'}]
+	elif case == 7:
+		history = [page, old, old.copy()]
+	elif case == 8:
+		history = [page, {**old, 'guid': None}]
+	elif case == 9:
+		history = [page, old, {'done': 'old-copy', 'state': 'completed'}]
+	elif case in (10, 11, 12):
+		history = [page, old]
+		records = [page, new, real] if case != 11 else [page, new, new.copy(), real]
+		if case == 12:
+			history *= 3
+		files = [{'path': 'report.json', 'url': 'copy'}, {'path': 'report (1).json', 'url': 'real'}]
+		expected = {'report (1).json': b'real'}
+	elif case in (13, 14):
+		history = [page, old] * (case - 11)
+		records = [real, other] if case == 13 else [real, real.copy(), other]
+		files = [{'path': 'report.json', 'url': 'real'}, {'path': 'report (1).json', 'url': 'other'}]
+		expected = {'report.json': b'real', 'report (1).json': b'other'}
+
+	log = tmp_path / '.browser-use' / 'downloads.jsonl'
+	log.parent.mkdir()
+	if history:
+		log.write_text(''.join(json.dumps(record) + '\n' for record in history), encoding='utf-8')
+
+	def model_response(messages, info):
+		with log.open('a', encoding='utf-8') as fp:
+			fp.writelines(json.dumps(record) + '\n' for record in records)
+		return ModelResponse(parts=[ToolCallPart('finish', {'success': True, 'result': 'ok'})])
+
+	with_downloads(monkeypatch, files)
+	monkeypatch.setattr(browser_mod.urllib.request, 'urlopen', lambda url, timeout=None, context=None: io.BytesIO(url.encode()))
+	result = await Agent('t', FunctionModel(model_response), browser=Browser(), workspace=tmp_path).run()
+	assert result.final_result() == 'ok', result.error
+	assert {p.name: p.read_bytes() for p in result.downloads} == expected

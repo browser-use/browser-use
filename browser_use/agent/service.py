@@ -490,6 +490,8 @@ class Agent:
 		prior = len(self._history or []) if follow_up else 0  # messages of earlier tasks, not counted for this run
 		self._downloads = []
 		before = set((self.workspace / 'downloads').glob('*'))
+		download_log = self.workspace / '.browser-use' / 'downloads.jsonl'
+		self.browser.track_download_log(download_log)
 		self._telemetry_started(run_id, rec, max_steps, timeout)
 		self._reports.start(run_id, rec, model_id(self._model_name), list(dict.fromkeys(self._tasks)), self.sensitive_data)
 		_ACTIVE[0] += 1
@@ -518,6 +520,7 @@ class Agent:
 			phase, t = 'browser_start', now()
 			try:
 				env = await self.browser.start()  # also on a follow-up: a daemon that died since is started again
+				self.browser.track_download_log(download_log)  # start may have replaced a stopped browser
 				if self._repl is None:  # a browser started for this run, not one a keep_alive Agent reuses
 					rec.phase('browser_start', now() - t)
 			except (MissingAPIKeyError, BrowserConfigError):
