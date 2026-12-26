@@ -1076,7 +1076,7 @@ def test_only_a_dialog_known_to_hold_a_cli_or_mcp_call_ends_it(monkeypatch, meth
 
 	def raw(method, session_id=None, **params):
 		if current == 'other':
-			threading.Thread(target=helpers.switch_tab, args=('other',)).start()
+			helpers.switch_tab('other')  # this runs in the call's own thread, before any dialog is seen
 		assert release.wait(10)
 		return {'ok': True}
 
