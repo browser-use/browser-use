@@ -181,6 +181,18 @@ def test_skill_install_reinstalls_the_cli_only_when_asked(tmp_path):
 	assert uv_args.read_text(encoding='utf-8') == f'tool install --python {python} --upgrade --force browser-use=={version}'
 
 
+def test_conflicting_cli_install_flags_have_no_side_effects(monkeypatch, tmp_path):
+	from browser_use.skills import install
+
+	calls = []
+	monkeypatch.setattr(install, '_install_browser_use_tool', lambda: calls.append('install'))
+	target = tmp_path / 'skill'
+	with pytest.raises(SystemExit) as exc:
+		install.handle(['install', '--install-cli', '--no-install', '--path', str(target)])
+	assert exc.value.code == 2
+	assert not calls and not target.exists()
+
+
 def test_install_cli_never_replaces_the_uv_tool_it_runs_from(monkeypatch, tmp_path, capsys):
 	"""win-cli-2: `browser-use skill install --install-cli` from `uv tool install browser-use` ran `uv tool install
 	--force` over its own tool env. Windows locks the running exe: uv deleted browser_use, failed on Scripts, and left the
