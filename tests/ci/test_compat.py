@@ -1,5 +1,6 @@
 """0.x API compatibility: what is kept, what raises (before any browser or billing starts). No browser needed."""
 
+import asyncio
 import logging
 import re
 import sys
@@ -1057,6 +1058,50 @@ async def test_failed_follow_up_never_returns_the_previous_tasks_result(tmp_path
 	(repl.state / 'partial.json').write_text('{"file": "a.json", "value": "partial of task A"}', encoding='utf-8')
 	r = await run(build_agent(FunctionModel(broken)), 'task B', Session(repl=repl), 'm', message_history=history)
 	assert (r.status, r.partial, r.text) == ('error', None, '')
+
+
+@pytest.mark.parametrize('cause', ['timeout', 'error'])
+async def test_a_failed_follow_up_keeps_the_prior_transcript(fake_browser, monkeypatch, tmp_path, cause):
+	model, seen = script(
+		('finish', {'success': True, 'result': 'first result'}),
+		('finish', {'success': True, 'result': 'third result'}),
+	)
+	agent = Agent('first task', model, browser=Browser(local=True), workspace=tmp_path)
+	try:
+		assert (await agent.run()).final_result() == 'first result'
+		history = list(agent._history or [])
+		assert history
+
+		agent.add_new_task('second task')
+		with monkeypatch.context() as patch:
+			if cause == 'timeout':
+
+				async def slow(*args, **kwargs):
+					await asyncio.sleep(30)
+
+				patch.setattr(agent._agent, 'run', slow)
+				second = await agent.run(timeout=0.05)
+			else:
+
+				async def broken(*args, **kwargs):
+					raise RuntimeError('request setup failed')
+
+				patch.setattr(agent._agent, 'run', broken)
+				second = await agent.run()
+		assert second.status == cause
+		assert second.text == ''
+		assert second.steps == 0 and second.usage['requests'] == 0
+		assert second.messages == history
+		assert agent._history == history
+
+		agent.add_new_task('third task')
+		assert (await agent.run()).final_result() == 'third result'
+		assert len(seen) == 2
+		sent = [part for m in seen[-1] for part in m.parts]
+		prior = [part for m in history for part in m.parts]
+		assert sent[: len(prior)] == prior
+	finally:
+		await agent.close()
 
 
 async def test_run_error_never_shows_a_secret(tmp_path):
