@@ -19,7 +19,7 @@ import traceback
 import webbrowser
 from contextlib import contextmanager
 from io import StringIO
-from typing import Any
+from typing import Any, Protocol
 
 import browser_harness
 import browser_harness.helpers
@@ -58,6 +58,13 @@ _NAMESPACE_IMPORTS = (
 
 
 _INTERNAL = tuple(os.path.dirname(m.__file__ or '') + os.sep for m in (browser_harness, browser_use))
+
+
+class _WritableBuffer(Protocol):
+	def write(self, text: str, /) -> int: ...
+
+	def getvalue(self) -> str: ...
+
 
 LOGIN_HINT = 'Not signed in to Browser Use Cloud. Call the browser_login tool (it opens the browser to approve), then retry.'
 LOGIN_WAIT_SECONDS = 45.0
@@ -219,7 +226,7 @@ def _error_class(e: BaseException) -> str:
 	return name
 
 
-def _print_cell_traceback(e: BaseException, file: StringIO) -> None:
+def _print_cell_traceback(e: BaseException, file: _WritableBuffer) -> None:
 	"""The traceback from the cell's first frame (this server's exec() frame is noise to the model) to the last frame
 	outside browser-harness and browser-use: their internals (js() -> _js_evaluate -> _runtime_value) say nothing the
 	exception line does not."""
@@ -359,7 +366,7 @@ class _CellStream:
 
 
 @contextmanager
-def _capture(buffer: StringIO):
+def _capture(buffer: _WritableBuffer):
 	"""redirect_stdout/redirect_stderr for this thread only: a cell the client gave up on keeps printing into its own
 	buffer, never into the next call's."""
 	for name in ('stdout', 'stderr'):
@@ -377,7 +384,7 @@ class _Cell:
 	client that cancelled sooner) keeps running: later calls return what it prints from then on, and its end."""
 
 	def __init__(self) -> None:
-		self.buffer = StringIO()
+		self.buffer = _CellOutputBuffer(MAX_OUTPUT_CHARS)
 		self.started = time.monotonic()
 		self.failed = True
 		self.done = threading.Event()
@@ -385,22 +392,67 @@ class _Cell:
 
 	def new_output(self) -> str:
 		"""What it printed since the last call returned its output."""
-		text = self.buffer.getvalue()
-		text, self._shown = text[self._shown :], len(text)
+		text, self._shown = self.buffer.read_since(self._shown)
 		return text
 
 
-def _clipped(output: str) -> str:
-	"""The agent's cap on a cell's output (MAX_OUTPUT_CHARS); the full text stays readable on disk."""
-	if len(output) <= MAX_OUTPUT_CHARS:
-		return output
-	# utf-8: Windows' locale encoding (cp1252) failed the whole call on an emoji, after the cell ran; newline='': the file
-	# holds the output as captured (Windows wrote each \n as \r\n)
-	with tempfile.NamedTemporaryFile(
-		'w', encoding='utf-8', errors='replace', newline='', prefix='browser_exec_', suffix='.txt', delete=False
-	) as f:
-		f.write(output)
-	return clip(output, f.name)
+class _CellOutputBuffer:
+	"""Spool a cell's output to disk so a cell that outlives its MCP call cannot grow a RAM buffer without bound."""
+
+	def __init__(self, limit: int):
+		self.limit = limit
+		self._buffer = tempfile.SpooledTemporaryFile(max_size=limit * 4, mode='w+b')
+		self._lock = threading.Lock()
+		self.total_bytes = 0
+
+	def write(self, text: str) -> int:
+		encoded = text.encode('utf-8', errors='replace')
+		with self._lock:
+			self._buffer.seek(0, 2)
+			self._buffer.write(encoded)
+			self.total_bytes += len(encoded)
+		return len(text)
+
+	def flush(self) -> None:
+		with self._lock:
+			self._buffer.flush()
+
+	def getvalue(self) -> str:
+		with self._lock:
+			self._buffer.seek(max(0, self.total_bytes - self.limit * 4))
+			return self._buffer.read().decode('utf-8', errors='replace')[-self.limit :]
+
+	def read_since(self, byte_offset: int) -> tuple[str, int]:
+		with self._lock:
+			end = self.total_bytes
+			remaining = end - byte_offset
+			if remaining <= 0:
+				return '', end
+			self._buffer.seek(byte_offset)
+			prefix_limit = self.limit * 4 + 4  # at most one extra UTF-8 code point beyond the response cap
+			prefix = bytearray()
+			path: str | None = None
+			keep_file = False
+			try:
+				with tempfile.NamedTemporaryFile('wb', prefix='browser_exec_', suffix='.txt', delete=False) as f:
+					path = f.name
+					while remaining:
+						chunk = self._buffer.read(min(64 * 1024, remaining))
+						if not chunk:
+							break
+						remaining -= len(chunk)
+						f.write(chunk)
+						if len(prefix) < prefix_limit:
+							prefix.extend(chunk[: prefix_limit - len(prefix)])
+				full_output = prefix.decode('utf-8', errors='replace')
+				if remaining or len(full_output) > self.limit or end - byte_offset > len(prefix):
+					assert path is not None
+					keep_file = True
+					return clip(full_output[: self.limit + 1], path), end
+				return full_output, end
+			finally:
+				if path is not None and not keep_file:
+					os.unlink(path)
 
 
 def _open_url(url: str) -> bool:
@@ -736,7 +788,7 @@ class CLIMCPServer:
 		await asyncio.to_thread(lambda: [c.done.wait(max(0.0, deadline - time.monotonic())) for c in waited])
 		blocks, failed = [], False
 		if cell is not None:
-			blocks.append(_clipped(cell.new_output()) or '(no output)')
+			blocks.append(cell.new_output() or '(no output)')
 			if cell.done.is_set():
 				self._running.remove(cell)
 				failed = cell.failed
@@ -757,7 +809,7 @@ class CLIMCPServer:
 				head = f'[earlier browser_exec still running ({seconds:.0f} s)]'
 				if cell is None:
 					_count('still_running')
-			output = _clipped(c.new_output())
+			output = c.new_output()
 			blocks.append(f'{head}\n{output}' if output else head)
 		note, self._note = self._note, None
 		if note:
@@ -983,14 +1035,16 @@ class CLIMCPServer:
 			)
 		return browser
 
-	def _execute(self, code: str, connect: bool = True, buffer: StringIO | None = None) -> tuple[str, bool]:
+	def _execute(self, code: str, connect: bool = True, buffer: _WritableBuffer | None = None) -> tuple[str, bool]:
 		"""Run code in the persistent namespace, capturing stdout/stderr. Returns (output, whether it failed): a
 		failure is the tool result's is_error, not only a traceback in its text.
 
 		Runs in a worker thread: harness helpers are synchronous socket IPC. Output is
 		captured because stdout carries the MCP protocol.
 		"""
-		buffer, failed = StringIO() if buffer is None else buffer, True
+		if buffer is None:
+			buffer = StringIO()
+		failed = True
 		with _capture(buffer):
 			try:
 				ns = self._ensure_namespace()
