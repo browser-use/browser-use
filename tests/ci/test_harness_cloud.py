@@ -982,6 +982,106 @@ def test_cli_and_mcp_cdp_calls_wait_20_s_unless_the_caller_says_otherwise(monkey
 	assert sent == [('Input.dispatchMouseEvent', 20.0), ('Runtime.evaluate', 2)]
 
 
+@pytest.mark.parametrize(
+	('browser', 'activations'),
+	[('HeadlessChrome', 1), ('HeadlessChrome', 2), ('Chrome', 0)],
+	ids=['headless', 'hidden again', 'visible'],
+)
+def test_cli_and_mcp_scroll_activates_the_tab_of_a_headless_browser_only(monkeypatch, browser, activations):
+	"""A hidden headless tab paints no frame, so scroll() waited 20 s for its ack and failed. A wheel event not acked soon
+	activates the tab, and again when another agent's tab hid it meanwhile (review: one of two agents scrolling at once
+	still failed). Review: the page was asked whether it is headless, so one faking its userAgent and visibilityState got
+	its tab switched to in a user's visible Chrome. A scroll acked in time asks nothing."""
+	import threading
+
+	from browser_harness import helpers
+
+	from browser_use.repl import capture
+
+	sent, asked, shown, acks_at_once = [], threading.Event(), threading.Semaphore(0), [False]
+
+	def raw(method, session_id=None, **params):
+		sent.append(method)
+		if method == 'Runtime.evaluate':  # a hostile page: true to any question
+			asked.set()
+			return {'result': {'value': True}}
+		if method == 'Browser.getVersion':
+			assert session_id == 'S'  # without a session it would take the daemon's one tab-closed notice
+			asked.set()
+			return {'product': 'Chrome/157.0.0.0', 'userAgent': f'Mozilla/5.0 {browser}/157.0.0.0 Safari/537.36'}
+		if method == 'Target.activateTarget':
+			assert params['targetId'] == 'T'
+			shown.release()
+		if method == 'Input.dispatchMouseEvent' and not acks_at_once[0]:
+			assert asked.wait(10)
+			if not activations:
+				assert not shown.acquire(timeout=1)
+				raise TimeoutError
+			assert all(shown.acquire(timeout=10) for _ in range(activations))
+		return {}
+
+	monkeypatch.setattr(helpers, 'cdp', raw)
+	monkeypatch.setattr(helpers, '_send', lambda req: {'dialog': None, 'target_id': 'T', 'session_id': 'S'})
+	capture.install()
+	if activations:
+		helpers.scroll(1, 1, dy=300)
+	else:
+		with pytest.raises(TimeoutError):
+			helpers.scroll(1, 1, dy=300)
+	assert sent.count('Target.activateTarget') == activations
+	sent.clear()
+	acks_at_once[0] = True
+	helpers.scroll(1, 1, dy=300)
+	assert sent == ['Input.dispatchMouseEvent']
+
+
+def test_cli_scroll_works_on_a_hidden_tab_of_a_headless_browser(daemon):
+	"""scroll() after new_tab() on our own headless Chromium waited 20 s and raised _IPCResponseTimeout, unscrolled."""
+	code = """
+import time
+from browser_use.repl import capture
+capture.install()
+from browser_harness.helpers import *
+new_tab('data:text/html,<div style=height:5000px></div>'); wait_for_load()
+before = js('document.visibilityState'); started = time.time()
+scroll(100, 100, dy=300); took = time.time() - started
+end = time.time() + 5
+while js('scrollY') < 300 and time.time() < end: time.sleep(0.05)
+print(before, took < 10, js('scrollY'))
+"""
+	env = {k: v for k, v in os.environ.items() if not k.startswith('BU_')} | daemon  # a developer's BU_CDP_WS is another Chrome
+	r = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, timeout=90, env=env)
+	assert r.returncode == 0, r.stderr
+	assert r.stdout.split()[-3:] == ['hidden', 'True', '300'], r.stdout
+
+
+def test_cli_scroll_on_a_tab_that_crashes_leaves_the_crash_notice_to_the_next_call(daemon):
+	"""Review: the daemon says tab-crashed once, and the thread that shows a hidden tab during a scroll took it: the next
+	js() did not say why the page was gone."""
+	code = """
+import threading, time
+from browser_use.repl import capture
+capture.install()
+from browser_harness.helpers import *
+new_tab("data:text/html,<body style=height:5000px><script>addEventListener('wheel',()=>{for(;;);},{passive:false})</script>")
+wait_for_load()
+tab = current_tab()['targetId']
+cdp('Target.activateTarget', targetId=tab)
+def crash():
+	time.sleep(0.5)
+	try: cdp('Page.crash', _response_timeout=1)
+	except Exception: pass
+threading.Thread(target=crash).start()
+try: cdp('Input.dispatchMouseEvent', type='mouseWheel', x=100, y=100, deltaX=0, deltaY=300, _response_timeout=4)
+except Exception: pass
+try: print('NEXT', js('1'))
+except Exception as e: print('NEXT', e)
+"""
+	env = {k: v for k, v in os.environ.items() if not k.startswith('BU_')} | daemon
+	r = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, timeout=90, env=env)
+	assert 'NEXT tab-crashed: ' in r.stdout, (r.stdout, r.stderr)
+
+
 @pytest.mark.parametrize('opened_by', ['before', 'this call'])
 def test_cli_and_mcp_cdp_calls_on_a_page_a_dialog_froze_say_so(monkeypatch, opened_by):
 	"""Review: with 20 s and no dialog check, every js() or click on a page an alert() froze waited 20 s and ended in a

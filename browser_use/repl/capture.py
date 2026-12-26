@@ -1,11 +1,13 @@
 """Page.captureScreenshot with the hidden-tab fallback, for the agent's REPL worker and for the CLI and --cli-mcp."""
 
 import functools
+import threading
 from collections.abc import Callable
 
 CDP_TIMEOUT_S = 20.0  # bu-pi cdp timeout; 30s/60s waits made each stall cost more (v1b: 114 Hard timeouts)
 SCREENSHOT_TIMEOUT_S = 60.0  # browser-harness's own screenshot timeout: cloud screenshots routinely take longer
 HIDDEN_CAPTURE_TRY_S = 10.0  # a hidden tab's first capture try; Linux headless never answers it
+WHEEL_ACK_S = 0.25  # a visible tab acks a wheel event in milliseconds; later than this, show the tab if headless
 
 
 def capture(raw_cdp, current_tab, session_id=None, *, activate: bool | Callable[[], bool] = False, frozen=False, **params):
@@ -35,6 +37,43 @@ def capture(raw_cdp, current_tab, session_id=None, *, activate: bool | Callable[
 	return raw_cdp('Page.captureScreenshot', _response_timeout=timeout, **params)
 
 
+def showing_scrolled_tab(raw_cdp, helpers):
+	"""raw_cdp, but a wheel event on a hidden headless tab completes. Such a tab paints no frame and the event waits for
+	one: scroll() on a background tab waited CDP_TIMEOUT_S and failed. While one is not acked, the tab is activated, and
+	the queued event completes; again after twice the wait, as another agent's tab may have hidden it. Headless only (it
+	has no visible tab of the user's to switch), by the browser's own word: a page can fake its navigator.userAgent.
+	The daemon says tab-closed or tab-crashed once, to the next call without a session or current_tab(): the thread here
+	makes neither, or the agent would never hear it."""
+
+	def show_headless_tab(acked: threading.Event) -> None:
+		wait = WHEEL_ACK_S
+		while not acked.wait(wait):
+			wait *= 2
+			try:
+				tab = helpers._send({'meta': 'connection_status'})
+				if not (tab['target_id'] and tab['session_id']):  # gone
+					return
+				if 'HeadlessChrome' not in raw_cdp('Browser.getVersion', tab['session_id'], _response_timeout=5)['userAgent']:
+					return
+				if not acked.is_set():
+					raw_cdp('Target.activateTarget', targetId=tab['target_id'])
+			except Exception:  # unknown: the wheel event waits as before
+				pass
+
+	@functools.wraps(raw_cdp)
+	def cdp(method, session_id=None, **params):
+		if session_id or method != 'Input.dispatchMouseEvent' or params.get('type') != 'mouseWheel':
+			return raw_cdp(method, session_id, **params)
+		acked = threading.Event()
+		threading.Thread(target=show_headless_tab, args=(acked,), daemon=True, name='browser-use-show-tab').start()
+		try:
+			return raw_cdp(method, **params)
+		finally:
+			acked.set()
+
+	return cdp
+
+
 def install() -> None:
 	"""Route browser_harness.helpers.cdp's Page.captureScreenshot (capture_screenshot() uses it) through capture(), before
 	a namespace star-imports the helpers. The CLI and --cli-mcp called the bare helper: a background tab of a headless
@@ -47,6 +86,7 @@ def install() -> None:
 	raw_cdp = helpers.cdp
 	if getattr(raw_cdp, '__bu_hidden_capture__', False):
 		return
+	raw_cdp = showing_scrolled_tab(raw_cdp, helpers)
 
 	def on_cloud() -> bool:  # as the worker's activate=cloud: a cloud tab's first try waited 10 s on every new_tab()
 		return admin.daemon_browser_kind(admin.NAME) == 'cloud'
