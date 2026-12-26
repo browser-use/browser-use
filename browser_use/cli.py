@@ -495,7 +495,7 @@ def _run_logout_command(argv: list[str]) -> int:
 
 	from browser_use.auth import corrupt_store_path
 
-	if (path := corrupt_store_path()) and not any(arg in {'-h', '--help'} for arg in argv):
+	if not argv and (path := corrupt_store_path()):
 		path.unlink()  # an unreadable store holds no usable key; logging out removes it
 		print(json.dumps({'status': 'logged-out', 'path': str(path), 'note': 'the file was corrupt'}, indent=2))
 		return 0

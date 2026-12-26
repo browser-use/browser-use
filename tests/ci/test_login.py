@@ -509,6 +509,17 @@ def test_auth_login_checks_the_key_like_login(store, auth_server):
 	assert result.returncode == 0 and not store.exists()
 
 
+@pytest.mark.parametrize('command', [('logout',), ('auth', 'logout')])
+def test_logout_rejects_invalid_arguments_without_removing_a_corrupt_store(store, command):
+	store.parent.mkdir(parents=True)
+	store.write_text('not json')
+
+	result = _cli(*command, '--dry-run')
+
+	assert result.returncode == 2, result.stderr
+	assert store.read_text() == 'not json'
+
+
 def test_a_corrupt_key_store_is_named_and_login_or_logout_repairs_it(store, auth_server):
 	auth_server(auto_approve=False)
 	from browser_use.auth import browser_use_api_key
