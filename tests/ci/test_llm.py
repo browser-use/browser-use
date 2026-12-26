@@ -657,6 +657,27 @@ async def test_a_reasoning_item_the_provider_cannot_read_is_left_out_of_every_la
 	assert 'call_1' in sent[3] and 'rs_2' in sent[3]  # the rest of the history is kept
 
 
+async def test_unreadable_reasoning_item_is_removed_from_history_after_compaction_item_is_dropped(responses_server, tmp_path):
+	"""When the same ModelResponse carries both an unreadable cmp_ and an unreadable rs_ item, dropping cmp_ first
+	replaces the message with a shallow copy; removing rs_ must still update the original ModelResponse in history."""
+	url, requests, replies = responses_server
+	replies += [
+		[sealed('unreadable_1'), reasoning('unreadable_2'), call('python', {'code': 'print(1)'}, 1)],
+		[reasoning(2), call('python', {'code': 'print(2)'}, 2)],
+	]
+	from pydantic_ai.providers.openai import OpenAIProvider
+
+	model = OpenAIResponsesModel('gpt-6-luna', provider=OpenAIProvider(base_url=url, api_key='fake-test-key'))
+	result = await run(build_agent(model, reasoning_effort=None), 'TASK-TEXT', Session(repl=Repl(tmp_path)), 'openai:gpt-6-luna')
+	assert (result.status, result.output, len(requests)) == ('completed', 'ok', 6), result.error
+	sent = [json.dumps(body['input']) for _, body in requests]
+	assert 'cmp_unreadable_1' in sent[1] and 'rs_unreadable_2' in sent[1]
+	assert 'cmp_unreadable_1' not in sent[2] and 'rs_unreadable_2' in sent[2]
+	assert 'cmp_unreadable_1' in sent[4]  # compaction item stays in history by design
+	assert not any('rs_unreadable_2' in b for b in sent[3:])
+	assert 'call_1' in sent[5] and 'rs_2' in sent[5]
+
+
 GATEWAY_REJECTED = (400, {'error': {'message': 'The model rejected this request. Check the input, tools and output limits.',
 	'type': 'invalid_request', 'code': 'invalid_request'}})  # fmt: skip
 
