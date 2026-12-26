@@ -283,6 +283,31 @@ def test_profile_copy_launches_in_chrome_with_the_real_keychain(tmp_path):
 	assert '--password-store=basic' not in args and '--headless=new' not in args
 
 
+@posix_only
+def test_print_preview_is_off_only_in_our_own_headed_temp_profile(fake_chrome, tmp_path, monkeypatch):
+	"""window.print() in a headed window opened Chrome's print preview, which froze the page: every call on it timed out
+	after 20 s. A profile the user passed or a copy of theirs keeps its own settings."""
+	root = chrome_root(tmp_path, {'Default': 'Work'})
+	(root / 'Default' / 'Preferences').write_text('{"theirs": 1}')
+	monkeypatch.setattr(_local, 'chrome_user_data_dir', lambda: root)
+	monkeypatch.setattr(_local, 'find_binary', lambda *a, **k: fake_chrome('ok'))
+
+	def preferences(**options) -> str | None:
+		lb = _local.LocalBrowser()
+		try:
+			lb.start(**options)
+			assert lb.user_data_dir is not None
+			path = lb.user_data_dir / 'Default' / 'Preferences'
+			return path.read_text() if path.exists() else None
+		finally:
+			lb.stop()
+
+	assert json.loads(preferences(headless=False) or '{}') == {'printing': {'enabled': False}}
+	assert preferences(headless=True) is None  # headless never freezes on window.print()
+	assert preferences(headless=False, user_data_dir=tmp_path / 'kept') is None
+	assert preferences(headless=False, profile='Work') == '{"theirs": 1}'
+
+
 def test_profile_copy_runs_with_sync_off():
 	"""The copy is signed in to the user's Google account: with sync on, the agent's history, tabs and saved passwords
 	would reach the account and the real profile."""
@@ -655,6 +680,25 @@ async def test_a_launched_browsers_pages_run_at_full_speed_out_of_sight(chrome_b
 	result = await Agent('Count', model, browser=browser, workspace=tmp_path).run()
 	assert result.status == 'completed', result.error
 	assert int(result.final_result() or 0) > 30, result.final_result()  # 60 at full speed; throttled: 1 per second
+
+
+@pytest.mark.skipif(not os.environ.get('DISPLAY'), reason='print preview needs a headed window (xvfb-run)')
+async def test_a_page_that_prints_does_not_freeze_a_headed_browser(chrome_binary, tmp_path):
+	"""The click on a print button and every later call on the page timed out after 20 s each."""
+	model, _ = script(
+		(
+			'python',
+			{
+				'code': 'new_tab(\'data:text/html,<button style="width:300px;height:100px" onclick="print()">Print\'); '
+				"wait_for_load(); wait(1); import time; t0 = time.monotonic(); click_at_xy(50, 50); t = js('document.body.innerText'); "
+				"took = time.monotonic() - t0; pdf = cdp('Page.printToPDF')['data'][:5]"
+			},
+		),
+		('finish_from_repl', {'success': True, 'expression': "f'{t}|{took < 10}|{pdf}'"}),
+	)
+	browser = Browser('chromium', headless=False, executable_path=chrome_binary)
+	result = await Agent('Print', model, browser=browser, workspace=tmp_path).run()
+	assert (result.status, result.final_result()) == ('completed', 'Print|True|JVBER'), result.error
 
 
 async def test_a_launched_browser_has_one_tab(chrome_binary):
