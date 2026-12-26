@@ -2,6 +2,8 @@
 
 from types import SimpleNamespace
 
+import pytest
+
 from browser_use.agent.service import Agent
 from browser_use.dom.views import DOMInteractedElement, NodeType
 
@@ -57,6 +59,32 @@ def test_substitute_single_variable(mock_llm):
 	action = modified_history.history[0].model_output.action[0]  # type: ignore[attr-defined]
 	action_dict = vars(action)
 	assert action_dict['input']['text'] == 'new@example.com'
+
+
+@pytest.mark.parametrize(
+	('field', 'variable'),
+	[
+		('company', 'company'),
+		('organization', 'company'),
+		('company_name', 'company'),
+		('organization_name', 'company'),
+		('first_name', 'first_name'),
+		('last_name', 'last_name'),
+		('full_name', 'full_name'),
+		('name', 'name'),
+		('company_zip', 'zip_code'),
+	],
+)
+def test_substitute_variable_by_field_name(mock_llm, field, variable):
+	agent = Agent(task='test', llm=mock_llm)
+	element = create_test_element({'name': field})
+	history = create_mock_history([({'input': {'index': 1, 'text': 'original'}}, element)])
+
+	modified = agent._substitute_variables_in_history(history, {variable: 'replacement'})  # type: ignore[arg-type]
+
+	output = modified.history[0].model_output
+	assert output is not None
+	assert vars(output.action[0])['input']['text'] == 'replacement'
 
 
 def test_substitute_multiple_variables(mock_llm):
