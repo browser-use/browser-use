@@ -26,9 +26,10 @@ def setup_logging(level: str | None = None) -> logging.Logger:
 		handler = logging.StreamHandler(sys.stderr)
 		handler.setFormatter(_PrintableFormatter('%(levelname)-8s [%(name)s] %(message)s'))
 		logger.addHandler(handler)
-	logger.setLevel(getattr(logging, level.upper(), logging.INFO))
+	configured = logging.getLevelNamesMapping().get(level.upper())
+	logger.setLevel(logging.INFO if configured is None else configured)
 	logger.propagate = False
-	if not isinstance(logging.getLevelName(level.upper()), int):  # 0.x 'result', or a typo: says so instead of INFO silently
+	if configured is None:
 		logger.warning(f'BROWSER_USE_LOGGING_LEVEL={level!r} is not a level (debug, info, warning, error); using info.')
 	for var in ('BROWSER_USE_DEBUG_LOG_FILE', 'BROWSER_USE_INFO_LOG_FILE'):  # 0.x wrote a log file there
 		if os.getenv(var):
