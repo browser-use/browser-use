@@ -139,6 +139,13 @@ def test_short_or_list_shaped_sensitive_data_is_explained(no_browser, caplog):
 		Agent('t', script()[0], browser=Browser(local=True), sensitive_data=[('pw', 'x', 'https://a.com')])
 
 
+def test_invalid_log_level_matching_a_logging_constant_falls_back_to_info(monkeypatch):
+	from browser_use.logging_config import setup_logging
+
+	monkeypatch.setenv('BROWSER_USE_LOGGING_LEVEL', 'basic_format')
+	assert setup_logging().level == logging.INFO
+
+
 def test_0x_environment_variables_1_0_ignores_say_so(no_browser, monkeypatch, caplog):
 	"""M38: DEFAULT_LLM (runs billed bu-fast), BROWSER_USE_HEADLESS and log level 'result' were silently ignored. Low:
 	ANONYMIZED_TELEMETRY='' left telemetry on."""
