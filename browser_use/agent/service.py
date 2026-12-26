@@ -715,8 +715,9 @@ class Agent:
 
 	def _owns_download_session(self) -> bool:
 		"""A caller can replace the cloud browser while an Agent is still finishing on its old worker."""
+		# A cancelled stop can leave the old ID in place while the next cloud browser is still starting.
 		return not self.browser.use_cloud or (
-			self.browser.name is not None and self._cloud_browser_id is not None and self._cloud_browser_id == self.browser.id
+			self.browser._env is not None and self._cloud_browser_id is not None and self._cloud_browser_id == self.browser.id
 		)
 
 	async def _list_downloads(self) -> list[dict]:

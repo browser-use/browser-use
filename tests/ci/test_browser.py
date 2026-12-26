@@ -876,6 +876,55 @@ async def test_restart_after_cancelled_stop_collects_the_new_cloud_browsers_down
 		await browser.stop()
 
 
+async def test_old_worker_cannot_read_downloads_while_a_new_cloud_browser_is_starting(cloud, monkeypatch, tmp_path):
+	"""After a cancelled stop the old ID survives until the next creation request completes."""
+	import asyncio
+	import threading
+
+	from pydantic_ai.messages import ModelResponse, ToolCallPart
+	from pydantic_ai.models.function import FunctionModel
+
+	creating, release = threading.Event(), threading.Event()
+	cloud_request = browser_mod._cloud
+	listings = []
+
+	def request(path, method='GET', body=None):
+		if method == 'POST' and stops(cloud):
+			creating.set()
+			release.wait(10)
+		if 'downloads' in path and stops(cloud):
+			if not creating.is_set():
+				raise asyncio.CancelledError  # interrupt the download pass after the first stop
+			listings.append(path)
+			return {'files': [{'path': '/d/report.csv', 'size': 3}], 'hasMore': False}
+		return cloud_request(path, method, body)
+
+	monkeypatch.setattr(browser_mod, '_cloud', request)
+	browser = Browser(keep_alive=True)
+
+	async def model(messages, info):
+		if not creating.is_set():
+			with pytest.raises(asyncio.CancelledError):
+				await browser.stop()
+			tasks.create_task(browser.start())
+			assert await asyncio.to_thread(creating.wait, 10)
+			return ModelResponse(parts=[ToolCallPart('python', {'code': 'files = downloads()'})])
+		return ModelResponse(parts=[ToolCallPart('finish_from_repl', {'expression': 'str(files)'})])
+
+	try:
+		async with asyncio.TaskGroup() as tasks:
+			try:
+				async with Agent('old', FunctionModel(model), browser=browser, workspace=tmp_path, judge=False) as agent:
+					result = await agent.run()
+			finally:
+				release.set()
+		assert result.final_result() == '[]', result.error
+		assert listings == []
+		assert await browser.list_downloads() == [{'name': 'report.csv', 'size': 3}]
+	finally:
+		await browser.stop()
+
+
 @pytest.mark.parametrize('keep_alive, reconnect', [(True, False), (True, True), (False, True)])
 async def test_old_agent_cannot_collect_downloads_after_cloud_restart(cloud, monkeypatch, tmp_path, keep_alive, reconnect):
 	import asyncio
