@@ -1170,9 +1170,14 @@ class Browser:
 		"""Stop the daemon this Browser started, and the cloud browser or local Chrome it started. Never touches the
 		Chrome you have open.
 		downloads_dir: copy what the cloud browser downloaded there (default: the workspace/downloads of the last Agent
-		that ran on this Browser); a cancelled stop copies within CANCEL_DOWNLOADS_TIMEOUT_S. Returns the local paths."""
+		that ran on this session); a cancelled stop copies within CANCEL_DOWNLOADS_TIMEOUT_S. Returns the local paths."""
+		return await self._stop_session(downloads_dir)
+
+	async def _stop_session(self, downloads_dir: str | Path | None, browser_id: str | None = None) -> list[Path]:
 		async with self._lock:
 			await self._stopped()
+			if browser_id is not None and self.id != browser_id:  # another session started while the Agent was closing
+				return []
 			return await self._stop(downloads_dir or self._downloads_dir)
 
 	async def kill(self) -> list[Path]:
@@ -1222,6 +1227,7 @@ class Browser:
 		self._download_records, self.json_page_copies, self._fetched = [], set(), set()
 		if self.use_cloud:  # each cloud session has its own logs; local workers append to the workspace log
 			self._download_lines.clear()
+			self._downloads_dir = None
 
 	async def _finish_downloads(self) -> int:
 		"""Wait, up to DOWNLOADS_TIMEOUT_S, for downloads still running, which the stop would lose (cloud: never listed;

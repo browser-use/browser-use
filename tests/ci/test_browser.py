@@ -178,6 +178,23 @@ async def test_keep_alive_cloud_downloads_land_in_each_runs_workspace(cloud, mon
 	assert await browser.stop() == []
 
 
+async def test_restarted_cloud_browser_does_not_copy_files_to_the_previous_agents_workspace(cloud, monkeypatch, tmp_path):
+	import io
+
+	files: list[dict] = []
+	with_downloads(monkeypatch, files)
+	monkeypatch.setattr(browser_mod.urllib.request, 'urlopen', lambda url, timeout=None, context=None: io.BytesIO(b'new'))
+	browser = Browser(keep_alive=True)
+	model, _ = script(('finish', {'result': 'ok'}))
+	async with Agent('t', model, browser=browser, workspace=tmp_path) as agent:
+		assert (await agent.run()).final_result() == 'ok'
+	await browser.stop()
+	await browser.start()
+	files.append({'path': '/new/report.csv', 'url': 'report'})
+	assert await browser.stop() == []
+	assert not list((tmp_path / 'downloads').iterdir())
+
+
 async def test_a_socket_path_too_long_for_the_os_names_the_path_before_anything_starts(cloud, monkeypatch, tmp_path):
 	"""M40: a long BH_HOME / XDG_CONFIG_HOME failed inside the daemon with "AF_UNIX path too long", naming no path; on
 	cloud it showed as "stopped remote browser"."""
@@ -642,7 +659,11 @@ async def test_the_cloud_browser_id_is_never_logged_whole_or_put_in_a_command_li
 		assert secret_id not in ' '.join(args) and env['BU_CLEANUP_BROWSER_ID'] == secret_id
 
 
-async def test_downloads_lists_a_cloud_browsers_finished_files(cloud, monkeypatch, tmp_path):
+LOSE_CONNECTION = 'from browser_use.exceptions import BrowserConnectionLost\nraise BrowserConnectionLost()'
+
+
+@pytest.mark.parametrize('reconnect', [False, True])
+async def test_downloads_lists_a_cloud_browsers_finished_files(cloud, monkeypatch, tmp_path, reconnect):
 	"""Docs runs, 3 of 3 on a cloud browser: the model looked for the Browser.downloadProgress events the prompt promised,
 	drained them before they arrived, found downloads/ empty (cloud files are copied at the end) and clicked again
 	('sample (1).txt'). downloads() lists what the cloud API lists, without the cloud's copy of a JSON page the tab
@@ -660,11 +681,15 @@ async def test_downloads_lists_a_cloud_browsers_finished_files(cloud, monkeypatc
 		"_log_download({'name': 'data.json', 'url': 'https://api.test/data.json'})\n"
 		'print(downloads())'
 	)
-	model, seen = script(('python', {'code': code}), ('finish', {'success': True, 'result': 'ok'}))
+	turns = [('python', {'code': code}), ('finish', {'success': True, 'result': 'ok'})]
+	if reconnect:
+		turns.insert(0, ('python', {'code': LOSE_CONNECTION}))
+	model, seen = script(*turns)
 	agent = Agent('t', model, browser=Browser(), workspace=tmp_path)
 	result = await agent.run()
 	assert result.final_result() == 'ok', result.error
-	assert "[{'name': 'report.csv', 'size': 4}]" in str(seen[1][-1])
+	assert "[{'name': 'report.csv', 'size': 4}]" in str(seen[-1][-1])
+	assert [path.name for path in result.downloads] == ['report.csv']
 	prompt = SYSTEM_PROMPT + '\n'.join(i.instruction for i in agent._agent._instructions if isinstance(i.instruction, str))
 	assert 'downloads()' in prompt and 'downloadProgress' not in prompt
 
@@ -851,7 +876,8 @@ async def test_restart_after_cancelled_stop_collects_the_new_cloud_browsers_down
 		await browser.stop()
 
 
-async def test_old_agent_cannot_collect_downloads_after_cloud_restart(cloud, monkeypatch, tmp_path):
+@pytest.mark.parametrize('keep_alive, reconnect', [(True, False), (True, True), (False, True)])
+async def test_old_agent_cannot_collect_downloads_after_cloud_restart(cloud, monkeypatch, tmp_path, keep_alive, reconnect):
 	import asyncio
 	import io
 
@@ -868,18 +894,20 @@ async def test_old_agent_cannot_collect_downloads_after_cloud_restart(cloud, mon
 		"_log_download({'name': 'data.json', 'url': 'https://api.test/data.json'})\n"
 		'print(downloads())'
 	)
-	turns = iter([code, 'print(downloads())', None])
+	# After reconnect the old worker writes another record. A later run in the same workspace must ignore it.
+	after_restart = LOSE_CONNECTION if reconnect else 'print(downloads())'
+	turns = iter([code, after_restart, code, None, 'print(downloads())', None] if reconnect else [code, after_restart, None])
 
 	async def old_model(messages, info):
 		step = next(turns)
 		if step is None:
 			return ModelResponse(parts=[ToolCallPart('finish', {'result': 'ok'})])
-		if step == 'print(downloads())':
+		if step == after_restart:
 			recorded.set()
 			await resume.wait()
 		return ModelResponse(parts=[ToolCallPart('python', {'code': step})])
 
-	browser = Browser(keep_alive=True)
+	browser = Browser(keep_alive=keep_alive)
 	try:
 		async with Agent('old', FunctionModel(old_model), browser=browser, workspace=tmp_path / 'old', judge=False) as old:
 			task = asyncio.create_task(old.run())
@@ -897,20 +925,26 @@ async def test_old_agent_cannot_collect_downloads_after_cloud_restart(cloud, mon
 				resume.set()
 				old_result = await task
 
-		assert [file['name'] for file in await browser.list_downloads()] == ['data.json', 'report.csv']
-		assert old_result.final_result() == 'ok', old_result.error
-		assert old_result.downloads == []
-		returns = [
-			part.content
-			for message in old_result.messages
-			for part in message.parts
-			if isinstance(part, ToolReturnPart) and part.tool_name == 'python'
-		]
-		assert returns[-1] == ['[]\n']
-
-		model, _ = script(('finish', {'result': 'ok'}))
-		async with Agent('new', model, browser=browser, workspace=tmp_path / 'new', judge=False) as new:
-			new_result = await new.run()
+			assert not any('/browsers/b2/downloads' in path for _, path, _ in cloud)
+			assert [file['name'] for file in await browser.list_downloads()] == ['data.json', 'report.csv']
+			assert old_result.final_result() == 'ok', old_result.error
+			assert old_result.downloads == []
+			returns = [
+				part.content
+				for message in old_result.messages
+				for part in message.parts
+				if isinstance(part, ToolReturnPart) and part.tool_name == 'python'
+			]
+			assert returns[-1] == ['[]\n']
+			if reconnect:
+				assert 'a new one started' in str(returns[-2])
+			new_result = await old.run() if reconnect and keep_alive else None
+		if new_result is None:
+			assert browser.id == 'b2'
+			model, _ = script(('finish', {'result': 'ok'}))
+			async with Agent('new', model, browser=browser, workspace=tmp_path / 'new', judge=False) as new:
+				new_result = await new.run()
+		assert new_result.final_result() == 'ok', new_result.error
 		assert [path.name for path in new_result.downloads] == ['data.json', 'report.csv']
 	finally:
 		await browser.stop()

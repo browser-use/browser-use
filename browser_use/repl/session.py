@@ -340,6 +340,9 @@ class Repl:
 		self._reaper: weakref.finalize | None = None  # ends the worker of a Repl dropped without close()
 		self.loop: asyncio.AbstractEventLoop | None = None
 		self.state = workspace / '.browser-use'
+		# A reattach can replace env. Keep late records in the original cloud session's log.
+		name = self.env.get('BU_NAME') if self.env.get('BU_REMOTE_BROWSER') == '1' else None
+		self.download_log = self.state / (f'downloads-{name}.jsonl' if name else 'downloads.jsonl')
 		(self.state / 'captcha.json').unlink(missing_ok=True)  # solver state of an earlier browser session; restarts keep it
 		# Continue the workspace's cell numbering: a follow-up run's new REPL must not overwrite earlier cells' files,
 		# which the retained conversation still points to.
@@ -348,13 +351,6 @@ class Repl:
 		self.lock = asyncio.Lock()  # the model may emit parallel python calls; the worker runs one cell at a time
 		self.start_ns = 0  # time spent starting workers (telemetry ms_repl_start)
 		self._lock_loop: asyncio.AbstractEventLoop | None = None  # the loop self.lock serves (a lock binds to one)
-
-	@property
-	def download_log(self) -> Path:
-		# Cloud workers from earlier sessions can still finish writing to the same workspace.
-		if self.env.get('BU_REMOTE_BROWSER') == '1' and (name := self.env.get('BU_NAME')):
-			return self.state / f'downloads-{name}.jsonl'
-		return self.state / 'downloads.jsonl'
 
 	async def start(self) -> None:
 		# In a context of its own: the worker's socket reader holds the context it was opened in while it is open, and the
