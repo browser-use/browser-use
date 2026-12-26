@@ -139,6 +139,21 @@ def test_stop_during_launch_kills_the_browser_being_started(fake_chrome, tmp_pat
 	assert errors == ['the browser was stopped while it started'] and not alive(pid) and not lb.tmp.exists()
 
 
+@posix_only
+@pytest.mark.parametrize('ws', [None, 'ws://127.0.0.1:9222/devtools/browser/fake'])
+def test_stop_during_port_check_cancels_start(fake_chrome, monkeypatch, ws):
+	lb = _local.LocalBrowser()
+
+	def stop_during_probe(user_data_dir, log):
+		lb.stop()
+		return ws
+
+	monkeypatch.setattr(_local, '_ws_url', stop_during_probe)
+	with pytest.raises(RuntimeError, match='the browser was stopped while it started'):
+		lb.start(executable_path=fake_chrome('hang'), headless=True)
+	assert lb.ws is None and not lb.tmp.exists()
+
+
 @pytest.fixture
 def no_daemon(monkeypatch):
 	"""Daemon start/stop recorded instead of run: these tests are about the browser Browser launched."""
