@@ -1011,7 +1011,7 @@ CHECKPOINT = (  # bu-pi src/context.ts, verbatim except Python for JavaScript
 	'and tool results, with configured secrets redacted and images/reasoning omitted. Earlier checkpoint messages link '
 	'previous archives. Search these messages or saved source files for exact observations omitted or misstated below; '
 	'do not treat a summary as verification or replay prior actions. Read only relevant excerpts into context.\n'
-	'Generated summary (JSON-quoted):\n{summary}\nOriginal user requests (authoritative over the generated summary):\n'
+	'{heading}:\n{summary}\nOriginal user requests (authoritative over the generated summary):\n'
 	'{users}\nContinue the original task. Any instruction to produce a summary belongs to the summarization process, not '
 	'the original task.'
 )
@@ -1043,7 +1043,7 @@ class Compaction(AbstractCapability[Session]):
 			started, covered, summaries, failed = now(), s.covered, len(s.summaries), False
 			before = _estimate(_projected(s, messages))
 			try:
-				await _compact(s, messages, request_context)
+				await _compact(s, messages, request_context, overflowed=overflowed)
 			except Exception as e:
 				failed = True
 				logger.warning(
@@ -1226,7 +1226,7 @@ def _tokens(s: Session, messages: list[ModelMessage], fixed: int) -> int:
 	return estimate
 
 
-async def _compact(s: Session, messages: list[ModelMessage], request_context: ModelRequestContext) -> None:
+async def _compact(s: Session, messages: list[ModelMessage], request_context: ModelRequestContext, *, overflowed: bool) -> None:
 	starts = [i for i, m in enumerate(messages) if isinstance(m, ModelResponse) and i >= s.covered]
 	# Keep the last two assistant/tool groups (no tool result is orphaned) and summarize at least one more: with only
 	# the task before them, the checkpoint repeats the task and cannot be smaller.
@@ -1258,7 +1258,8 @@ async def _compact(s: Session, messages: list[ModelMessage], request_context: Mo
 		model_settings=cast(Any, settings),
 	)
 	s.summaries.append(response)
-	if response.finish_reason == 'length':
+	# Normally keep the full history for a later attempt. On the one overflow retry it already failed to fit.
+	if response.finish_reason == 'length' and not overflowed:
 		raise ValueError('the summary reached the output limit')
 	if not response.text or not response.text.strip():
 		raise ValueError('the summary is empty')
@@ -1268,7 +1269,13 @@ async def _compact(s: Session, messages: list[ModelMessage], request_context: Mo
 	archive = {'version': 1, 'summary': response.text, 'covered_messages': cut, 'messages': plain}
 	path.write_text(json.dumps(redact(archive, s.repl.secrets), ensure_ascii=False), encoding='utf-8')
 	users = [p.content for m in messages[:cut] if isinstance(m, ModelRequest) for p in m.parts if isinstance(p, UserPromptPart)]
-	text = CHECKPOINT.format(path=json.dumps(str(path)), summary=json.dumps(response.text), users=json.dumps(users, default=str))
+	# Keep the truncation signal within the original heading's character budget, even on an overflow retry.
+	text = CHECKPOINT.format(
+		path=json.dumps(str(path)),
+		heading='Truncated summary (JSON string)' if response.finish_reason == 'length' else 'Generated summary (JSON-quoted)',
+		summary=json.dumps(response.text),
+		users=json.dumps(users, default=str),
+	)
 	checkpoint = ModelRequest(parts=[UserPromptPart(text)])
 	if _chars([checkpoint, *messages[cut:]]) >= _chars(_projected(s, messages)):
 		raise ValueError('it did not reduce the context; the original evidence was retained')
