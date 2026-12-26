@@ -30,6 +30,7 @@ from browser_harness import _ipc as ipc
 from browser_harness import admin, helpers
 from browser_harness.auth import AuthError
 
+from browser_use import attach_status
 from browser_use.auth import clean_api_key, cloud_error_text, corrupt_store_message
 from browser_use.exceptions import MissingAPIKeyError
 from browser_use.remote_upload import uploader
@@ -138,8 +139,18 @@ def ensure_daemon(wait: float | None = None, name: str | None = None, env: dict[
 		if admin._is_local_chrome_mode(env):  # browser-harness serializes these spawns itself
 			from browser_use.browser.local import require_debug_port_unless_attached
 
-			require_debug_port_unless_attached(name)  # never the 127.0.0.1:9222 guess (local.py)
-			return admin.ensure_daemon(wait=wait, name=name, env=env)
+			reused = admin.daemon_alive(name)
+			who = attach_status.announce(target='personal Chrome', daemon=name or admin.NAME, reused=reused)
+			try:
+				require_debug_port_unless_attached(name)  # never the 127.0.0.1:9222 guess (local.py)
+				result = admin.ensure_daemon(wait=wait, name=name, env=env)
+			except BaseException as e:
+				attach_status.finish(
+					attach_status.outcome(e), target='personal Chrome', daemon=name or admin.NAME, reused=reused, who=who
+				)
+				raise
+			attach_status.finish('connected', target='personal Chrome', daemon=name or admin.NAME, reused=reused, who=who)
+			return result
 		require_cdp_url_listening(name, env)
 		# BU_CDP_URL / BU_CDP_WS: browser-harness takes no spawn lock there, so concurrent cold CLI calls each started
 		# a daemon under one name and orphaned all but one. One spawn at a time (its own lock file: a stale daemon's
