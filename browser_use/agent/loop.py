@@ -472,7 +472,9 @@ def _uses_openai_sdk(model: Model) -> bool:
 
 def _sdk_retries(request: ModelRequestContext) -> int:
 	retries = (request.model_settings or {}).get('max_retries')
-	return getattr(getattr(request.model, 'client', None), 'max_retries', 0) if retries is None else retries
+	if retries is None:
+		retries = getattr(getattr(request.model, 'client', None), 'max_retries', 0)
+	return 0 if retries is None else retries
 
 
 def _transport_retries(model: Model) -> bool:
@@ -855,7 +857,11 @@ class StreamedRequest(WrapperModel):
 				if not (item := _unreadable_compaction(e, messages, guessed)):
 					raise
 				if s:
-					retries = (model_settings or {}).get('max_retries', self.client.max_retries)
+					retries = (model_settings or {}).get('max_retries')
+					if retries is None:
+						retries = getattr(getattr(self, 'client', None), 'max_retries', 0)
+					if retries is None:
+						retries = 0
 					_charge(s, e, retries)
 					s.rejected_items.add(item)
 					model_settings = {
