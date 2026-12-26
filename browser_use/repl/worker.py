@@ -589,6 +589,7 @@ def _install(ns: dict, secrets: list) -> tuple[ax.AxHelpers | None, Captcha, Cal
 		AGENT_TAB['id'] = raw_send({'meta': 'current_tab'})['targetId']
 		unmark()
 	cloud = os.environ.get('BU_REMOTE_BROWSER') == '1'
+	own = os.environ.get('BU_OWN_BROWSER') == '1'
 	rules = DomainRules.from_json(os.environ.get('BU_DOMAINS'))
 	tabs_file = os.environ.get('BU_TABS_FILE')  # Browser('chrome') with domain restrictions
 
@@ -661,6 +662,14 @@ def _install(ns: dict, secrets: list) -> tuple[ax.AxHelpers | None, Captcha, Cal
 				raise
 			raise dialog_open(dialog) from None
 
+	def show_hidden_tab() -> None:
+		"""A tab the page opened (target=_blank, window.open) hides the agent's own one, which then paints no frame: a wheel
+		event waits for one and timed out after CDP_TIMEOUT_S, unscrolled. Shown again, the queued event completes."""
+		with contextlib.suppress(Exception):
+			r = raw_cdp('Runtime.evaluate', expression='document.visibilityState', returnByValue=True, _response_timeout=2)
+			if r['result'].get('value') == 'hidden':
+				raw_cdp('Target.activateTarget', targetId=helpers.current_tab()['targetId'])
+
 	def raced(method, params):
 		"""A call on the attached tab that a dialog it opens would hold, racing a probe for that dialog: the call only
 		returns once the dialog is handled, so a click on a confirm button, js("alert(1)") or a navigation that a
@@ -677,9 +686,13 @@ def _install(ns: dict, secrets: list) -> tuple[ax.AxHelpers | None, Captcha, Cal
 				done.set()
 
 		threading.Thread(target=call, daemon=True, name='browser-use-cdp').start()
+		wheel = own and method == 'Input.dispatchMouseEvent' and params.get('type') == 'mouseWheel'
 		while not done.wait(DIALOG_POLL_S):
 			if dialog := pending_dialog(method, None):  # the call stays queued: handling the dialog completes it
 				raise dialog_open(dialog)
+			if wheel:
+				wheel = False  # once
+				threading.Thread(target=show_hidden_tab, daemon=True, name='browser-use-show-tab').start()
 		if 'error' in box:
 			raise box['error']
 		return box['result']

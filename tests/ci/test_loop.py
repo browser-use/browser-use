@@ -883,6 +883,29 @@ async def test_tabs_of_a_browser_we_own_are_visible_so_scroll_and_keys_work(daem
 	assert r['output'].split() == ['visible', 'visible', 'ab', 'True', 'False'], r['output']
 
 
+async def test_scroll_works_after_the_page_opened_a_tab_over_the_agents_own(daemon, tmp_path):
+	"""A target=_blank click leaves the agent's tab hidden behind the new one: scroll() waited 20 s for a frame that never
+	came, then timed out unscrolled. The tab is shown again and the one queued wheel event completes."""
+	from browser_use.repl.session import Repl
+
+	repl = Repl(tmp_path, {**daemon, 'BU_OWN_BROWSER': '1'})
+	try:
+		code = (
+			"new_tab('data:text/html,<body style=margin:0;height:5000px><a href=about:blank target=_blank>'\n"
+			"\t'<div style=height:100px>open</div></a>'); wait_for_load()\n"
+			'click_at_xy(20, 50); end = time.time() + 10\n'
+			"while js('document.visibilityState') != 'hidden' and time.time() < end: time.sleep(0.05)\n"
+			"before = js('document.visibilityState'); started = time.time()\n"
+			'scroll(100, 300, dy=300); took = time.time() - started; time.sleep(0.5)\n'
+			"print(before, took < 10, js('scrollY'))"
+		)
+		r = await repl.call('exec', code, 90)
+	finally:
+		await repl.close()
+	assert r['error'] is None, r
+	assert r['output'].split() == ['hidden', 'True', '300'], r['output']
+
+
 async def test_a_browser_that_cannot_be_reattached_ends_the_cells(tmp_path):
 	"""C04: after the browser died and could not be reattached, the model kept running cells and went looking for another
 	browser: it reattached browser-harness to another run's Chrome and drove it. The next turn is now delivery-only: no
