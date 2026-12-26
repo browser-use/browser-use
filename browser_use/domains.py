@@ -173,7 +173,7 @@ def pattern_matches(pattern: str, u: Url, subdomains: bool = False) -> bool:
 		return True
 	if u.scheme not in WEB:  # 0.x: a pattern without a scheme never matches chrome://, file:, ...
 		return False
-	if p_port and (u.port or DEFAULT_PORT[u.scheme]) != p_port:
+	if p_port and not fnmatchcase(u.port or DEFAULT_PORT[u.scheme], p_port):  # a glob, as above: 'localhost:*' matched no port
 		return False
 	if '*' in p_host:
 		return _host_matches(u.host, p_host, bare=True)
