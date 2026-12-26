@@ -1,0 +1,8 @@
+[build]
+builder = "DOCKERFILE"
+dockerfilePath = "Dockerfile"
+
+[deploy]
+startCommand = "/app/.venv/bin/python /app/docker/railway_service.py"
+healthcheckPath = "/health"
+healthcheckTimeout = 90
