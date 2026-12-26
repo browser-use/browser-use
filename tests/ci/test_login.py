@@ -213,6 +213,23 @@ def test_ctrl_c_at_the_api_key_prompt_cancels_without_a_traceback(store, monkeyp
 	assert events == ['login_started', 'login_cancelled']
 
 
+def test_api_key_stdin_stores_the_key_when_the_check_gets_a_broken_reply(store, monkeypatch):
+	"""http.client.HTTPException (BadStatusLine from a captive portal) is not an OSError: the key check raised a
+	traceback instead of treating the cloud as offline like a refused connection."""
+	import http.client
+
+	from browser_harness import auth as harness_auth
+
+	from browser_use import cli
+
+	def broken(request, timeout):
+		raise http.client.BadStatusLine('<html>not http</html>')
+
+	monkeypatch.setattr(harness_auth, '_read_manual_api_key', lambda: FAKE_KEY)
+	monkeypatch.setattr('browser_use.utils.urlopen_keyed', broken)
+	assert cli._read_api_key_stdin() == FAKE_KEY
+
+
 def test_login_help_names_browser_use(store):
 	result = _cli('login', '--help')
 	assert result.returncode == 0

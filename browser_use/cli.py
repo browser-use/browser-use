@@ -372,6 +372,7 @@ LOGIN_DONE = (
 
 def _read_api_key_stdin() -> str:
 	"""The key for `login --api-key-stdin`, checked before anything is stored."""
+	import http.client
 	import ssl
 	import urllib.error
 	import urllib.request
@@ -396,7 +397,7 @@ def _read_api_key_stdin() -> str:
 			raise auth.AuthError(
 				f'Browser Use Cloud rejected that key (HTTP 401); create one at {keys_url()} and paste it'
 			) from None
-	except OSError as e:
+	except (OSError, http.client.HTTPException) as e:  # BadStatusLine, IncompleteRead are not OSError
 		reason = getattr(e, 'reason', e)  # urllib wraps the handshake's error in URLError
 		if isinstance(reason, ssl.SSLError):  # a certificate the TLS check refused is not offline
 			why = getattr(reason, 'verify_message', None) or reason  # the certificate problem itself, when there is one
