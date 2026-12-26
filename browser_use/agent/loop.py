@@ -16,16 +16,17 @@ import random
 import re
 import time
 import uuid
-from collections.abc import AsyncGenerator, AsyncIterable, Awaitable, Callable, Sequence
+from collections import deque
+from collections.abc import AsyncGenerator, AsyncIterable, Awaitable, Callable, Iterator, Sequence
 from contextlib import AsyncExitStack
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, fields, is_dataclass, replace
 from datetime import date
 from typing import Annotated, Any, cast
 
 import httpx2
 from genai_prices import calc_price
-from pydantic import Field, TypeAdapter, ValidationError
-from pydantic_ai import Agent, BinaryContent, ModelRetry, RunContext, TextOutput, Tool, ToolOutput
+from pydantic import BaseModel, Field, TypeAdapter, ValidationError
+from pydantic_ai import Agent, BinaryContent, ModelRetry, RunContext, TextOutput, Tool, ToolOutput, ToolReturn
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.direct import model_request
 from pydantic_ai.exceptions import (
@@ -54,6 +55,7 @@ from pydantic_ai.messages import (
 	ToolCallPart,
 	ToolReturnPart,
 	UserPromptPart,
+	is_multi_modal_content,
 	tool_return_ta,
 )
 from pydantic_ai.models import Model, ModelRequestContext
@@ -763,6 +765,8 @@ class BrowserLoop(AbstractCapability[Session]):
 		forms = secret_forms(secrets)
 		try:
 			result = _sendable(await handler(args))
+		except ModelRetry as e:  # an iterator raised while producing the action's result
+			raise ModelRetry(redact_forms(e.message, forms)) from None
 		except ToolRetryError as e:  # the tool's ModelRetry, already turned into the retry part
 			raise ToolRetryError(replace(e.tool_retry, content=redact_forms(e.tool_retry.content, forms))) from None
 		plain = result if isinstance(result, str) else to_jsonable_python(result, fallback=str)
@@ -789,9 +793,64 @@ class Recording(AbstractCapability[Session]):
 		raise error
 
 
+def _needs_snapshot(value: Any, seen: set[int]) -> bool:
+	"""Inspect the data without calling a serializer: even a Python-mode field serializer can consume rows."""
+	if isinstance(value, Iterator):
+		return True
+	if id(value) in seen:
+		return False
+	if isinstance(value, dict):
+		items = value.values()
+	elif isinstance(value, (list, tuple, set, frozenset, deque)):
+		items = value
+	elif isinstance(value, BaseModel):
+		# A computed field can expose private rows. Let Pydantic evaluate it just once.
+		if type(value).model_computed_fields:
+			return True
+		data = vars(value)
+		items = [data[k] for k, f in type(value).model_fields.items() if not f.exclude and k in data]
+		items.extend((value.model_extra or {}).values())
+	elif is_dataclass(value) and not isinstance(value, type):
+		items = (getattr(value, f.name) for f in fields(value))
+	else:
+		return False
+	seen.add(id(value))
+	return any(_needs_snapshot(item, seen) for item in items)
+
+
+def _snapshot_value(value: Any) -> Any:
+	try:
+		return tool_return_ta.serializer.to_python(value, mode='json', by_alias=True, fallback=str)
+	except ValueError as e:
+		# A cycle detected by the native serializer has no inner Python frame.
+		# Even the same error raised inside a generator is a tool failure.
+		if str(e) != 'Circular reference detected (id repeated)' or (e.__traceback__ and e.__traceback__.tb_next):
+			raise
+		return str(value)
+
+
+def _snapshot_rows(value: Any) -> Any:
+	"""The serialization check and the model both read the result. Consume one-shot rows only once."""
+	if isinstance(value, ToolReturn):
+		data = _snapshot_rows(value.return_value)
+		return value if data is value.return_value else replace(value, return_value=data)
+	if not _needs_snapshot(value, set()):
+		return value
+	# Snapshot each row before advancing (e.g. groupby), keeping file parts typed for Pydantic AI.
+	if isinstance(value, (list, Iterator)):
+		return [item if is_multi_modal_content(item) else _snapshot_value(item) for item in value]
+	return _snapshot_value(value)
+
+
 def _sendable(result: Any) -> Any:
 	"""A custom tool's result as Pydantic AI can send it to the model. An object it cannot serialize (an SDK response, a
 	client object) ended the run with PydanticSerializationError; MIGRATING promises the model sees any value: its str()."""
+	try:
+		result = _snapshot_rows(result)
+	except (RemovedField, ModelRetry):
+		raise
+	except Exception as e:  # a generator can fail while producing the rows, just like the action itself
+		return ActionResult(error=f'{type(e).__name__}: {e}')
 	try:
 		tool_return_ta.dump_json(result)
 	except (PydanticSerializationError, ValueError):  # ValueError: a value that contains itself (a parent link)
