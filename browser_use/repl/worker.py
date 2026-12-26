@@ -717,7 +717,7 @@ def _install(ns: dict, secrets: list) -> tuple[ax.AxHelpers | None, Captcha, Cal
 			set_input_files(session_id, params)
 			return {}
 		if method in NAVIGATING:
-			check_url(params.get('url', ''))
+			check_url(params.get('url') or 'about:blank')
 			attached = method == 'Page.navigate' and session_id is None  # else another tab's session, or a new tab
 			stats.url(params.get('url'), navigation=True, tab=_attached_tab() if attached else None)
 		# browser-harness sends its Windows key code as nativeVirtualKeyCode; macOS Chrome reads it as a Mac one, so a
