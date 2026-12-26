@@ -600,6 +600,77 @@ async def test_a_dialog_in_another_tab_keeps_this_tabs_cdp_errors(daemon, tmp_pa
 		await repl.close()
 
 
+async def test_the_final_page_does_not_wait_on_a_dialog_in_its_tab(daemon, tmp_path):
+	"""A run that ended with an alert open waited 10 s for the judge's final page, which a frozen tab never gives. A
+	dialog in another tab does not freeze this one: the judge still gets its page."""
+	import time
+
+	repl = Repl(tmp_path, daemon)
+	opened = (
+		'import time, browser_harness.helpers as h\n'
+		'deadline = time.monotonic() + 15\n'
+		'while not h._send({"meta": "pending_dialog"}).get("dialog") and time.monotonic() < deadline: time.sleep(0.05)\n'
+		'print(h._send({"meta": "pending_dialog"}).get("dialog"))'
+	)
+	try:
+		code = "a = new_tab('data:text/html,<p>a'); wait_for_load(); js('setTimeout(() => alert(\"in a\"), 50)')"
+		assert (await repl.call('exec', code, 60))['error'] is None
+		assert 'in a' in (await repl.call('exec', opened, 60))['output']
+		started = time.monotonic()
+		assert await repl.screenshot(10) is None
+		assert time.monotonic() - started < 5
+		code = "b = new_tab('data:text/html,<p>b'); wait_for_load(); cdp('Target.activateTarget', targetId=b)"
+		r = await repl.call('exec', code, 60)
+		assert r['error'] is None, r
+		assert 'in a' in (await repl.call('exec', opened, 60))['output']  # still open, in the other tab
+		assert (await repl.screenshot(10) or b'').startswith(b'\xff\xd8')  # a JPEG
+	finally:
+		# no dialog left for the next test
+		await repl.call('exec', 'cdp("Target.closeTarget", targetId=a); time.sleep(0.5)', 60)
+		await repl.close()
+
+
+async def test_the_final_page_waits_for_bu_to_accept_a_dialog(daemon, tmp_path):
+	"""In ultrafast mode bu accepts every dialog in the background: a final screenshot between the dialog and its accept
+	(a slow link to the browser) waits for it and still gives the judge its page."""
+	import time
+
+	from browser_harness import _ipc as ipc
+
+	def ask(request):
+		c, token = ipc.connect(daemon['BU_NAME'], timeout=5)
+		with c:
+			return ipc.request(c, token, {**request, 'owner': 'test'})  # the worker's owner, so its tab
+
+	def opened():
+		deadline = time.monotonic() + 15
+		while not (dialog := ask({'meta': 'pending_dialog'}).get('dialog')) and time.monotonic() < deadline:
+			time.sleep(0.02)
+		return dialog
+
+	repl = Repl(tmp_path, {**daemon, 'BH_OWNER': 'test'}, mode='ultrafast')
+	slow_accept = (
+		"import time\na = new_tab('data:text/html,<p>a'); wait_for_load(); cdp('Target.activateTarget', targetId=a)\n"
+		'fast = bu.cdp\n'
+		'def slow(method, *args, **kw):\n'
+		"\tif method == 'Page.handleJavaScriptDialog': time.sleep(2)\n"
+		'\treturn fast(method, *args, **kw)\n'
+		'bu.cdp = slow\nprint(a)'
+	)
+	try:
+		r = await repl.call('exec', slow_accept, 60)
+		assert r['error'] is None, r
+		# from here, not from a cell: the end of a cell would already accept it
+		ask({'method': 'Runtime.evaluate', 'params': {'expression': 'setTimeout(() => alert("in a"), 0)'}})
+		dialog = opened()
+		assert dialog and dialog['frameId'] in r['output']  # open, in the agent's tab
+		assert (await repl.screenshot(10) or b'').startswith(b'\xff\xd8')  # a JPEG
+	finally:
+		# no dialog left for the next test
+		await repl.call('exec', 'cdp("Target.closeTarget", targetId=a); time.sleep(0.5)', 60)
+		await repl.close()
+
+
 async def test_a_navigation_held_by_a_beforeunload_prompt_names_it(daemon, tmp_path):
 	"""Leaving a dirty form: Page.navigate (goto_url) waits on the beforeunload prompt; every try took 20 s and ended in
 	an opaque '_IPCResponseTimeout Page.navigate timed out'. It now names the prompt within seconds, also the first
