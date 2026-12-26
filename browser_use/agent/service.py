@@ -338,6 +338,7 @@ class Agent:
 		self._model: Any = None
 		self._model_name = self._model_ref = self._provider = ''
 		self._repl: Repl | None = None
+		self._cloud_browser_id: str | None = None  # the run's browser, even if the worker reattaches to another
 		self._history: list[ModelMessage] | None = None
 		self._compacted: dict[str, Any] = {}  # the last run's checkpoint (Compaction): a follow-up keeps sending it
 		self._continue = False
@@ -514,10 +515,13 @@ class Agent:
 				self.workspace.mkdir(parents=True, exist_ok=True)
 				for sub in ('.browser-use', 'downloads'):  # an unwritable workspace fails here, before a browser is billed
 					(self.workspace / sub).mkdir(exist_ok=True)
-			self.browser._downloads_dir = self.workspace / 'downloads'  # a keep_alive browser's later stop() copies there
+			if not self.browser.use_cloud:  # a local Chrome needs the directory at launch
+				self.browser._downloads_dir = self.workspace / 'downloads'
 			phase, t = 'browser_start', now()
 			try:
 				env = await self.browser.start()  # also on a follow-up: a daemon that died since is started again
+				if self.browser.use_cloud:  # bind the destination only after the new cloud session starts
+					self.browser._downloads_dir = self.workspace / 'downloads'
 				if self._repl is None:  # a browser started for this run, not one a keep_alive Agent reuses
 					rec.phase('browser_start', now() - t)
 			except (MissingAPIKeyError, BrowserConfigError):
@@ -529,7 +533,8 @@ class Agent:
 				error_type = type(e).__name__
 				result = self._failed(str(e) or error_type, started)  # the preflight's shape; finally stops the browser
 				return result
-			if self._repl is None or env != self._repl.env:  # or the browser was stopped and started again since
+			if self._repl is None or env != self._repl.env or self.browser.id != self._cloud_browser_id:
+				self._cloud_browser_id = self.browser.id
 				if self._repl is None:
 					browser_s = time.monotonic() - started
 				else:
@@ -591,18 +596,26 @@ class Agent:
 			t, loop_phase = now(), phase
 			try:
 				phase = 'shutdown'
-				self.browser.note_downloads(self.workspace / '.browser-use' / 'downloads.jsonl')
+				repl = session.repl if session is not None else None
+				if repl is not None and self._owns_download_session():
+					self.browser.note_downloads(repl.download_log)
 				if not self.browser.keep_alive:
 					await self._shutdown()
 				else:
-					await asyncio.to_thread(self.browser.remember_tab)  # a daemon that dies before the next run reattaches it
+					if repl is None or self._owns_download_session():
+						await asyncio.to_thread(self.browser.remember_tab)  # the daemon reattaches this tab if restarted
 					# each run's files land in its own workspace; a cancelled run copies what already finished, within
 					# CANCEL_DOWNLOADS_TIMEOUT_S (a file still copying then goes to the next run or browser.stop())
 					cancelled = (task := asyncio.current_task()) is not None and task.cancelling() > 0
-					if self.browser.use_cloud and self.browser.id:
+					if (
+						self.browser.use_cloud
+						and (browser_id := self.browser.id)
+						and repl is not None
+						and self._owns_download_session()
+					):
 						deadline = time.monotonic() + browser_module.CANCEL_DOWNLOADS_TIMEOUT_S if cancelled else None
 						await self.browser._fetch_downloads(
-							self.workspace / 'downloads', self.browser._fetched, self._downloads, self.browser.id, deadline
+							self.workspace / 'downloads', self.browser._fetched, self._downloads, browser_id, deadline
 						)
 				if result is not None:
 					result.downloads = sorted(
@@ -700,10 +713,19 @@ class Agent:
 		yours)."""
 		return self.browser.local and not self.browser._attached()
 
+	def _owns_download_session(self) -> bool:
+		"""A caller can replace the cloud browser while an Agent is still finishing on its old worker."""
+		# A cancelled stop can leave the old ID in place while the next cloud browser is still starting.
+		return not self.browser.use_cloud or (
+			self.browser._env is not None and self._cloud_browser_id is not None and self._cloud_browser_id == self.browser.id
+		)
+
 	async def _list_downloads(self) -> list[dict]:
 		"""downloads() in the REPL. A cloud browser's copies of JSON pages the tab displayed are left out, so the worker's
 		log so far is read first."""
-		self.browser.note_downloads(self.workspace / '.browser-use' / 'downloads.jsonl')
+		if self._repl is None or not self._owns_download_session():
+			return []
+		self.browser.note_downloads(self._repl.download_log)
 		return await self.browser.list_downloads()
 
 	async def _shutdown(self) -> None:
@@ -714,7 +736,10 @@ class Agent:
 				repl, self._repl = self._repl, None
 				await repl.close()
 		finally:
-			self._downloads = await self.browser.stop(downloads_dir=self.workspace / 'downloads') or []
+			if self._cloud_browser_id is not None:
+				self._downloads = await self.browser._stop_session(self.workspace / 'downloads', self._cloud_browser_id)
+			else:
+				self._downloads = await self.browser.stop(downloads_dir=self.workspace / 'downloads') or []
 
 	async def close(self) -> None:
 		"""Stop the REPL, and the browser unless Browser(keep_alive=True). Also closes run_sync()'s event loop when

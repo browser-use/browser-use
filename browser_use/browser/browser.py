@@ -1056,6 +1056,8 @@ class Browser:
 	def _create(self, body: dict) -> None:
 		self._cloud_key = self._model_key()  # before the POST: a create that outlives stop() is stopped with it (_stop_late)
 		info = _cloud('/browsers', 'POST', body, *self._cloud_key)
+		if self.id is not None:  # a stop interrupted by cancellation can leave the old download state behind
+			self._reset_download_tracking()
 		self.id, self.live_url, self.cloud_cdp_url, self.stopped = info['id'], info.get('liveUrl'), info['cdpUrl'], False
 		# Never log live_url or the whole id: each grants control of the browser (the id is its CDP hostname)
 		proxy = f'{self.proxy} proxy' if self.proxy else 'no proxy'
@@ -1174,9 +1176,14 @@ class Browser:
 		"""Stop the daemon this Browser started, and the cloud browser or local Chrome it started. Never touches the
 		Chrome you have open.
 		downloads_dir: copy what the cloud browser downloaded there (default: the workspace/downloads of the last Agent
-		that ran on this Browser); a cancelled stop copies within CANCEL_DOWNLOADS_TIMEOUT_S. Returns the local paths."""
+		that ran on this session); a cancelled stop copies within CANCEL_DOWNLOADS_TIMEOUT_S. Returns the local paths."""
+		return await self._stop_session(downloads_dir)
+
+	async def _stop_session(self, downloads_dir: str | Path | None, browser_id: str | None = None) -> list[Path]:
 		async with self._lock:
 			await self._stopped()
+			if browser_id is not None and self.id != browser_id:  # another session started while the Agent was closing
+				return []
 			return await self._stop(downloads_dir or self._downloads_dir)
 
 	async def kill(self) -> list[Path]:
@@ -1219,8 +1226,14 @@ class Browser:
 			await self._fetch_downloads(downloads_dir, fetched, files, browser_id, cancel_deadline)
 		if stopped and self.id == browser_id:
 			self.id = None
-			self._download_records, self.json_page_copies, self._fetched = [], set(), set()  # the next session starts anew
+			self._reset_download_tracking()
 		return files
+
+	def _reset_download_tracking(self) -> None:
+		self._download_records, self.json_page_copies, self._fetched = [], set(), set()
+		if self.use_cloud:  # each cloud session has its own logs; local workers append to the workspace log
+			self._download_lines.clear()
+			self._downloads_dir = None
 
 	async def _finish_downloads(self) -> int:
 		"""Wait, up to DOWNLOADS_TIMEOUT_S, for downloads still running, which the stop would lose (cloud: never listed;
@@ -1372,11 +1385,12 @@ class Browser:
 			files = sorted(p for p in d.iterdir() if p.is_file() and p.suffix != '.crdownload') if d and d.is_dir() else []
 			return [{'name': p.name, 'size': p.stat().st_size} for p in files]
 		out, cursor = [], None
-		while self.id:
-			q = f'/browsers/{self.id}/downloads?limit=100' + (f'&cursor={cursor}' if cursor else '')
+		browser_id, page_copies = self.id, self.json_page_copies
+		while browser_id:
+			q = f'/browsers/{browser_id}/downloads?limit=100' + (f'&cursor={cursor}' if cursor else '')
 			page = await asyncio.to_thread(_cloud, q)
 			for f in page.get('files', []):
-				if (name := Path(f['path']).name) not in self.json_page_copies:
+				if (name := Path(f['path']).name) not in page_copies:
 					out.append({'name': name, 'size': f.get('size')})
 			cursor = page.get('nextCursor')
 			if not page.get('hasMore') or not cursor:
@@ -1413,11 +1427,12 @@ class Browser:
 		deadline = time.monotonic() + DOWNLOADS_TIMEOUT_S if deadline is None else deadline
 		dest, cursor, skip = Path(dest), None, set() if skip is None else skip
 		out = [] if out is None else out
+		page_copies = self.json_page_copies
 		while True:
 			q = f'/browsers/{browser_id}/downloads?includeUrls=true&limit=100' + (f'&cursor={cursor}' if cursor else '')
 			page = await asyncio.to_thread(_cloud, q)
 			for f in page.get('files', []):
-				if f['path'] in skip or Path(f['path']).name in self.json_page_copies:
+				if f['path'] in skip or Path(f['path']).name in page_copies:
 					skip.add(f['path'])  # listed, so stop() stops waiting for it
 					continue
 				name = Path(f['path']).name

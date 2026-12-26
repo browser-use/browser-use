@@ -347,6 +347,9 @@ class Repl:
 		self._reaper: weakref.finalize | None = None  # ends the worker of a Repl dropped without close()
 		self.loop: asyncio.AbstractEventLoop | None = None
 		self.state = workspace / '.browser-use'
+		# A reattach can replace env. Keep late records in the original cloud session's log.
+		name = self.env.get('BU_NAME') if self.env.get('BU_REMOTE_BROWSER') == '1' else None
+		self.download_log = self.state / (f'downloads-{name}.jsonl' if name else 'downloads.jsonl')
 		(self.state / 'captcha.json').unlink(missing_ok=True)  # solver state of an earlier browser session; restarts keep it
 		# Continue the workspace's cell numbering: a follow-up run's new REPL must not overwrite earlier cells' files,
 		# which the retained conversation still points to.
@@ -386,7 +389,13 @@ class Repl:
 		server = await asyncio.start_server(on_connect, '127.0.0.1', 0, limit=STREAM_LIMIT)
 		port = server.sockets[0].getsockname()[1]
 		env = worker_env(self.env)
-		env.update(BH_TAB_MARKER='0', BU_STATE_DIR=str(self.state), BU_REPL_PORT=str(port), BU_REPL_TOKEN=token)
+		env.update(
+			BH_TAB_MARKER='0',
+			BU_STATE_DIR=str(self.state),
+			BU_REPL_PORT=str(port),
+			BU_REPL_TOKEN=token,
+			BU_DOWNLOADS_LOG=self.download_log.name,
+		)
 		# A naive call never reaches another browser (the user's own Chrome): a `browser-harness` CLI call reuses this run's
 		# daemon or fails, and any daemon a cell starts dials a dead port instead of discovering a local Chrome.
 		env.update(BH_REQUIRE_EXISTING_DAEMON='1', BU_CDP_WS='ws://127.0.0.1:9/browser-use-owns-the-browser')
