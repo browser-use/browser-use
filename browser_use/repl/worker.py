@@ -1355,6 +1355,8 @@ def main() -> None:
 				value = _run(obj, ns, loop) if obj.co_flags & inspect.CO_COROUTINE else eval(obj, ns)
 				value = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, default=_jsonable)
 		except BaseException as e:  # - the agent sees every failure
+			# If encoding the eval result failed, send() would try to encode the same object again and kill the worker.
+			value = None
 			error_type = error_class(e)  # telemetry: a class the model's code defined is 'custom'
 			if isinstance(e, (SystemExit, KeyboardInterrupt)):
 				error = error_message = f'{type(e).__name__} ignored; the REPL keeps running.'
