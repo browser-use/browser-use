@@ -83,25 +83,17 @@ await client.profiles.delete(profile.id)
 - Concurrent sessions read from snapshot at start — won't see each other's changes
 - Refresh profiles older than 7 days
 
-## Profile Sync
+## Cloud Profile Warm-Up
 
-Upload local browser cookies to cloud profiles:
+Persist authenticated sessions across runs with a reusable cloud profile:
 
-```bash
-export BROWSER_USE_API_KEY=your_key
-curl -fsSL https://browser-use.com/profile.sh | sh
-```
-
-Opens a browser where you log into sites. Returns a `profile_id` to use in tasks.
+Create a cloud profile with `client.profiles.create()`, start a session attached to its `profile_id`, and log into your sites once (using `live_url` or an automated login task). After calling `sessions.stop()`, subsequent sessions that pass the same `profile_id` reuse the saved cookies and local storage.
 
 ## Authentication Strategies
 
-### 1. Profile Sync (Easiest)
+### 1. Cloud Profile Warm-Up (Easiest)
 
-Log in locally, sync cookies to cloud:
-```bash
-curl -fsSL https://browser-use.com/profile.sh | sh
-```
+Create a persistent profile (`client.profiles.create()`), log in once inside a session attached to its `profile_id`, and reuse that `profile_id` across future tasks.
 
 ### 2. Secrets (Domain-Scoped)
 
