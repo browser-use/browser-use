@@ -1268,7 +1268,10 @@ async def _compact(
 	# the task before them, the checkpoint repeats the task and cannot be smaller.
 	if len(starts) < 3 or starts[-2] <= s.covered:
 		return
-	cut = starts[(len(starts) - 1) // 2 if older_half else -2]
+	cut = starts[-2]
+	if older_half:  # by size, not by count: early steps can hold most of the text
+		half = _estimate(messages[s.covered :]) / 2
+		cut = next((i for i in reversed(starts[1:-1]) if _estimate(messages[s.covered : i]) <= half), starts[1])
 	plain = redact(_plain(([s.checkpoint] if s.checkpoint else []) + messages[s.covered : cut]), s.repl.secrets)
 	# bu-pi: 12k output tokens, 120 s, low effort; a cache write for a one-off prompt is never read
 	inherited = (request_context.model_settings or {}).items()

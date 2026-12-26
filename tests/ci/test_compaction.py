@@ -315,10 +315,11 @@ async def test_the_wait_ends_before_the_history_is_too_big_to_summarize(tmp_path
 
 
 @pytest.mark.parametrize('error', ['ModelContextWindowExceededError', 'ModelRequestRejectedError'])
-@pytest.mark.parametrize('outage', [24, 25])
-async def test_a_history_too_big_to_summarize_whole_is_summarized_by_half(tmp_path, outage, error):
+@pytest.mark.parametrize('window,outage,later', [(128_000, 24, 12_000), (128_000, 25, 12_000), (64_000, 9, 1500)])
+async def test_a_history_too_big_to_summarize_whole_is_summarized_by_half(tmp_path, window, outage, later, error):
 	"""Unknown window: the wait can end past the point where the summary request still fits, and the compaction forced by
-	the overflow was rejected too. The second error is an overflow in words Pydantic AI does not recognize."""
+	the overflow was rejected too. The second error is an overflow in words Pydantic AI does not recognize. later: the
+	size of cells after the 15th; when they are small, half of the steps hold most of the text."""
 	from pydantic_ai import exceptions
 
 	from browser_use.agent.loop import _estimate
@@ -332,13 +333,19 @@ async def test_a_history_too_big_to_summarize_whole_is_summarized_by_half(tmp_pa
 			asked.append(len(agent_requests) + 1)
 			if asked[-1] < asked[0] + outage:
 				raise RuntimeError('summarizer down')
-		if _estimate(messages) + 2200 + reserved > 128_000:  # 2200: the system prompt and the tools
+		if _estimate(messages) + 2200 + reserved > window:  # 2200: the system prompt and the tools
 			rejected.append(bool(info.function_tools))
 			raise getattr(exceptions, error)('x', 'input too large')
 		return inner(messages, info)
 
+	class Repl(FakeRepl):
+		async def call(self, op, code, timeout):
+			self.pad = 12_000 if len(agent_requests) <= 15 else later
+			return await super().call(op, code, timeout)
+
 	fn.settings = inner.settings
-	result = await go(tmp_path, fn, pad=12_000)
+	agent = build_agent(FunctionModel(fn, profile={'context_window': None}))
+	result = await run(agent, 'TASK-TEXT', Session(repl=Repl(tmp_path)), 'function:x')
 	assert result.status == 'completed' and result.output == 'done', result.error
 	assert rejected[-2:] == [True, False]  # the request, then the whole summary; the half fits
 	compacted = next(r for r in agent_requests if checkpoint_text(r))
