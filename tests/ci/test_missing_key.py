@@ -555,3 +555,31 @@ async def test_mcp_browser_login_reports_a_failed_login_as_an_error(events, monk
 	output = mcp._execute('start_remote_daemon("browser-use-tests-funnel")')[0]
 	assert cli_mcp.LOGIN_HINT in output
 	assert [(e['stage'], e['entry'], e['key_gate']) for e in auth_events_of(events)] == [('missing_key', 'mcp', 'mcp_cloud')]
+
+
+def test_cloud_start_drops_blank_api_key_env_for_stored_key_fallback(monkeypatch):
+	from browser_use import harness_cloud
+
+	seen_keys: list[str | None] = []
+
+	monkeypatch.setattr(harness_cloud.admin, 'daemon_alive', lambda name: False)
+	monkeypatch.setattr(harness_cloud, '_recorded_id', lambda name: None)
+	monkeypatch.setattr(harness_cloud, '_record', lambda name, browser_id: None)
+	monkeypatch.setattr(harness_cloud, 'route', lambda name, namespace: None)
+	monkeypatch.setattr(harness_cloud.admin, '_should_show_remote_live_view', lambda: False)
+
+	def fake_start(name, profile_name, **kwargs):
+		seen_keys.append(os.environ.get('BROWSER_USE_API_KEY'))
+		return {'id': 'cloud-123'}
+
+	monkeypatch.setattr(harness_cloud.admin, 'start_remote_daemon', fake_start)
+
+	for blank in ('', '   ', '\t\n'):
+		monkeypatch.setenv('BROWSER_USE_API_KEY', blank)
+		assert harness_cloud.start('remote', None, {}, None) == {'id': 'cloud-123'}
+		assert 'BROWSER_USE_API_KEY' not in os.environ
+
+	monkeypatch.setenv('BROWSER_USE_API_KEY', '  bu_valid_key\n')
+	assert harness_cloud.start('remote', None, {}, None) == {'id': 'cloud-123'}
+	assert os.environ['BROWSER_USE_API_KEY'] == 'bu_valid_key'
+	assert seen_keys == [None, None, None, 'bu_valid_key']
