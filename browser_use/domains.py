@@ -8,6 +8,7 @@ Patterns follow 0.x (browser_use/browser/watchdogs/security_watchdog.py, _is_url
   'https://example.com'   that scheme and host on its default port (a path in the pattern is a path prefix); in
                           prohibited_domains on every port
   'https://*.example.com', 'http*://example.com/*', 'brave://*'   globs on scheme, host and path
+  'example.com/docs'      a path prefix or glob also works without a scheme
   'localhost:8080'        a host with a port (new in 1.0; 0.x never matched it)
 about:blank, the new tab page, data: and blob: are always allowed. A URL without a host (javascript:) or any file: URL
 (file://localhost/... included) is not.
@@ -128,13 +129,21 @@ def _split_port(host: str) -> tuple[str, str]:
 	return host, ''
 
 
-def _glob(pattern: str) -> str:
-	"""A host glob with every label that has no '*' canonical ('*.bücher.de' -> '*.xn--bcher-kva.de')."""
-	return '.'.join(label.lower() if '*' in label else canonical_host(label) for label in pattern.split('.'))
-
-
-def _host_matches(host: str, pattern: str) -> bool:
-	return fnmatchcase(host, _glob(pattern)) if '*' in pattern else host == canonical_host(pattern)
+def _host_matches(host: str, pattern: str, *, bare: bool = False) -> bool:
+	"""Only a whole-host '*' or an explicit '*.domain' can span multiple labels."""
+	if pattern == '*':
+		return True
+	if '*' not in pattern:
+		return host == canonical_host(pattern)
+	if pattern.startswith('*.') and '*' not in pattern[2:]:
+		base = canonical_host(pattern[2:])
+		return (bare and host == base) or host.endswith(f'.{base}')
+	labels = host.split('.')
+	parts = pattern.split('.')
+	return len(labels) == len(parts) and all(
+		fnmatchcase(label, part.lower()) if '*' in part else label == canonical_host(part)
+		for label, part in zip(labels, parts, strict=True)
+	)
 
 
 def pattern_matches(pattern: str, u: Url, subdomains: bool = False) -> bool:
@@ -142,11 +151,16 @@ def pattern_matches(pattern: str, u: Url, subdomains: bool = False) -> bool:
 	https://example.com.evil.com or https://example.com@evil.com. subdomains (prohibited_domains): a bare host pattern
 	also matches every subdomain, as '*.example.com' does."""
 	p = pattern.strip()
-	if '://' in p:
-		p_scheme, rest = p.split('://', 1)
-		p_host, slash, p_path = rest.partition('/')
-		p_host, p_port = _split_port(p_host)
-		if not fnmatchcase(u.scheme, p_scheme.lower()) or not (p_host == '*' or _host_matches(u.host, p_host)):
+	p_scheme, sep, rest = p.partition('://')
+	has_scheme = bool(sep and '/' not in p_scheme)  # '://' can also occur in the path
+	authority, slash, path = (rest if has_scheme else p).partition('/')
+	p_host, p_port = _split_port(authority)
+	if slash:
+		prefix = '/' + path
+		if not (fnmatchcase(u.path, prefix) if '*' in path else u.path.startswith(prefix)):
+			return False
+	if has_scheme:
+		if not fnmatchcase(u.scheme, p_scheme.lower()) or not _host_matches(u.host, p_host):
 			return False
 		port = u.port or DEFAULT_PORT.get(u.scheme, '')
 		if p_port:
@@ -156,19 +170,13 @@ def pattern_matches(pattern: str, u: Url, subdomains: bool = False) -> bool:
 		# 'http://evil' let http://evil:8080 through.
 		elif not subdomains and u.port and u.port != DEFAULT_PORT.get(u.scheme):
 			return False
-		if not slash:
-			return True
-		return fnmatchcase(u.path, f'/{p_path}') if '*' in p_path else u.path.startswith(f'/{p_path}')
+		return True
 	if u.scheme not in WEB:  # 0.x: a pattern without a scheme never matches chrome://, file:, ...
 		return False
-	p_host, p_port = _split_port(p)
 	if p_port and (u.port or DEFAULT_PORT[u.scheme]) != p_port:
 		return False
-	if p_host.startswith('*.'):
-		base = canonical_host(p_host[2:])
-		return u.host == base or u.host.endswith(f'.{base}')
 	if '*' in p_host:
-		return fnmatchcase(u.host, _glob(p_host))
+		return _host_matches(u.host, p_host, bare=True)
 	h = canonical_host(p_host)
 	if subdomains:
 		return u.host == h or u.host.endswith(f'.{h}')
@@ -211,6 +219,54 @@ class DomainRules:
 	def __bool__(self) -> bool:
 		return bool(self.allowed or self.prohibited or self.block_ips)
 
+	def _bare_hosts(self) -> frozenset[str] | None:
+		"""Every host the list in force matches (allowed: plus www. for a one-dot pattern), canonical, when each pattern is
+		a bare host: pattern_matches then only compares hosts, and a set lookup decides as the scan does. None (scan) for
+		a scheme, a path, a port, a '*', a pattern canonical_host rejects, or a list that is not a tuple of str. Built on first
+		use and kept for these exact list objects: a list replaced later is indexed again."""
+		cached = self.__dict__.get('_index_cache')
+		if cached is None or cached[0] is not self.allowed or cached[1] is not self.prohibited:
+			patterns = self.allowed or self.prohibited
+			hosts: frozenset[str] | None = None
+			if type(patterns) is tuple:  # a list could change after it was indexed
+				try:
+					hosts = self._index(patterns, www=bool(self.allowed))
+				except Exception:  # the scan raises or short-circuits as before
+					hosts = None
+			cached = (self.allowed, self.prohibited, hosts)
+			object.__setattr__(self, '_index_cache', cached)  # frozen dataclass: a cache, not a field
+		return cached[2]
+
+	@staticmethod
+	def _index(patterns: tuple[str, ...], www: bool) -> frozenset[str] | None:
+		hosts: set[str] = set()
+		for pattern in patterns:
+			if type(pattern) is not str:
+				return None
+			p = pattern.strip()
+			p_host, p_port = _split_port(p)
+			if '/' in p or '*' in p or p_port:  # schemes, paths, globs and ports need the full parser
+				return None
+			h = canonical_host(p_host)
+			hosts.add(h)
+			if www and p_host.count('.') == 1:
+				hosts.add(f'www.{h}')
+		return frozenset(hosts)
+
+	def _matches(self, u: Url) -> bool:
+		"""any(pattern_matches(...)) over the list in force: allowed, else prohibited (with subdomains)."""
+		patterns, subdomains = self.allowed or self.prohibited, not self.allowed
+		hosts = self._bare_hosts() if len(u.host) <= 253 else None  # 253 (DNS): bounds the suffix walk below
+		if hosts is None:
+			return any(pattern_matches(p, u, subdomains) for p in patterns)
+		if u.scheme not in WEB:  # pattern_matches: a bare host never matches chrome://, ftp:, ...
+			return False
+		if not subdomains:
+			return u.host in hosts
+		# pattern_matches: u.host == h or u.host.endswith(f'.{h}'), i.e. the host or a suffix after one of its dots
+		labels = u.host.split('.')
+		return any('.'.join(labels[i:]) in hosts for i in range(len(labels)))
+
 	def blocked(self, url: str) -> str | None:
 		"""None when the browser may open url, else the one-line reason the model sees."""
 		url = str(url)
@@ -224,9 +280,8 @@ class DomainRules:
 		if self.block_ips and is_ip(u.host):
 			return f'blocked: {u.host} is an IP address (block_ip_addresses=True)'
 		if self.allowed:
-			ok = any(pattern_matches(p, u) for p in self.allowed)
-			return None if ok else f'blocked: {u.host} is not in allowed_domains ({self._list(self.allowed)})'
-		if any(pattern_matches(p, u, subdomains=True) for p in self.prohibited):
+			return None if self._matches(u) else f'blocked: {u.host} is not in allowed_domains ({self._list(self.allowed)})'
+		if self.prohibited and self._matches(u):
 			return f'blocked: {u.host} is in prohibited_domains ({self._list(self.prohibited)})'
 		return None
 
