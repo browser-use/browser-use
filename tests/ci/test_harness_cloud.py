@@ -1008,6 +1008,220 @@ def test_cli_and_mcp_cdp_calls_on_a_page_a_dialog_froze_say_so(monkeypatch, open
 		helpers.cdp('Runtime.evaluate', expression='1')
 
 
+def test_a_cli_or_mcp_call_that_opens_a_dialog_names_it_at_once(monkeypatch):
+	"""A click on a confirm button only returns once the dialog is handled: the CLI and --cli-mcp waited the full 20 s
+	before naming it. The click stays queued with the caller's timeout, and handling the dialog completes it."""
+	import threading
+
+	from browser_harness import helpers
+
+	from browser_use.repl import capture
+
+	handled, clicked, pending, timeouts = threading.Event(), threading.Event(), [], []
+
+	def raw(method, session_id=None, **params):
+		if method == 'Page.handleJavaScriptDialog':
+			handled.set()
+			return {}
+		timeouts.append(params['_response_timeout'])
+		pending.append({'type': 'confirm', 'message': 'Delete?', 'frameId': 'T'})
+		if not handled.wait(10):
+			raise TimeoutError
+		clicked.set()
+		return {}
+
+	monkeypatch.setattr(helpers, 'cdp', raw)
+	answers = {
+		'pending_dialog': lambda: {'dialog': pending[-1] if pending else None},
+		'connection_status': lambda: {'target_id': 'T'},
+	}
+	monkeypatch.setattr(helpers, '_send', lambda req, **kwargs: answers[req['meta']]())
+	capture.install()
+	with pytest.raises(RuntimeError, match=r"A JavaScript confirm is open \('Delete\?'\).*Page.handleJavaScriptDialog"):
+		helpers.cdp('Input.dispatchMouseEvent', type='mouseReleased', x=1, y=1, _response_timeout=7)
+	assert timeouts == [7] and not clicked.is_set()  # named while the click was still held
+	helpers.cdp('Page.handleJavaScriptDialog', accept=True)
+	assert clicked.wait(10)
+
+
+CLICK, NAVIGATE = 'Input.dispatchMouseEvent', 'Page.navigate'
+
+
+@pytest.mark.parametrize(
+	('method', 'kind', 'frame', 'current', 'ends'),
+	[
+		(CLICK, 'confirm', 'this', 'this', True),
+		('Runtime.evaluate', 'prompt', 'this', 'this', True),
+		(CLICK, 'alert', 'this', 'this', True),  # once it stayed open for ALERT_S
+		(NAVIGATE, 'beforeunload', 'this', 'this', True),
+		(NAVIGATE, 'alert', 'this', 'this', False),  # the old page's: the navigation goes on
+		('Page.reload', 'confirm', 'this', 'this', False),
+		(CLICK, 'confirm', 'other', 'this', False),  # another tab's
+		(CLICK, 'confirm', 'iframe', 'this', False),  # a cross-site iframe's does not freeze this page
+		(CLICK, 'confirm', None, 'this', False),
+		(CLICK, 'confirm', 'this', None, False),  # the daemon does not say which tab this is
+		(CLICK, 'confirm', 'other', 'other', False),  # another thread switched tabs during the call's first 0.25 s
+	],
+)
+def test_only_a_dialog_known_to_hold_a_cli_or_mcp_call_ends_it(monkeypatch, method, kind, frame, current, ends):
+	"""Reviews: an alert() in a background tab, in an iframe, or in the page a navigation was leaving failed a call that
+	had run, so an agent may submit twice. Any dialog not known to hold the call waits for the result, as with none."""
+	import threading
+
+	from browser_harness import helpers
+
+	from browser_use.repl import capture
+
+	release, asked = threading.Event(), []
+
+	def raw(method, session_id=None, **params):
+		if current == 'other':
+			helpers.switch_tab('other')  # this runs in the call's own thread, before any dialog is seen
+		assert release.wait(10)
+		return {'ok': True}
+
+	def send(req, **kwargs):
+		if req['meta'] == 'pending_dialog':
+			asked.append(req)
+			if len(asked) > 5:  # the call outlived several looks at the dialog
+				release.set()
+			return {'dialog': {'type': kind, 'message': 'bg', 'frameId': frame} if len(asked) > 2 else None}
+		return {'target_id': current, 'session_id': 'S'}
+
+	monkeypatch.setattr(helpers, 'cdp', raw)
+	monkeypatch.setattr(helpers, '_send', send)
+	monkeypatch.setattr(capture, 'ALERT_S', 0.3)
+	capture.install()
+	try:
+		if ends:
+			with pytest.raises(RuntimeError, match=f'A JavaScript {kind} is open'):
+				helpers.cdp(method)
+		else:
+			assert helpers.cdp(method) == {'ok': True}
+	finally:
+		release.set()
+
+
+@pytest.mark.parametrize(
+	('page', 'call', 'says'),
+	[
+		# the page the agent leaves opens an alert() while the next one is still loading
+		(
+			"<script>fetch('wait').then(() => alert('Saved!'))</script>",
+			"cdp('Page.navigate', url=OTHER + 'slow')['frameId']",
+			"js('location.pathname')",
+		),
+		# a click handler that navigates, then alerts: the new page closes the alert
+		(
+			"<body style='margin:0'><button style='width:200px;height:60px' onclick=\"location.href='OTHERslow'; alert('Saved!')\">",
+			'click_at_xy(50, 30)',
+			"js('location.pathname')",
+		),
+		# an alert() in a cross-site iframe leaves the page around it running
+		(
+			"<iframe src='OTHERframe'></iframe>/slow",
+			"cdp('Runtime.evaluate', expression='new Promise(r => setTimeout(() => r(1), 1500))', awaitPromise=True)",
+			"js('document.body.innerText.trim()')",
+		),
+	],
+	ids=['navigate', 'click-navigates', 'cross-site-iframe'],
+)
+def test_a_dialog_that_does_not_hold_a_cli_call_leaves_it_its_result(daemon, page, call, says):
+	"""Review: each of these calls returns on main, and failed as soon as the alert opened."""
+	import threading
+	import time
+	from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+	class Handler(BaseHTTPRequestHandler):
+		def do_GET(self):
+			time.sleep({'/slow': 1.5, '/wait': 0.6}.get(self.path, 0))
+			body = {'/': page.replace('OTHER', other), '/frame': "<script>fetch('wait').then(() => alert('frame'))</script>"}
+			self.send_response(200)
+			self.send_header('Content-Type', 'text/html')
+			self.end_headers()
+			self.wfile.write(body.get(self.path, 'next').encode())
+
+		def log_message(self, *args):
+			pass
+
+	server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+	other = f'http://localhost:{server.server_port}/'
+	threading.Thread(target=server.serve_forever, daemon=True).start()
+	code = f"""
+from browser_use.repl import capture
+capture.install()
+from browser_harness.helpers import *
+OTHER = {other!r}
+new_tab('http://127.0.0.1:{server.server_port}/')
+wait_for_load()
+{call}
+print('RAN', {says})
+"""
+	env = (
+		{k: v for k, v in os.environ.items() if not k.startswith('BU_')} | daemon | {'BH_OWNER': f'only-tab-{server.server_port}'}
+	)
+	try:
+		r = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, timeout=90, env=env)
+	finally:
+		server.shutdown()
+		server.server_close()
+	assert 'RAN /slow' in r.stdout, (r.stdout, r.stderr)
+
+
+def test_a_stalled_browser_does_not_hold_a_cli_or_mcp_call_past_its_timeout(monkeypatch):
+	"""Review: asking a stalled browser which tab the call is on took up to 1 s more than a call with a short timeout."""
+	import time
+
+	from browser_harness import helpers
+
+	from browser_use.repl import capture
+
+	def stalled(*args, response_timeout=None, _response_timeout=None, **kwargs):
+		time.sleep(response_timeout or _response_timeout)
+		raise TimeoutError
+
+	monkeypatch.setattr(helpers, 'cdp', stalled)
+	monkeypatch.setattr(helpers, '_send', lambda req, **kw: {} if req['meta'] == 'pending_dialog' else stalled(**kw))
+	capture.install()
+	started = time.monotonic()
+	with pytest.raises(TimeoutError):
+		helpers.cdp('Runtime.evaluate', expression='1', _response_timeout=0.5)
+	assert time.monotonic() - started < 1
+
+
+def test_a_dialog_in_another_tab_leaves_the_crash_notice_to_the_next_cli_call(daemon):
+	"""Review: the daemon says tab-crashed (or tab-closed) once, and the check for a dialog in another tab took it: the
+	next js() did not say why the page was gone, or ran on a new blank tab."""
+	code = """
+import threading, time
+from browser_use.repl import capture
+capture.install()
+from browser_harness.helpers import *
+from browser_harness.helpers import _send
+other = new_tab("data:text/html,other")
+wait_for_load()
+session = _send({'meta': 'connection_status'})['session_id']
+new_tab("data:text/html,this")
+wait_for_load()
+def crash_then_alert():
+	time.sleep(0.5)
+	try: cdp('Page.crash', _response_timeout=1)
+	except Exception: pass
+	cdp('Runtime.evaluate', session_id=session, expression="setTimeout(() => alert('other'))")
+threading.Thread(target=crash_then_alert).start()
+try: cdp('Runtime.evaluate', expression='new Promise(() => {})', awaitPromise=True, _response_timeout=4)
+except Exception as e: print('CALL', e)
+try: print('NEXT', js('1'))
+except Exception as e: print('NEXT', e)
+switch_tab(other)
+cdp('Page.handleJavaScriptDialog', accept=True)
+"""
+	env = {k: v for k, v in os.environ.items() if not k.startswith('BU_')} | daemon
+	r = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, timeout=90, env=env)
+	assert "CALL A JavaScript alert is open ('other')" in r.stdout, (r.stdout, r.stderr)  # it was open during the call
+	assert 'NEXT tab-crashed: ' in r.stdout, (r.stdout, r.stderr)
+
+
 @pytest.mark.parametrize('browser', ['brave', 'none', 'snap'])
 async def test_a_desktop_keeps_any_browser_it_can_set_up_and_never_installs_chromium(browser, tmp_path, monkeypatch):
 	"""1.0.1 review: on a desktop whose browser find_binary does not know (Brave, Arc, Dia, a Flatpak Chrome) --cli-mcp
