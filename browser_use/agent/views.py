@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic_ai.messages import ModelMessage
 
@@ -14,7 +14,7 @@ from browser_use.tools import ActionResult  # 0.x imported it from here
 if TYPE_CHECKING:
 	from browser_use.agent.judge import Judgement
 
-__all__ = ['ActionResult', 'AgentHistoryList']
+__all__ = ['ActionResult', 'AgentHistoryList', 'JudgeDiagnostics']
 
 
 class Usage(dict):
@@ -81,6 +81,25 @@ HISTORY_ALTERNATIVE = (
 
 
 @dataclass
+class JudgeDiagnostics:
+	"""result.judge_diagnostics: how the post-run judge ran, without any task content.
+
+	outcome: 'disabled' (Agent(judge=False)), 'skipped' (the run took no steps, so there was nothing to judge),
+	'succeeded' (the judge returned a verdict) or 'failed' (the judge attempt(s) did not return a verdict).
+	path: how the judge ran — 'cached' (one more turn of the run, read from the prompt cache), 'separate' (a fresh
+	judge_run) or 'cached_then_separate' (the cached turn was rejected, then judge_run ran); None when the judge
+	never ran. usage: the judge's own tokens ({'input', 'output', 'cache_read', 'cache_write', 'requests'}),
+	already included in result.usage. cost_usd: the judge's own USD cost, or None when the price is unknown —
+	0.0 is a known zero, never a guess. Totals stay inclusive exactly as before: compare two policies by
+	subtracting these from result.usage and result.cost_usd."""
+
+	outcome: Literal['disabled', 'skipped', 'succeeded', 'failed']
+	path: Literal['cached', 'separate', 'cached_then_separate'] | None
+	usage: dict[str, int]
+	cost_usd: float | None
+
+
+@dataclass
 class AgentHistoryList:
 	# completed | timeout | max_steps | error. A run that reaches max_steps or the timeout gets one forced delivery turn
 	# and still returns 'completed' (success=False when the agent reports it unfinished); 'max_steps' and 'timeout'
@@ -102,6 +121,8 @@ class AgentHistoryList:
 	downloads: list[Path] = field(default_factory=list)  # files this run downloaded, in agent.workspace/downloads
 	# the judge's verdict, labels and gotchas (Agent(judge=True), the default); None when off, not run or failed
 	judgement: Judgement | None = None
+	# the judge's own outcome, execution path, usage and cost; None when _judge never ran for this result
+	judge_diagnostics: JudgeDiagnostics | None = None
 
 	def __post_init__(self) -> None:
 		if self.status != 'completed':
