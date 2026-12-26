@@ -27,7 +27,7 @@ body:
       description: |
         What version of `browser-use` are you using? (Run `uv pip show browser-use` or `git log -n 1`)  
         **DO NOT JUST WRITE `latest release` or `main` or a very old version or we will close your issue!**
-      placeholder: "e.g. 0.4.45 or 62760baaefd"
+      placeholder: "e.g. 1.0.12 or fb2d8d0"
     validations:
       required: true
 
@@ -36,7 +36,7 @@ body:
     attributes:
       label: LLM Model
       description: Which LLM model are you using?
-      placeholder: "e.g. bu-1.0, gpt-5-mini, claude-4-5-sonnet, gemini-2.0-flash, etc."
+      placeholder: "e.g. bu-4.0, gpt-5-mini, claude-4-5-sonnet, gemini-2.0-flash, etc."
     validations:
       required: true
 
@@ -108,6 +108,5 @@ body:
       description: Please copy and paste the *full* log output *from the start of the run*. Make sure to set `BROWSER_USE_LOGGING_LEVEL=DEBUG` in your `.env` or shell environment.
       render: shell
       placeholder: |
-        $ python /app/browser-use/examples/browser/real_browser.py
-        DEBUG    [browser] 🌎  Initializing new browser
-        DEBUG    [agent] Version: 0.1.46-9-g62760ba, Source: git
+        $ python examples/simple.py
+        DEBUG    [browser_use.browser] Initializing new browser
