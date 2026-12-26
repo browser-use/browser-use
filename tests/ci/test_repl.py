@@ -32,6 +32,47 @@ async def test_worker_runs_cells_over_loopback(tmp_path):
 		await repl.close()
 
 
+@pytest.mark.parametrize('stale', [b'OLD', None])
+async def test_final_screenshot_does_not_accept_a_late_reply(tmp_path, monkeypatch, stale):
+	"""A keep_alive REPL may still receive a screenshot reply after the parent's timeout."""
+	import base64
+	import json
+	from types import SimpleNamespace
+
+	repl = Repl(tmp_path)
+	reader = asyncio.StreamReader()
+	sent = []
+
+	def reply(n, value):
+		message = {'type': 'result', 'n': n, 'value': base64.b64encode(value).decode() if value is not None else None}
+		reader.feed_data(json.dumps(message).encode() + b'\n')
+
+	class Writer:
+		def write(self, data):
+			message = json.loads(data)
+			sent.append(message['n'])
+			if len(sent) == 2:
+				# The previous capture finishes before the worker handles the new one.
+				reply(sent[0], stale)
+				reply(sent[1], b'NEW')
+			elif len(sent) == 3:
+				reply(sent[2], b'THIRD')
+
+		async def drain(self):
+			pass
+
+	monkeypatch.setattr(repl, 'proc', SimpleNamespace(poll=lambda: None))
+	monkeypatch.setattr(repl, 'loop', asyncio.get_running_loop())
+	monkeypatch.setattr(repl, 'reader', reader, raising=False)
+	monkeypatch.setattr(repl, 'writer', Writer(), raising=False)
+	cell_number = repl.n
+	assert await repl.screenshot(0.01) is None
+	assert await repl.screenshot(1) == b'NEW'
+	assert await repl.screenshot(1) == b'THIRD'
+	assert len(set(sent)) == 3 and all(n < 0 for n in sent)
+	assert repl.n == cell_number  # captures do not create cell files or consume their numbers
+
+
 async def test_worker_is_spawned_without_pass_fds(tmp_path, monkeypatch):
 	import subprocess
 
