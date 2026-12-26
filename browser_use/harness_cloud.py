@@ -239,11 +239,15 @@ def start(name: str, profile_name: str | None, create_kwargs: dict[str, Any], na
 			f'Cloud browser {previous} ({name!r}) from an earlier start could not be stopped, so no new one was started. '
 			f'Retry start_remote_daemon({name!r}) or stop_remote_daemon({name!r}).'
 		)
-	if key := os.environ.get('BROWSER_USE_API_KEY'):  # browser-harness sends it as is: a newline in it would be printed
+	if (
+		key := os.environ.get('BROWSER_USE_API_KEY')
+	) and key.strip():  # browser-harness sends it as is: a newline in it would be printed
 		try:
 			os.environ['BROWSER_USE_API_KEY'] = clean_api_key(key, 'BROWSER_USE_API_KEY')
 		except MissingAPIKeyError as e:
 			raise CloudBrowserError(str(e)) from None
+	elif key is not None:
+		os.environ.pop('BROWSER_USE_API_KEY', None)
 	try:
 		browser = admin.start_remote_daemon(name, profile_name, **create_kwargs)
 	except ValueError as e:  # http.client: "Invalid header value b'<the key>'" (a key from the store)
