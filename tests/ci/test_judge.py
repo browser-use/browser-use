@@ -178,6 +178,31 @@ async def test_secrets_never_reach_the_judge_or_its_answer(fake_browser, tmp_pat
 	assert r.judgement and r.judgement.gotchas == ['The password <secret:pw> works']
 
 
+@pytest.mark.parametrize('secret', ['success', 'description', 'gotchas', 'reason'])
+@pytest.mark.parametrize('cached', [True, False])
+async def test_secret_redaction_preserves_judgement_fields(fake_browser, tmp_path, secret, cached):
+	# Redact secret values in the verdict, not the fixed schema's field names.
+	verdict = {
+		**VERDICT,
+		'success': False,
+		'failure_reason': f'Could not use {secret}',
+		'description': f'Tried the password {secret}',
+		'gotchas': [f'Avoid exposing {secret}'],
+	}
+	turns = [json.dumps(verdict)] if cached else ['not JSON', ('final_result', verdict)]
+	model, seen = script(FINISH, *turns)
+	r = await Agent('log in', model, browser=Browser(local=True), workspace=tmp_path, sensitive_data={'pw': secret}).run()
+	assert (r.status, r.text, len(seen), r.usage['requests']) == ('completed', 'done', 2 if cached else 3, 2 if cached else 3)
+	assert r.judgement == Judgement(
+		**{
+			**verdict,
+			'failure_reason': 'Could not use <secret:pw>',
+			'description': 'Tried the password <secret:pw>',
+			'gotchas': ['Avoid exposing <secret:pw>'],
+		}
+	)
+
+
 async def test_the_whole_judgement_is_sent_scrubbed_when_telemetry_is_on(sent, fake_browser, tmp_path):
 	leaky = {**VERDICT, 'gotchas': ['Write to jane.doe@example.com for access', 'Wait 2 s after search']}
 	leaky['description'] = 'It found that the price is 10 on the page.'  # judge_context, never sent
