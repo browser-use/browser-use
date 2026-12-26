@@ -609,6 +609,10 @@ class Agent:
 						p for p in set((self.workspace / 'downloads').glob('*')) - before if p.suffix != '.crdownload'
 					)
 				phase = loop_phase
+			except asyncio.CancelledError as e:
+				error_type = type(e).__name__  # don't start a judge request while unwinding cancellation
+				self._final_page = self._judge_cost = None
+				raise
 			finally:
 				rec.phase('shutdown', now() - t)
 				try:  # after the browser stopped (a cloud browser bills until then); a cancelled judge still sends the event
