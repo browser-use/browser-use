@@ -5,11 +5,21 @@ import sys
 from typing import TYPE_CHECKING
 
 _CONTROL = re.compile(r'[\x00-\x08\x0b-\x1f\x7f-\x9f]')  # C0 but tab and newline, DEL, C1
+_SURROGATE = re.compile(r'[\ud800-\udbff][\udc00-\udfff]|[\ud800-\udfff]')
+
+
+def _normalize_surrogate(match: re.Match[str]) -> str:
+	value = match[0]
+	if len(value) == 1:
+		return value.encode('unicode_escape').decode()
+	high, low = map(ord, value)
+	return chr(0x10000 + ((high - 0xD800) << 10) + (low - 0xDC00))
 
 
 def printable(text: str) -> str:
 	"""Text with control characters escaped (ESC as \\x1b): page and model text logged raw could rewrite the terminal
 	(erase or fake log lines, set its title, write the clipboard over OSC 52)."""
+	text = _SURROGATE.sub(_normalize_surrogate, text)
 	return _CONTROL.sub(lambda m: m[0].encode('unicode_escape').decode(), text)
 
 
