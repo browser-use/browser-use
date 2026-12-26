@@ -124,10 +124,10 @@ Ultrafast: the global `bu` in the python REPL. Each model call costs ~1 s, so ch
 - alert/confirm/prompt/beforeunload dialogs are accepted automatically; their text is printed as [dialog ...].
 """
 
-# URL, title, document identity, a counter of DOM mutations (style aside) and form input/change events. Same-origin
-# iframes (any depth) count as the page: Pi watched only the top document, so a click in jqueryui.com's datepicker iframe
-# printed "no change" while the calendar moved. A frame document the probe has not seen yet (a frame navigated) is a
-# change too. Cross-origin frames cannot be watched from here.
+# URL, title, document identity, a counter of DOM mutations (style and SVG loops aside) and form input/change events.
+# Same-origin iframes (any depth) count as the page: Pi watched only the top document, so a click in jqueryui.com's
+# datepicker iframe printed "no change" while the calendar moved. A frame document the probe has not seen yet (a frame
+# navigated) is a change too. Cross-origin frames cannot be watched from here.
 PROBE_JS = r"""() => {
   const w = window;
   const watch = (win, counted) => {
@@ -141,12 +141,28 @@ PROBE_JS = r"""() => {
     // A style change counts only as the first on its element in 200 ms: a menu shown via style.display is a
     // change, an animation loop goes quiet.
     const styled = new WeakMap();
+    // SVG attributes (Lottie redraws transform every frame) follow the same rule, but only on elements that have been part
+    // of a loop for 3 s since the last user input. A loop is an <svg> redrawn without a 200 ms pause; a pause forgets it.
+    // Chart entrances and transitions, also chained ones, are shorter or follow an input, so they count in full.
+    const loops = new WeakMap();
     new MutationObserver((records) => {
       const now = performance.now();
       let real = false;
       for (const r of records) {
         // Writing an attribute's current value changes nothing (Google Flights rewrites a class every frame).
         if (r.attributeName && r.oldValue === r.target.getAttributeNS(r.attributeNamespace, r.attributeName)) continue;
+        if (r.attributeName && r.attributeName !== 'style' && r.target.namespaceURI === 'http://www.w3.org/2000/svg') {
+          const svg = r.target.ownerSVGElement ?? r.target;
+          let loop = loops.get(svg);
+          if (!loop || now - loop.at > 200) loops.set(svg, (loop = {drawn: new WeakMap()}));
+          loop.at = now;
+          const d = loop.drawn.get(r.target) ?? {since: now, at: now, looping: false};
+          loop.drawn.set(r.target, d);
+          d.looping ||= now - Math.max(d.since, w.__buInput) > 3000;
+          if (!d.looping || now - d.at > 200) real = true;
+          d.at = now;
+          continue;
+        }
         if (r.attributeName !== 'style') real = true;
         else if (now - (styled.get(r.target) ?? -1e9) > 200) real = true;
         if (r.attributeName === 'style') styled.set(r.target, now);
@@ -157,12 +173,15 @@ PROBE_JS = r"""() => {
       }
     }).observe(doc, {subtree: true, childList: true, attributes: true, attributeOldValue: true, characterData: true});
     for (const type of ['input', 'change']) win.addEventListener(type, () => w.__buN++, true);
+    for (const type of ['pointerdown', 'pointermove', 'click', 'wheel', 'keydown', 'input', 'change'])
+      win.addEventListener(type, () => (w.__buInput = performance.now()), {capture: true, passive: true});
   };
   const first = !w.__buObs;
   if (first) {
     w.__buObs = true;
     w.__buLast = performance.now();
     w.__buN = 0;
+    w.__buInput = -1e9;
     w.__buDoc = Math.random();
     watch(w, false);
   }
