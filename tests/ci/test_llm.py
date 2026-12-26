@@ -657,6 +657,23 @@ async def test_a_reasoning_item_the_provider_cannot_read_is_left_out_of_every_la
 	assert 'call_1' in sent[3] and 'rs_2' in sent[3]  # the rest of the history is kept
 
 
+async def test_unreadable_item_recovery_handles_none_max_retries(responses_server, tmp_path):
+	"""StreamedRequest.request crashed with TypeError when model_settings set max_retries=None."""
+	url, requests, replies = responses_server
+	replies += [
+		[reasoning('unreadable_1'), call('python', {'code': 'print(1)'}, 1)],
+		[reasoning(2), call('python', {'code': 'print(2)'}, 2)],
+	]
+	from pydantic_ai.providers.openai import OpenAIProvider
+
+	model = OpenAIResponsesModel('gpt-6-luna', provider=OpenAIProvider(base_url=url, api_key='fake-test-key'))
+	agent = build_agent(model, reasoning_effort=None, model_settings={'max_retries': None})
+	result = await run(agent, 'TASK-TEXT', Session(repl=Repl(tmp_path)), 'openai:gpt-6-luna')
+	assert (result.status, result.output, len(requests)) == ('completed', 'ok', 4), result.error
+	sent = [json.dumps(body['input']) for _, body in requests]
+	assert 'rs_unreadable_1' in sent[1] and not any('rs_unreadable_1' in b for b in sent[2:])
+
+
 GATEWAY_REJECTED = (400, {'error': {'message': 'The model rejected this request. Check the input, tools and output limits.',
 	'type': 'invalid_request', 'code': 'invalid_request'}})  # fmt: skip
 
