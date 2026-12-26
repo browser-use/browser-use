@@ -56,6 +56,8 @@ jobs:
           load: true
           push: false
           tags: browser-use-smoke:ci
+          # PRs only read the cache exported by the multi-platform publisher.
+          cache-from: ${{ github.event_name == 'pull_request' && 'type=registry,ref=browseruse/browseruse:buildcache' || '' }}
       - name: browser-use --version
         run: docker run --rm browser-use-smoke:ci --version
       - name: Scripted Agent run on the image's Chromium

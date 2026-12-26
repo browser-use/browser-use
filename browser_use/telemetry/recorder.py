@@ -176,9 +176,10 @@ class RunRecorder:
 		self.ms['model'] += d
 		self.attempts += 1
 		self._failed += 1
-		if len(self.model_fails) < 30:
-			code = getattr(error, 'provider_error_code', None) or getattr(error, 'status_code', None)
-			self.model_fails.append([len(self.steps) + 1, d // MS, type(error), code])
+		if len(self.model_fails) == 30:
+			self.model_fails.pop()  # long 429 bursts must not hide the failure that ended the run
+		code = getattr(error, 'provider_error_code', None) or getattr(error, 'status_code', None)
+		self.model_fails.append([len(self.steps) + 1, d // MS, type(error), code])
 
 	# --- cells (python tool) ---
 
