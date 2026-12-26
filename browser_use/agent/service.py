@@ -218,6 +218,16 @@ def _unsupported(kwargs: dict[str, Any], where: str) -> TypeError:
 	)
 
 
+def _check_sync_context(method: str) -> None:
+	try:
+		asyncio.get_running_loop()
+	except RuntimeError:
+		return
+	raise RuntimeError(
+		f'{method}_sync() cannot run inside a running event loop (async code, Jupyter): use `await agent.{method}()` there.'
+	)
+
+
 class Agent:
 	"""agent = Agent('task'); result = await agent.run(); result.final_result()
 
@@ -677,14 +687,7 @@ class Agent:
 		because the REPL worker's pipes belong to the loop that started it; close_sync() ends it."""
 		if kwargs:
 			raise _unsupported(kwargs, 'Agent.run_sync')
-		try:
-			asyncio.get_running_loop()
-		except RuntimeError:
-			pass  # no loop running here: run_sync() is the right call
-		else:
-			raise RuntimeError(
-				'run_sync() cannot run inside a running event loop (async code, Jupyter): use `await agent.run()` there.'
-			)
+		_check_sync_context('run')
 		self._runner = self._runner or asyncio.Runner()
 		self._sync = True
 		try:
@@ -717,8 +720,8 @@ class Agent:
 			self._downloads = await self.browser.stop(downloads_dir=self.workspace / 'downloads') or []
 
 	async def close(self) -> None:
-		"""Stop the REPL, and the browser unless Browser(keep_alive=True). Also closes run_sync()'s event loop when
-		called from another one (inside it, use close_sync())."""
+		"""Stop the REPL, and the browser unless Browser(keep_alive=True). Await this method in async code, or use
+		close_sync() in synchronous code. Calling this from another event loop also closes run_sync()'s idle loop."""
 		try:
 			if self.browser.keep_alive:
 				if self._repl:
@@ -734,6 +737,7 @@ class Agent:
 
 	def close_sync(self) -> None:
 		"""close() without async, on run_sync()'s event loop (the REPL worker belongs to it), then closes that loop."""
+		_check_sync_context('close')
 		runner, self._runner = self._runner, None
 		if runner is None:
 			asyncio.run(self.close())
