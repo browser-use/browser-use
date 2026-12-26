@@ -290,6 +290,43 @@ async def test_a_context_window_error_compacts_once_and_sends_the_request_again(
 	assert result.status == 'error' and 'prompt is too long' in (result.error or '') and len(rejected) == 2
 
 
+async def test_overflow_retry_can_use_a_truncated_summary_if_it_shrinks_the_request(tmp_path):
+	"""A truncation warning must not make a smaller checkpoint too large to use on the overflow retry."""
+	from pydantic_ai.exceptions import ModelContextWindowExceededError
+
+	from browser_use.agent.loop import _chars
+
+	async def retry(finish_reason, padding):
+		inner, agent_requests, summarizer_requests = scripted(big=set())
+		sizes = []
+
+		def fn(messages, info: AgentInfo):
+			if info.function_tools and len(agent_requests) == 3:
+				sizes.append(_chars(messages))
+				if sizes[-1] >= sizes[0]:
+					raise ModelContextWindowExceededError('x', 'prompt is too long')
+			response = inner(messages, info)
+			if not info.function_tools:
+				response.parts = [TextPart('SUMMARY' + 'x' * padding)]
+				response.finish_reason = finish_reason
+			return response
+
+		result = await go(tmp_path, fn)  # only the error triggers compaction
+		assert result.status == 'completed' and result.output == 'done', result.error
+		assert len(sizes) == 2 and len(summarizer_requests) == 1
+		text = checkpoint_text(agent_requests[3])
+		heading = 'Truncated summary (JSON string)' if finish_reason == 'length' else 'Generated summary (JSON-quoted)'
+		assert text and f'\n{heading}:\n"SUMMARY' in text
+		archives = (tmp_path / '.browser-use' / 'context').glob('*.json')
+		assert any(json.dumps(str(p)) in text and 'ran step1' in p.read_text() for p in archives)
+		return sizes[0] - sizes[1]
+
+	# Measure with this run's archive path, then leave just one character of savings.
+	saved = await retry('stop', 0)
+	assert saved > 1
+	assert await retry('length', saved - 1) == 1
+
+
 def test_every_model_without_server_side_compaction_compacts():
 	from browser_use.agent.loop import Compaction
 
