@@ -69,6 +69,7 @@ def test_substitute_single_variable(mock_llm):
 		('company_name', 'company'),
 		('organization_name', 'company'),
 		('first_name', 'first_name'),
+		('company_first_name', 'first_name'),
 		('last_name', 'last_name'),
 		('full_name', 'full_name'),
 		('name', 'name'),

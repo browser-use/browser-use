@@ -174,6 +174,7 @@ def _detect_from_attributes(attributes: dict[str, str]) -> tuple[str, str | None
 		return ('phone', 'phone')
 
 	# Name detection (order matters - check specific before general)
+	is_company = 'company' in combined_text or 'organization' in combined_text
 	if 'first' in combined_text and 'name' in combined_text:
 		return ('first_name', None)
 	elif 'last' in combined_text and 'name' in combined_text:
@@ -181,7 +182,7 @@ def _detect_from_attributes(attributes: dict[str, str]) -> tuple[str, str | None
 	elif 'full' in combined_text and 'name' in combined_text:
 		return ('full_name', None)
 	elif 'name' in combined_text:
-		return ('name', None)
+		return ('company' if is_company else 'name', None)
 
 	# Date detection
 	if any(keyword in combined_text for keyword in ['date', 'dob', 'birth']):
@@ -204,7 +205,7 @@ def _detect_from_attributes(attributes: dict[str, str]) -> tuple[str, str | None
 		return ('zip_code', 'postal_code')
 
 	# Company detection
-	if 'company' in combined_text or 'organization' in combined_text:
+	if is_company:
 		return ('company', None)
 
 	return None
