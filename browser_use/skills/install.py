@@ -108,12 +108,13 @@ def _build_parser() -> argparse.ArgumentParser:
 		action='store_true',
 		help='Accepted for compatibility; install overwrites existing SKILL.md files by default',
 	)
-	install.add_argument(
+	cli_install = install.add_mutually_exclusive_group()
+	cli_install.add_argument(
 		'--install-cli',
 		action='store_true',
 		help='Also (re)install this browser-use version as a uv tool (`uv tool install --force`)',
 	)
-	install.add_argument('--no-install', action='store_true', help='Accepted for compatibility; the default now')
+	cli_install.add_argument('--no-install', action='store_true', help='Accepted for compatibility; the default now')
 
 	return parser
 
