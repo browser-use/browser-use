@@ -28,6 +28,10 @@ PAGES = {
 <div style="opacity:0">Secret success</div>
 <a href="/next">Next page</a>""",
 	'/next': '<title>Next</title><p>Second page</p>',
+	'/options': """<title>Delivery</title>
+<select aria-label="Delivery" onchange="document.title = this.selectedOptions[0].label">
+<option>Choose</option><optgroup label="Unavailable" disabled><option value="0">Pickup</option></optgroup>
+<option value="0">Standard</option></select>""",
 	'/locked': """<title>Locked</title><select id=a disabled><option>A<option>B</select>
 <fieldset disabled><input id=b type=date></fieldset><div inert><select id=c><option>A<option>B</select></div>
 <select id=d style="display:none"><option>A<option>B</select><span aria-disabled=true><input id=e type=time></span>""",
@@ -321,6 +325,16 @@ async def test_type_select_date_and_clear(repl, site):
 	assert 'Invalid native date/time value; use its ISO format' in err
 	out, err = await cell(repl, "bu.type(idof('City'), 5)")
 	assert 'TypeError: type needs a string.' in err
+
+
+async def test_type_selects_the_matched_option_when_values_repeat(repl, site):
+	_, err = await cell(repl, f"new_tab('{site}/options'); wait_for_load()" + IDOF + "bu.type(idof('Delivery'), 'Standard')")
+	assert err is None, err
+	# Check what the page received, not just the label bu.type reported.
+	out, err = await cell(repl, "print(js('document.title'))")
+	assert err is None and out.strip() == 'Standard', (out, err)
+	_, err = await cell(repl, "bu.type(idof('Delivery'), 'Pickup')")
+	assert err and 'no option "Pickup"' in err, err
 
 
 async def test_type_refuses_disabled_inert_and_hidden_native_controls(repl, site):
