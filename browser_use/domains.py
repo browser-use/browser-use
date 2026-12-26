@@ -330,7 +330,9 @@ class DomainRules:
 		if not text:
 			return cls()
 		d = json.loads(text)
-		return cls(tuple(d.get('allowed') or ()), tuple(d.get('prohibited') or ()), bool(d.get('block_ips')))
+		if not isinstance(d, dict):
+			raise TypeError('DomainRules.from_json() expects a JSON object')
+		return cls.of(d.get('allowed'), d.get('prohibited'), d.get('block_ips', False))
 
 
 class Guard:

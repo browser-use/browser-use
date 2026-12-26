@@ -466,6 +466,21 @@ def test_rules_messages_prompt_and_env():
 		DomainRules.of(['example.com', ''])
 
 
+def test_from_json_uses_of_validation():
+	rules = DomainRules.of(['example.com'], prohibited=['evil.com'], block_ips=True)
+	assert DomainRules.from_json(rules.to_json()) == rules
+	assert not DomainRules.from_json(None) and not DomainRules.from_json('')
+	for bad in (
+		'{"prohibited": "evil.test"}',
+		'{"allowed": "example.com"}',
+	):
+		with pytest.raises(TypeError, match='list of domain patterns'):
+			DomainRules.from_json(bad)
+	for bad in ('[]', '"x"', '1'):
+		with pytest.raises(TypeError, match='JSON object'):
+			DomainRules.from_json(bad)
+
+
 def test_a_tab_before_its_first_navigation_is_blank_not_disallowed():
 	"""A new tab reports url '': it must not land in the start snapshot (sweep would then never reset it)."""
 	targets = [
