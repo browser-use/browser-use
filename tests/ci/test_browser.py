@@ -725,6 +725,102 @@ async def test_concurrent_starts_create_one_browser(cloud):
 	assert stops(cloud) == ['/browsers/b1']
 
 
+def test_concurrent_starts_in_successive_event_loops(cloud):
+	"""A Browser reused by successive asyncio.run() calls must serialize its starts in each loop."""
+	import asyncio
+
+	browser = Browser()
+
+	async def cycle(browser_id):
+		try:
+			a, b = await asyncio.gather(browser.start(), browser.start(), return_exceptions=True)
+			assert isinstance(a, dict) and a == b and browser.id == browser_id
+		finally:
+			await browser.stop()
+
+	asyncio.run(cycle('b1'))
+	asyncio.run(cycle('b2'))
+	assert len([c for c in cloud if c[0] == 'POST']) == 2
+	assert stops(cloud) == ['/browsers/b1', '/browsers/b2']
+
+
+def test_overlapping_lifecycle_calls_from_another_loop_are_refused(cloud, monkeypatch):
+	"""Moving the lifecycle lock must not allow another event loop to stop an active start."""
+	import asyncio
+	import concurrent.futures
+	import threading
+
+	posting, release = threading.Event(), threading.Event()
+	real = browser_mod._cloud
+
+	def slow_cloud(path, method='GET', body=None):
+		if method == 'POST':
+			posting.set()
+			assert release.wait(5)
+		return real(path, method, body)
+
+	monkeypatch.setattr(browser_mod, '_cloud', slow_cloud)
+	browser = Browser()
+
+	async def stop_with_deadline():
+		await asyncio.wait_for(browser.stop(), 1)
+
+	try:
+		with concurrent.futures.ThreadPoolExecutor(1) as worker:
+			first = worker.submit(lambda: asyncio.run(browser.start()))
+			try:
+				assert posting.wait(5)
+				with pytest.raises(RuntimeError, match='lifecycle is still in use on another event loop'):
+					asyncio.run(stop_with_deadline())
+			finally:
+				release.set()
+			first.result(timeout=5)
+		assert browser.id == 'b1' and not stops(cloud)
+	finally:
+		asyncio.run(browser.stop())
+	assert stops(cloud) == ['/browsers/b1'] and not browser_mod._LIVE
+
+
+def test_new_loop_can_restart_after_cancelled_stop(cloud, monkeypatch):
+	"""Closing the old loop must not cancel the bookkeeping for a stop still running in a thread."""
+	import asyncio
+	import threading
+
+	patching, release = threading.Event(), threading.Event()
+	real = browser_mod._cloud
+
+	def slow_cloud(path, method='GET', body=None):
+		if method == 'PATCH':
+			patching.set()
+			assert release.wait(5)
+		return real(path, method, body)
+
+	monkeypatch.setattr(browser_mod, '_cloud', slow_cloud)
+	browser = Browser()
+
+	async def first():
+		await browser.start()
+		task = asyncio.create_task(browser.stop())
+		assert await asyncio.to_thread(patching.wait, 5)
+		task.cancel()
+		with pytest.raises(asyncio.CancelledError):
+			await task
+		# Let the loop close while the real stop thread waits for its mock response.
+		threading.Timer(0.2, release.set).start()
+
+	async def second():
+		await browser.start()
+		assert browser.id == 'b2' and stops(cloud) == ['/browsers/b1']
+		await browser.stop()
+
+	try:
+		asyncio.run(first())
+		asyncio.run(second())
+	finally:
+		release.set()
+	assert stops(cloud) == ['/browsers/b1', '/browsers/b2'] and not browser_mod._LIVE
+
+
 async def test_downloads_are_listed_before_the_stop(cloud, tmp_path):
 	"""The v4 API lists a session's downloads; ask before the stop PATCH as well as after."""
 	browser = Browser()
