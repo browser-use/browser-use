@@ -635,6 +635,12 @@ class CLIMCPServer:
 					)
 				return await self._exec_call(code)
 			if name == 'browser_screenshot':
+				full = arguments.get('full')
+				if full is not None and not isinstance(full, bool):
+					return types.CallToolResult(
+						content=[types.TextContent(type='text', text="Error: 'full' must be a boolean")],
+						is_error=True,
+					)
 				max_dim = arguments.get('max_dim')
 				if max_dim is not None and (isinstance(max_dim, bool) or not isinstance(max_dim, int) or max_dim < 1):
 					return types.CallToolResult(
@@ -642,14 +648,20 @@ class CLIMCPServer:
 						is_error=True,
 					)
 				try:
-					png = await self._locked(self._screenshot, bool(arguments.get('full', False)), max_dim)
+					png = await self._locked(self._screenshot, full is True, max_dim)
 				except Exception as e:  # a tool result the model reads, never a JSON-RPC error
 					_error_class(e)
 					return types.CallToolResult(content=[types.TextContent(type='text', text=self._error(e))], is_error=True)
 				content: list[types.ContentBlock] = [types.ImageContent(type='image', data=png, mime_type='image/png')]
 				return types.CallToolResult(content=content)
 			if name == 'browser_login':
-				text, call['login_state'] = await asyncio.to_thread(self._sign_in, bool(arguments.get('force', False)))
+				force = arguments.get('force')
+				if force is not None and not isinstance(force, bool):
+					return types.CallToolResult(
+						content=[types.TextContent(type='text', text="Error: 'force' must be a boolean")],
+						is_error=True,
+					)
+				text, call['login_state'] = await asyncio.to_thread(self._sign_in, force is True)
 				failed = call['login_state'] in ('failed', 'start_failed')  # ok=True always made a failed login invisible
 				return types.CallToolResult(content=[types.TextContent(type='text', text=text)], is_error=failed)
 			if name == 'browser_feedback':
@@ -683,7 +695,7 @@ class CLIMCPServer:
 
 			if not telemetry().enabled:
 				return
-			if not errors and result is not None and result.is_error and name == 'browser_login':
+			if not errors and result is not None and result.is_error and name == 'browser_login' and login_state is not None:
 				errors = [('login_failed', '')]  # login_state is the reason: the text quotes the auth server's own
 			elif not errors and result is not None and result.is_error:  # no exception: rejected arguments, an unknown tool
 				text = next((c.text for c in result.content if isinstance(c, types.TextContent)), '') if name in TOOLS else ''

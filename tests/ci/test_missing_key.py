@@ -10,6 +10,7 @@ import subprocess
 import sys
 import threading
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 from conftest import script
@@ -555,3 +556,66 @@ async def test_mcp_browser_login_reports_a_failed_login_as_an_error(events, monk
 	output = mcp._execute('start_remote_daemon("browser-use-tests-funnel")')[0]
 	assert cli_mcp.LOGIN_HINT in output
 	assert [(e['stage'], e['entry'], e['key_gate']) for e in auth_events_of(events)] == [('missing_key', 'mcp', 'mcp_cloud')]
+
+
+@pytest.mark.parametrize('value', ['false', 'true', '0', '', 0, 1, 1.0, [], ['false'], {}])
+async def test_mcp_boolean_flags_reject_non_booleans(events, monkeypatch, value):
+	"""#6850: bool(arguments.get(...)) took any non-empty value as True, so `"force": "false"` signed in again and
+	`"full": "false"` captured the full page. Only a real boolean is one; a rejected flag invokes neither operation."""
+	from mcp import types
+
+	from browser_use.mcp import cli_mcp
+
+	mcp = cli_mcp.CLIMCPServer()
+	handler = mcp.server._request_handlers['tools/call'].handler
+	invoked: list[tuple[str, bool]] = []
+
+	def sign_in(force):
+		invoked.append(('login', force))
+		return 'Signed in', 'signed_in'
+
+	def screenshot(full, max_dim):
+		invoked.append(('screenshot', full))
+		return 'iVBORw0KGgo='
+
+	monkeypatch.setattr(mcp, '_sign_in', sign_in)
+	monkeypatch.setattr(mcp, '_screenshot', screenshot)
+
+	for name, flag in (('browser_login', 'force'), ('browser_screenshot', 'full')):
+		r: Any = await handler(None, types.CallToolRequestParams(name=name, arguments={flag: value}))  # pyright: ignore[reportArgumentType]
+		assert r.is_error and invoked == [] and r.content[0].text == f"Error: '{flag}' must be a boolean", (name, value)
+	calls = [e for e in events if e['event'] == 'mcp_server_event']
+	# a rejected call is invalid_arguments, never browser_login's own login_failed: that is a login_state's reason
+	assert [(c['tool_name'], c['ok'], c['error_type']) for c in calls] == [
+		('browser_login', False, 'invalid_arguments'),
+		('browser_screenshot', False, 'invalid_arguments'),
+	]
+	assert [c['error_message'] for c in calls] == ["'force' must be a boolean", "'full' must be a boolean"]
+
+
+async def test_mcp_boolean_flags_default_to_false_and_accept_real_booleans(monkeypatch):
+	"""#6850: omitted and null keep their default (false); true/false still reach the operation as themselves."""
+	from mcp import types
+
+	from browser_use.mcp import cli_mcp
+
+	mcp = cli_mcp.CLIMCPServer()
+	handler = mcp.server._request_handlers['tools/call'].handler
+	invoked: list[tuple[str, bool]] = []
+
+	def sign_in(force):
+		invoked.append(('login', force))
+		return 'Signed in', 'signed_in'
+
+	def screenshot(full, max_dim):
+		invoked.append(('screenshot', full))
+		return 'iVBORw0KGgo='
+
+	monkeypatch.setattr(mcp, '_sign_in', sign_in)
+	monkeypatch.setattr(mcp, '_screenshot', screenshot)
+
+	for name, flag in (('browser_login', 'force'), ('browser_screenshot', 'full')):
+		for arguments, expected in (({}, False), ({flag: None}, False), ({flag: False}, False), ({flag: True}, True)):
+			r: Any = await handler(None, types.CallToolRequestParams(name=name, arguments=arguments))  # pyright: ignore[reportArgumentType]
+			assert not r.is_error, (name, arguments, r.content)
+			assert invoked[-1] == ('login' if name == 'browser_login' else 'screenshot', expected), (name, arguments)
