@@ -227,6 +227,23 @@ async def test_archive_is_written_redacted_and_without_images(tmp_path):
 	assert PNG not in raw and '[Image omitted from text archive]' in raw
 
 
+async def test_only_accepted_checkpoints_leave_an_archive(tmp_path):
+	fn, requests, summaries = scripted(big={3, 4}, steps=4)
+
+	def verbose_first_summary(messages, info):
+		response = fn(messages, info)
+		if not info.function_tools and len(summaries) == 1:
+			return ModelResponse(parts=[TextPart('verbose ' * 1500)])
+		return response
+
+	result = await go(tmp_path, verbose_first_summary, compact_at_tokens=4700)
+	assert result.status == 'completed', result.error
+	assert len(summaries) == 2
+	assert checkpoint_text(requests[3]) is None  # the first summary would grow the context
+	(archive,) = (tmp_path / '.browser-use' / 'context').glob('*.json')
+	assert json.dumps(str(archive)) in checkpoint_text(requests[4])
+
+
 async def test_truncated_summary_preserves_observations_for_retry(tmp_path):
 	inner, turns, summaries = scripted(big={3, 4})
 
