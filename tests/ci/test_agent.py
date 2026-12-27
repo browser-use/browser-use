@@ -215,6 +215,8 @@ async def test_your_chrome_reads_titles_unmarked_on_a_daemon_that_marks_them(chr
 
 	if owner:
 		monkeypatch.setenv('BH_OWNER', owner)
+	else:
+		monkeypatch.delenv('BH_OWNER', raising=False)
 	name = f'butestmarked{os.getpid()}{owner}{mark}'  # a daemon per case
 	monkeypatch.setenv('BU_NAME', name)
 	monkeypatch.setattr(admin, 'NAME', name)
