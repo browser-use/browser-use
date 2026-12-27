@@ -79,12 +79,14 @@ HELD_BY_DIALOG = tuple(m for m in FROZEN_BY_DIALOG if m != 'Page.captureScreensh
 # the connection (BrokenPipeError). Characters of JSON (ASCII), less a margin for the token Windows adds.
 MAX_IPC_REQUEST = 65_536 - 128
 # Browser('chrome') shares a daemon it did not start; one started with browser-harness's default BH_TAB_MARKER prefixes
-# the attached tab's document.title with a horse after every load, and the agent read it back as the title. In an
-# isolated world (the page never sees it), strip that prefix as soon as it is set: a mutation observer's callback runs
-# before the next CDP command, so page_info(), js(), current_tab(), list_tabs() and bu all read the page's own title.
+# the attached tab's document.title after every load, and the agent read it back as the title: the horse, the owner's
+# label (BH_OWNER, name_session) and an optional mark, then a space. In an isolated world (the page never sees it),
+# strip that prefix as soon as it is set, with the daemon's own pattern (its tab_marker_js): a mutation observer's
+# callback runs before the next CDP command, so page_info(), js(), current_tab(), list_tabs() and bu all read the
+# page's own title.
 UNMARK_JS = """(() => {
-  const mark = '\\u{1F434} ';
-  const strip = () => { if (document.title.startsWith(mark)) document.title = document.title.slice(mark.length); };
+  const mark = /^\\u{1F434}\\S* /u;
+  const strip = () => { const title = document.title.replace(mark, ''); if (title !== document.title) document.title = title; };
   new MutationObserver(strip).observe(document, {subtree: true, childList: true, characterData: true});
   strip();
 })()"""
