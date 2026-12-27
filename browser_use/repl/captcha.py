@@ -1,5 +1,11 @@
 """Browser Use Cloud captcha solver, seen from the REPL worker.
 
+solve_captcha() asks the browser to solve the captcha on the agent's tab now: BrowserUse.solveCaptcha {timeoutMs} ->
+{solved, solver, ms, error?}. The browser runs the solver of the vendor it detects, else (or when that fails) a Browser
+Use agent on the same browser, and answers when the challenge is gone or the timeout hits.
+Cloud browsers from before that method, and any other browser, answer -32601; then solve_captcha() waits for the
+automatic solver as below, and Chrome reports "solver unavailable".
+
 Our cloud browsers answer two custom CDP methods (BrowserUse.setCaptchaSolverEnabled {enabled},
 BrowserUse.getCaptchaSolverEnabled) and broadcast BrowserUse.captchaSolverStarted {targetId, vendor, url, startedAt} and
 BrowserUse.captchaSolverFinished {targetId, vendor, url, durationMs, finishedAt, success} on every connection, the
@@ -23,6 +29,10 @@ from pathlib import Path
 SOLVE_START_S = 20.0  # bu-pi solve_captcha: a solver that has not started by then found no captcha
 SOLVE_S = 95.0  # bu-pi: then 'still solving'; fits the 120 s cell timeout
 LOST_AFTER_S = 150.0  # bu-pi lostAfterMs: the solver gives up within 120 s; a solve open past this has no finish coming
+SOLVE_NOW_S = 90.0  # BrowserUse.solveCaptcha's default timeoutMs; with ANSWER_SLACK_S it fits the 120 s cell timeout
+ANSWER_SLACK_S = 15.0  # the browser answers at its timeout; wait this much longer for the reply
+ANSWER_QUIET_S = 2.0  # solver events this soon after solveCaptcha's answer belong to it: they may trail the answer
+MIN_SOLVE_NOW_S = 20.0  # after a failed automatic solve, less time than this left is not worth a solveCaptcha
 EVENT_BUFFER = 500  # browser-harness daemon's own event buffer size
 PUMP_INTERVAL_S = 0.025  # as ax.AxHelpers: a page-load burst must not fill the daemon's buffer between reads
 
@@ -38,6 +48,7 @@ class Captcha:
 		self.cdp, self.off = cdp, off
 		self.turned_on = False  # solve() turned the solver on and left it on for a solve still running (saved)
 		self._solving = False  # a solve() call is waiting: it turns the solver off itself
+		self._quiet_until = 0.0  # monotonic: until then solver events belong to solveCaptcha's answer, not news
 		self.pump: Callable[[], None] = lambda: None  # reads new daemon events into observe(); set by the worker
 		self.active: dict[str, dict] = {}  # targetId -> started params + '_t' (monotonic start)
 		self.finished: list[dict] = []  # every finished event's params, in order
@@ -80,6 +91,9 @@ class Captcha:
 		if method not in (STARTED, FINISHED):
 			return
 		with self._lock:
+			if time.monotonic() < self._quiet_until:  # a solve inside solveCaptcha whose events trail its answer
+				self.active.pop(str(params.get('targetId', '')), None)
+				return
 			if method == STARTED:
 				self.active[str(params.get('targetId', ''))] = {**params, '_t': time.monotonic()}
 			else:
@@ -113,19 +127,78 @@ class Captcha:
 				self._save()
 
 	def solve(self, start_timeout: float = SOLVE_START_S, timeout: float = SOLVE_S) -> dict:
+		"""Solve the captcha on the agent's tab now (BrowserUse.solveCaptcha) within min(timeout, 90) s. An automatic
+		solve that is running or ended unseen is waited for first; only its failure goes on to solveCaptcha, with the
+		time left. Returns {'solved', 'solver', 'ms', 'detail', 'seconds'}: solver is what solved it or tried last (a
+		vendor, or the Browser Use agent), detail 'solved' or why not. A browser without solveCaptcha: wait() only.
+		"""
+		began = time.monotonic()
+		if self.off:  # the user turned it off; solving anyway would override that for the rest of the session
+			return {
+				'solved': False,
+				'detail': 'solver unavailable: Browser(captcha_solver=False) turned it off; handle the captcha yourself',
+				'seconds': 0.0,
+			}
+		self._solving = True  # a finish read here is wait()'s to answer, and its switch-off too
+		try:
+			self.pump()  # events not read yet (ultrafast mode reads only on demand)
+		except Exception:  # the daemon restarting
+			pass
+		finally:
+			self._solving = False
+		with self._lock:
+			self._prune()
+			pending = bool(self.active) or len(self.finished) > max(self.shown, self.answered)
+		first = None
+		if pending:  # the automatic solver is on it, or just ended: its answer first, so no second solver races it
+			first = self.wait(start_timeout, timeout)
+			if first['solved'] or first['detail'] == 'still solving' or first['detail'].startswith('solver unavailable'):
+				return first
+		limit = max(1.0, min(timeout - (time.monotonic() - began), SOLVE_NOW_S))
+		if first and limit < MIN_SOLVE_NOW_S:
+			return first
+		try:
+			r = self.cdp('BrowserUse.solveCaptcha', timeoutMs=round(limit * 1000), _response_timeout=limit + ANSWER_SLACK_S)
+		except Exception as e:
+			why = str(e) or type(e).__name__
+			if _not_found(why):  # Chrome, or a cloud browser from before solveCaptcha
+				return first or self.wait(start_timeout, timeout)
+			return {'solved': False, 'detail': f'solver error: {why[:300]}', 'seconds': round(time.monotonic() - began, 1)}
+		self._drop_unreported()
+		solved = r.get('solved') is True
+		error, ms = str(r.get('error') or '')[:300], r.get('ms')
+		return {
+			'solved': solved,
+			'solver': str(r.get('solver') or ''),
+			'ms': int(ms) if isinstance(ms, int | float) else 0,
+			'detail': 'solved' if solved else f'not solved: {error}' if error else 'not solved',
+			'seconds': round(time.monotonic() - began, 1),
+		}
+
+	def _drop_unreported(self) -> None:
+		"""solveCaptcha's answer replaces the solver lines the cell has not shown yet: a vendor solve that failed before
+		the Browser Use agent solved the captcha must not tell the agent to 'handle it yourself'."""
+		try:
+			self.pump()  # the browser sends a solve's finished event before its answer
+		except Exception:  # the daemon restarting: nothing more to read
+			pass
+		with self._lock:
+			self._quiet_until = time.monotonic() + ANSWER_QUIET_S
+			del self.finished[self.reported :]
+			self.answered, self.shown = min(self.answered, len(self.finished)), min(self.shown, len(self.finished))
+			self._save()
+
+	def wait(self, start_timeout: float = SOLVE_START_S, timeout: float = SOLVE_S) -> dict:
 		"""Wait for the browser's captcha solver: a solve that is running, or one it starts within start_timeout s.
 		Waits until no solve runs on any tab; several solves: a failure is reported, not whichever finished last.
 		Returns {'solved', 'detail', 'seconds'}: detail is 'solved', 'the solver failed', 'no result from the solver
 		after 150s', 'still solving' (call again), 'the solver found no captcha on the page' or 'solver unavailable:
-		...'. Turns the solver on if it was off,
-		and off again afterwards unless a solve is still running."""
+		...'. Turns the solver on if it was off, and off again afterwards unless a solve is still running."""
 		began = time.monotonic()
 
 		def out(solved: bool, detail: str, **extra) -> dict:
 			return {'solved': solved, 'detail': detail, 'seconds': round(time.monotonic() - began, 1), **extra}
 
-		if self.off:  # the user turned it off; turning it on would override that for the rest of the session
-			return out(False, 'solver unavailable: Browser(captcha_solver=False) turned it off; handle the captcha yourself')
 		try:
 			# on only because an earlier solve() left it on for a running solve: still ours to turn off
 			enabled = bool(self.cdp('BrowserUse.getCaptchaSolverEnabled').get('enabled'))
@@ -134,7 +207,7 @@ class Captcha:
 				self.cdp('BrowserUse.setCaptchaSolverEnabled', enabled=True)
 		except Exception as e:
 			why = str(e) or type(e).__name__
-			if "wasn't found" in why or '-32601' in why:  # Chrome: method not found
+			if _not_found(why):
 				why = 'this browser has no captcha solver (Browser Use Cloud browsers do)'
 			return out(False, f'solver unavailable: {why[:300]}')
 		keep_on, self._solving = was_on, True
@@ -199,6 +272,11 @@ class Captcha:
 				'tabs or click the challenge meanwhile]'
 			)
 		return '\n'.join(lines)
+
+
+def _not_found(error: str) -> bool:
+	"""A CDP 'method not found' (-32601): Chrome's answer to a BrowserUse.* method, which an older cloud driver passes on."""
+	return "wasn't found" in error or '-32601' in error
 
 
 class EventPump:

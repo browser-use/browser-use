@@ -520,7 +520,7 @@ def group_class(e: BaseException) -> str:
 
 
 CDP_PART = re.compile(r'[A-Za-z][A-Za-z0-9]{0,63}')
-CLOUD_METHODS = frozenset({'BrowserUse.setCaptchaSolverEnabled', 'BrowserUse.getCaptchaSolverEnabled'})
+CLOUD_METHODS = frozenset({'BrowserUse.setCaptchaSolverEnabled', 'BrowserUse.getCaptchaSolverEnabled', 'BrowserUse.solveCaptcha'})
 
 
 @cache
