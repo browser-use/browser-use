@@ -482,7 +482,7 @@ def _add_image(data: bytes, media_type: str = 'image/png') -> bool:
 	if len(images) >= MAX_IMAGES_PER_CELL:
 		print(f'[image dropped: {MAX_IMAGES_PER_CELL} per call max]')
 		return False
-	from PIL import Image
+	from PIL import Image, ImageOps
 
 	try:  # providers 400 the whole request on an undecodable or oversized image
 		img = Image.open(io.BytesIO(data))
@@ -507,6 +507,7 @@ def _add_image(data: bytes, media_type: str = 'image/png') -> bool:
 		if img.mode != 'RGB' or img.has_transparency_data:
 			img = img.convert('RGBA')
 		img.thumbnail((MAX_IMAGE_SIDE, MAX_IMAGE_SIDE))
+		ImageOps.exif_transpose(img, in_place=True)  # the JPEG below drops the camera's orientation tag
 		if img.mode == 'RGBA':
 			flat = Image.new('RGB', img.size, 'white')  # JPEG has no alpha: transparent pixels go white, not the black they hid
 			flat.paste(img, mask=img)

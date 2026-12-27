@@ -953,6 +953,28 @@ async def test_images_providers_take_are_sent_as_is_and_conversions_fit_the_limi
 	assert logo.convert('L').crop((0, 0, 60, 30)).getextrema()[0] < 100  # the black text stays
 
 
+def test_resized_jpeg_keeps_the_cameras_orientation(monkeypatch):
+	import base64
+	import io
+
+	from PIL import ExifTags, Image
+
+	from browser_use.repl import worker
+
+	image = Image.new('RGB', (3072, 96), 'white')
+	image.paste('black', (0, 0, 1536, 96))
+	exif = Image.Exif()
+	exif[ExifTags.Base.Orientation] = 6  # 90 degrees clockwise
+	source = io.BytesIO()
+	image.save(source, 'JPEG', exif=exif)
+	monkeypatch.setattr(worker, 'images', [])
+	assert worker._add_image(source.getvalue())
+	result = Image.open(io.BytesIO(base64.b64decode(worker.images[0]['data'])))
+	assert result.size == (64, 2048)
+	assert result.getpixel((32, 512))[0] < 10
+	assert result.getpixel((32, 1536))[0] > 245
+
+
 def test_oversized_palette_image_goes_straight_to_jpeg(monkeypatch):
 	import base64
 	import io
