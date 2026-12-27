@@ -259,7 +259,14 @@ def start(name: str, profile_name: str | None, create_kwargs: dict[str, Any], na
 		raise CloudBrowserError(f'Could not reach Browser Use Cloud: {e.reason}') from None
 	except AuthError:
 		raise CloudBrowserError(corrupt_store_message()) from None
-	_record(name, str(browser.get('id') or ''))
+	browser_id = str(browser.get('id') or '')
+	try:
+		_record(name, browser_id)
+	except OSError as e:
+		# The browser is already billing. Stop by id: the name may have been reused, and the daemon exits on CDP close.
+		stopped = browser_id and admin._stop_cloud_browser(browser_id)
+		status = 'The browser was stopped.' if stopped else 'It may still be running. Check the Browser Use Cloud dashboard.'
+		raise CloudBrowserError(f'Could not record cloud browser {name!r}: {e}. {status}') from e
 	route(name, namespace)
 	if not admin._should_show_remote_live_view():
 		browser = {k: v for k, v in browser.items() if k not in ('liveUrl', 'cdpUrl')}
