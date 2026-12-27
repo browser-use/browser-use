@@ -142,6 +142,7 @@ async def test_rate_limit_resets_without_replaying_tools(tmp_path, waits, header
 		({'code': 'insufficient_quota', 'last_errors': ['nested'] * 11}, 3),
 		({'code': 'billing_hard_limit_reached', 'last_errors': ['nested'] * 11}, 3),
 		({'metadata': {'raw': json.dumps({'error': {'code': 'insufficient_quota'}})}}, 3),
+		({'metadata': {'raw': json.dumps({'error': {'message': 'Rate limit reached for test on requests per day (RPD)'}})}}, 3),
 		({'message_text': 'You exceeded your current quota, please check your plan and billing details.'}, 3),
 		({'message_text': 'Rate limit reached for test on requests per day (RPD)'}, 3),
 		({'message_text': 'Request too large for test on tokens per min (TPM)'}, 3),
@@ -151,6 +152,12 @@ async def test_rate_limit_resets_without_replaying_tools(tmp_path, waits, header
 async def test_no_extra_attempts(tmp_path, waits, options, attempts):
 	result, calls, _ = await exercise(tmp_path, 11, **options)
 	assert (result.status, len(calls), len(waits)) == ('error', attempts, attempts - 1), result.error
+
+
+@pytest.mark.parametrize('raw', ['provider busy', json.dumps({'error': {'message': 'requests per minute'}})])
+async def test_transient_upstream_limit_still_retries(tmp_path, waits, raw):
+	result, calls, _ = await exercise(tmp_path, 3, metadata={'raw': raw})
+	assert (result.status, len(calls)) == ('completed', 4)
 
 
 @pytest.mark.parametrize('settings, client_retries', [({'max_retries': 15}, 2), (None, 15)])

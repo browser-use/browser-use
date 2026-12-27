@@ -496,10 +496,15 @@ def _terminal_limit(body: object) -> bool:
 			# OpenRouter forwards an upstream provider's quota error as JSON in metadata.raw.
 			metadata = body.get('metadata')
 			raw = metadata.get('raw') if isinstance(metadata, dict) else None
-			if isinstance(raw, str) and re.search(
-				r'"(?:code|type)"\s*:\s*"(?:insufficient_quota|billing_hard_limit_reached)"', raw
-			):
-				return True
+			if isinstance(raw, str):
+				if re.search(r'"(?:code|type)"\s*:\s*"(?:insufficient_quota|billing_hard_limit_reached)"', raw):
+					return True
+				try:
+					upstream = json.loads(raw)
+				except ValueError:
+					upstream = raw
+				if _terminal_limit(upstream):
+					return True
 			body = body.get('message')
 	if not isinstance(body, str):
 		return False
