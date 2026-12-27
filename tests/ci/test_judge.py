@@ -411,7 +411,7 @@ goto_url({url!r})
 wait_for_load()
 print('Reloaded:', js("document.querySelector('input').value"))
 """
-		# An unparseable cached verdict forces the separate judge. Inspect its evidence, independent of its verdict.
+		# An invalid cached verdict forces the separate judge. Inspect its evidence, independent of its verdict.
 		model, seen = script(('python', {'code': code}), FINISH, 'invalid', 'invalid')
 		try:
 			result = await Agent(
