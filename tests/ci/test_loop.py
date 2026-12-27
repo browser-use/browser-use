@@ -909,6 +909,21 @@ async def test_a_browser_that_cannot_be_reattached_ends_the_cells(tmp_path):
 	assert session.budget_hit == 'browser_gone'
 
 
+async def test_custom_model_metadata_cannot_break_cost_reporting(tmp_path):
+	"""A custom model can use browser_use as a flag in its provider details."""
+
+	def fn(messages, info: AgentInfo):
+		return ModelResponse(
+			parts=[ToolCallPart('finish', {'result': 'ok', 'success': True})],
+			provider_details={'browser_use': True},
+		)
+
+	result = await run(build_agent(FunctionModel(fn)), 'task', Session(repl=FakeRepl(tmp_path)), 'function:x')
+	assert result.status == 'completed' and result.output == 'ok'
+	assert result.usage['requests'] == 1
+	assert result.cost_usd is None
+
+
 async def test_unknown_tool_names_are_retried_without_ending_the_run(tmp_path):
 	"""Matrix v2, DeepSeek bub2-007: a second call to the made-up tool 'code' ended the run at step 140 (Pydantic AI
 	never resets the retry count of a name that does not exist). bu-pi answers "Tool code not found" and goes on."""
