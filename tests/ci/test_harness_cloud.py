@@ -331,6 +331,40 @@ def test_a_new_start_under_a_name_stops_the_browser_still_recorded_there_first(f
 	assert stops == ['browser-a', 'browser-a'] and fake_cloud == [name]
 
 
+@pytest.mark.parametrize('stopped', [True, False])
+def test_a_failed_cloud_marker_write_stops_only_the_new_browser(monkeypatch, tmp_path, stopped):
+	"""The browser is already billing when the CLI records its id. MCP only installs its reaper after this returns."""
+	import errno
+
+	from browser_harness import admin
+
+	from browser_use import harness_cloud
+
+	name = _name('full')
+	marker = tmp_path / 'session.cloud'
+	error = OSError(errno.ENOSPC, 'No space left on device')
+	stops = []
+
+	def disk_full(name, browser_id):
+		marker.write_text('browser-b')  # another CLI call has taken over the same name before cleanup
+		raise error
+
+	monkeypatch.setattr(harness_cloud, '_marker', lambda name: marker)
+	monkeypatch.setattr(harness_cloud, '_record', disk_full)
+	monkeypatch.setattr(admin, 'daemon_alive', lambda name: False)
+	monkeypatch.setattr(admin, 'start_remote_daemon', lambda *a, **k: {'id': 'browser-a'})
+	monkeypatch.setattr(admin, 'stop_remote_daemon', lambda name: pytest.fail('must not stop by name'))
+	monkeypatch.setattr(admin, '_stop_cloud_browser', lambda browser_id: stops.append(browser_id) or stopped)
+	ns = {'NAME': 'original'}
+	harness_cloud.install(ns)
+	with pytest.raises(harness_cloud.CloudBrowserError, match='No space left on device') as raised:
+		ns['start_remote_daemon'](name)
+	assert stops == ['browser-a'] and marker.read_text() == 'browser-b'
+	assert ns['NAME'] == 'original'
+	assert raised.value.__cause__ is error
+	assert ('was stopped' if stopped else 'may still be running') in str(raised.value)
+
+
 def test_a_failed_cloud_stop_keeps_the_browser_id_for_a_retry(monkeypatch):
 	"""Astra r1-4: the id was erased even when the stop failed (cloud API down); later calls had nothing to stop."""
 	from browser_harness import admin
