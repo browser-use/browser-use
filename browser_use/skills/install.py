@@ -5,6 +5,7 @@ import os
 import shutil
 import subprocess
 import sys
+from io import TextIOWrapper
 from pathlib import Path
 
 SKILL_NAME = 'browser-use'
@@ -175,7 +176,7 @@ def handle(argv: list[str]) -> int:
 
 		# stdout may be a pipe on a console whose code page lacks characters of these paths (a Chinese user name on an English
 		# Windows): the lines below must not fail the installs after them
-		if hasattr(sys.stdout, 'reconfigure'):  # a replacement for stdout need not be a TextIOWrapper
+		if isinstance(sys.stdout, TextIOWrapper):  # a replacement for stdout need not be one
 			sys.stdout.reconfigure(errors='backslashreplace')
 		failed = False
 		for output_path in output_paths:  # one unwritable agent dir must not skip the others
