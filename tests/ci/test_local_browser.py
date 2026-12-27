@@ -1023,7 +1023,11 @@ async def test_chrome_profile_copy_carries_its_logins(chrome_binary, tmp_path, m
 		owner.proc.wait(20)
 	finally:
 		owner.stop()
-	assert (src / 'Profile 1' / 'Cookies').exists()
+	cookies_db = next(
+		(p for p in (src / 'Profile 1' / 'Cookies', src / 'Profile 1' / 'Network' / 'Cookies') if p.exists()),
+		None,
+	)
+	assert cookies_db is not None  # Chrome stores Cookies at Network/Cookies on Windows
 
 	monkeypatch.setattr(_local, 'chrome_user_data_dir', lambda: src)
 	browser = Browser('chrome', profile='Profile 1', headless=True, executable_path=chrome_binary)
@@ -1039,7 +1043,7 @@ async def test_chrome_profile_copy_carries_its_logins(chrome_binary, tmp_path, m
 		copy = browser._local.tmp
 	finally:
 		await browser.stop()
-	assert not copy.exists() and (src / 'Profile 1' / 'Cookies').exists()
+	assert not copy.exists() and cookies_db.exists()
 
 
 async def test_a_kept_user_data_dir_keeps_its_cookies_across_a_normal_stop(chrome_binary, tmp_path):
