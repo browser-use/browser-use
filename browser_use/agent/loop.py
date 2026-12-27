@@ -17,10 +17,10 @@ import re
 import time
 import uuid
 from collections.abc import AsyncGenerator, AsyncIterable, Awaitable, Callable, Sequence
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, suppress
 from dataclasses import dataclass, field, replace
 from datetime import date
-from typing import Annotated, Any, cast
+from typing import Annotated, Any, Literal, cast, get_origin
 
 import httpx2
 from genai_prices import calc_price
@@ -396,6 +396,10 @@ def _outputs(output_type: Any) -> list[Any]:
 		try:
 			return clean(ctx, adapter.validate_json(text))
 		except ValidationError as e:
+			# A bare no can be a Literal or StrEnum choice. Trying it for every schema would coerce it to False for bool.
+			if get_origin(output_type) is Literal or (isinstance(output_type, type) and issubclass(output_type, str)):
+				with suppress(ValidationError):
+					return clean(ctx, adapter.validate_python(text))
 			ctx.deps.rec.retry('text_schema')
 			raise ModelRetry(f'Deliver with finish or finish_from_repl; text does not match the result schema: {str(e)[:2000]}')
 
