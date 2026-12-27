@@ -173,8 +173,8 @@ def test_old_mcp_config_domain_limits_carry_over_and_a_proxy_refuses_to_start(tm
 	monkeypatch.setenv('BROWSER_USE_ALLOWED_DOMAINS', 'example.org, ')
 	assert cli._run_mcp_server() == 0
 	assert runs == [
-		{'own_browser': True, 'allowed_domains': ['example.com']},
-		{'own_browser': True, 'allowed_domains': ['example.org']},
+		{'own_browser': True, 'allowed_domains': ['example.com'], 'headless': True},
+		{'own_browser': True, 'allowed_domains': ['example.org'], 'headless': True},
 	]
 	for kwargs in runs:
 		domains = cli_mcp.CLIMCPServer(**kwargs)._browser.domains  # pyright: ignore[reportOptionalMemberAccess]
@@ -183,6 +183,33 @@ def test_old_mcp_config_domain_limits_carry_over_and_a_proxy_refuses_to_start(tm
 	(tmp_path / 'config.json').write_text(json.dumps({'browser_profile': {'p1': {**profile, 'proxy': {'server': 'http://p:8'}}}}))
 	assert cli._run_mcp_server() == 2 and len(runs) == 2
 	assert 'browser-use --mcp with a proxy' in capsys.readouterr().err
+
+
+def test_old_mcp_config_headless_carries_over_and_false_is_respected(tmp_path, monkeypatch):
+	"""An MCP client cannot pass Browser(headless=...), so --mcp must read headless from the config it already reads."""
+	import json
+
+	from browser_use import cli
+
+	runs = []
+	monkeypatch.setattr(cli, '_run_mcp_stdio_server', lambda module, **kwargs: runs.append(kwargs))
+	monkeypatch.delenv('BROWSER_USE_ALLOWED_DOMAINS', raising=False)
+	monkeypatch.setenv('BROWSER_USE_CONFIG_DIR', str(tmp_path))
+
+	profile = {'id': 'p1', 'default': True, 'headless': False}
+	(tmp_path / 'config.json').write_text(json.dumps({'browser_profile': {'p1': profile}}))
+	assert cli._run_mcp_server() == 0
+	assert runs == [{'own_browser': True, 'headless': False}]  # False is a choice, not "unset"
+
+	(tmp_path / 'config.json').write_text(json.dumps({'browser_profile': {'p1': {'id': 'p1', 'default': True}}}))
+	assert cli._run_mcp_server() == 0
+	assert runs[-1] == {'own_browser': True}  # unset keeps the current display-based default
+
+	(tmp_path / 'config.json').write_text(
+		json.dumps({'browser_profile': {'p1': {'id': 'p1', 'default': True, 'headless': 'false'}}})
+	)
+	assert cli._run_mcp_server() == 0
+	assert runs[-1] == {'own_browser': True}  # only a boolean is a choice
 
 
 def test_mcp_never_stops_or_drives_a_cloud_browser_another_server_started(fake_cloud, monkeypatch):
