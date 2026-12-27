@@ -228,7 +228,13 @@ def test_bh_runtime_dir_keeps_one_socket_per_bu_name(tmp_path):
 	env = {k: v for k, v in os.environ.items() if not k.startswith('BH_')}
 	env.update(BH_RUNTIME_DIR=str(tmp_path), BU_NAME='b', PYTHONPATH=str(ROOT))
 	r = subprocess.run(
-		[sys.executable, '-m', 'browser_use.cli', '--reload'], cwd=ROOT, env=env, capture_output=True, text=True, timeout=30
+		[sys.executable, '-m', 'browser_use.cli', '--reload'],
+		cwd=ROOT,
+		env=env,
+		capture_output=True,
+		text=True,
+		timeout=30,
+		encoding='utf-8',  # what the CLI writes; cp936, the codec of a Chinese Windows, cannot decode all of it
 	)
 	assert r.returncode == 0, r.stderr
 	assert sorted(p.name for p in tmp_path.iterdir()) == sorted(['bu-a.pid', 'bu-a.' + ep, 'bu.pid', 'bu.' + ep])
@@ -314,6 +320,7 @@ def test_an_unwritable_home_names_bh_home_instead_of_a_permission_error(tmp_path
 		cwd=tmp_path,
 		env=env,
 		text=True,
+		encoding='utf-8',  # what the server writes; cp936, the codec of a Chinese Windows, cannot decode all of it
 	)
 	assert server.stdin and server.stdout
 	try:  # stdin stays open until the call is answered: at EOF the server ends, cancelling a call in flight
