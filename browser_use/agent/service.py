@@ -606,7 +606,9 @@ class Agent:
 						)
 				if result is not None:
 					result.downloads = sorted(
-						p for p in set((self.workspace / 'downloads').glob('*')) - before if p.suffix != '.crdownload'
+						p
+						for p in set((self.workspace / 'downloads').glob('*')) - before
+						if p.suffix != '.crdownload' and p.is_file()
 					)
 				phase = loop_phase
 			finally:
