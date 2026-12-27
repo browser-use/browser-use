@@ -175,7 +175,7 @@ def test_every_workflow_pins_actions_to_a_commit_and_installs_uv_without_curl():
 	files = sorted(WORKFLOWS.iterdir())
 	assert files and all(f.suffix in ('.yml', '.yaml') for f in files), files
 	for f in files:
-		text = f.read_text()
+		text = f.read_text(encoding='utf-8')  # not the locale's codec: cp936, Chinese Windows, cannot decode every byte
 		for ref in re.findall(r'uses:\s*(\S+)', text):
 			assert ref.startswith('./') or re.fullmatch(r'[\w.-]+/[\w./-]+@[0-9a-f]{40}', ref), f'{f.name}: {ref}'
 		assert not re.search(r'curl[^\n]*\|\s*(ba)?sh', text), f.name
