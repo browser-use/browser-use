@@ -31,7 +31,7 @@
 
 <br/>
 
-This repo is our open-source browser agent. **Browser Use is stealth browser infrastructure for AI agents.** 97.6% on [Stealth Bench V2](https://browser-use.com/benchmarks/browsers) (Dec 8, 2026). #1 on [BrowserArena](https://browserarena.ai/stealth) (91%) and [ComputeSDK](https://computesdk.com/benchmarks/browsers/protected-sites) (97%).
+This repo is our open-source browser agent. **Browser Use is stealth browser infrastructure for AI agents.** 97.6% on [Stealth Bench V2](https://browser-use.com/benchmarks/browsers) (Dec 8, 2026). #1 of 5 on [BrowserArena](https://browserarena.ai/stealth) (91%, Dec 7, 2026).
 
 Give the agent a task and the model does it in a real browser by writing Python: one persistent REPL, the [browser-harness](https://github.com/browser-use/browser-harness) helpers and raw Chrome DevTools Protocol (CDP). Runs on any LLM, locally or on [Browser Use Cloud](https://cloud.browser-use.com). MIT licensed.
 
@@ -82,7 +82,9 @@ Scale browser automation with our hosted agent, stealth browsers, and infrastruc
 
 [Get started with the API ↗](https://docs.browser-use.com/cloud/agent/quickstart)
 
-New Google, GitHub, or Microsoft signups get **$1 cloud credit**.
+New Google, GitHub, Microsoft, or Apple signups get a one-time **$1 cloud credit**.
+
+SDK: `browser-use-sdk` on PyPI and npm. The npm package `browser-use` is an unofficial port, not ours.
 
 <br/>
 
@@ -94,7 +96,7 @@ Paste this prompt into Claude Code, Codex, Hermes, OpenClaw, or your favorite ag
 Install browser-use with `uv tool install browser-use==1.0.12`, run `browser-use skill install` to register the skill, and connect it to my browser. If setup or connection fails, run `browser-use --doctor` and follow its output and the error message.
 ```
 
-MCP instead of a shell: `browser-use --mcp` serves the same Python as one `browser_exec` tool (`--cli-mcp` is the same server).
+MCP instead of a shell: `browser-use --cli-mcp` serves four tools (`browser_exec`, `browser_screenshot`, `browser_login`, `browser_feedback`). `browser_exec` runs the same Python and drives the Chrome you have open, with your logins, or its own temporary Chromium when it cannot use yours. `--mcp` is the same server, except after a 0.x setup: then it keeps to its own Chromium. [MCP docs](https://docs.browser-use.com/open-source/mcp)
 
 <br/>
 
@@ -185,7 +187,7 @@ Other models: `ChatAnthropic`, `ChatGoogle` (both built in), or any Pydantic AI 
 
 <img alt="Browser Use Benchmark v2 - Mean rubric score by model and cost per task" src="https://raw.githubusercontent.com/browser-use/browser-use/main/static/hard_benchmark_v2.jpg" width="100%">
 
-This [very hard benchmark](https://github.com/browser-use/benchmark) targets the hardest browser tasks. On easier tasks, even smaller models can achieve very high success rates. Results shown are from a 60-task subset of BU Bench V2.
+This [very hard benchmark](https://github.com/browser-use/benchmark) targets the hardest browser tasks. On easier tasks, even smaller models can achieve very high success rates. Results shown are from a 60-task subset of BU Bench V2. Newer results (196 tasks, December 21, 2026): [leaderboard](https://browser-use.com/benchmarks/agents).
 
 ## Integrations, hosting, custom tools, MCP, and more on our [Docs ↗](https://docs.browser-use.com)
 
@@ -197,7 +199,7 @@ Integrated Browser Use, or hit a bug? Tell us how it went: `browser-use feedback
 
 Talk to us about:
 
-- **Security and compliance:** SOC 2, HIPAA with a BAA, GDPR, zero data retention and EU data residency.
+- **Security and compliance:** SOC 2 Type II, GDPR and custom terms. A [HIPAA BAA](https://docs.browser-use.com/cloud/hipaa) (US region), [zero data retention](https://docs.browser-use.com/cloud/zero-data-retention) and the [EU region](https://docs.browser-use.com/cloud/eu-deployment) are free and self-serve on every plan.
 - **Network control:** domain allow and block lists, network policies, egress control, your own proxies, IP allowlists and private networking.
 - **Agent controls:** tool and action restrictions, blocked downloads and uploads, and human approval for sensitive steps.
 - **Identity and access:** SSO with SAML, SCIM provisioning and role-based access.
