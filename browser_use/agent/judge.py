@@ -103,7 +103,8 @@ def _cut(value: Any, limit: int = MAX_PART_CHARS, *, tool_output: bool = False) 
 		return [_cut(v, limit, tool_output=tool_output) for v in value]
 	if isinstance(value, dict):
 		return {
-			k: _cut(v, limit, tool_output=k == 'content' and value.get('part_kind') == 'tool-return') for k, v in value.items()
+			k: _cut(v, limit, tool_output=tool_output or (k == 'content' and value.get('part_kind') == 'tool-return'))
+			for k, v in value.items()
 		}
 	return value
 

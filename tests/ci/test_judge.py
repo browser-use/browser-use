@@ -94,6 +94,23 @@ async def test_the_judge_request_is_bounded(fake_browser, tmp_path):
 	assert len(str(seen[1][-1].parts[-1].content)) < MAX_TRACE_CHARS + 2 * MAX_TASK_CHARS + 2 * MAX_PART_CHARS + 1000
 
 
+def test_trace_preserves_the_tail_of_nested_tool_results_but_not_arguments():
+	from pydantic_ai.messages import ModelRequest, ModelResponse, ToolCallPart, ToolReturnPart
+
+	from browser_use.agent.judge import MAX_PART_CHARS, trace
+
+	text = 'Saved' + 'x' * MAX_PART_CHARS + 'Reloaded: Before'
+	payload = {'rows': [{'text': text}]}
+	call = ToolCallPart('save', payload)
+	response = ToolReturnPart('save', payload, tool_call_id=call.tool_call_id)
+	lines = trace([ModelResponse(parts=[call]), ModelRequest(parts=[response])]).splitlines()
+	args, result = (json.loads(line)['parts'][0] for line in lines)
+	assert 'Reloaded:' not in args['args']['rows'][0]['text']
+	output = result['content']['rows'][0]['text']
+	assert output.startswith('Saved') and output.endswith('Reloaded: Before')
+	assert len(output) <= MAX_PART_CHARS
+
+
 async def test_a_responses_model_is_judged_streamed_at_low_effort(monkeypatch):
 	"""A gateway bu-* alias has no effort in the loop's settings (its own applies): the judge asks for low."""
 	from types import SimpleNamespace
