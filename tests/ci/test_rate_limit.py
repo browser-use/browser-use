@@ -142,6 +142,7 @@ async def test_rate_limit_resets_without_replaying_tools(tmp_path, waits, header
 		({'code': 'insufficient_quota', 'last_errors': ['nested'] * 11}, 3),
 		({'code': 'billing_hard_limit_reached', 'last_errors': ['nested'] * 11}, 3),
 		({'metadata': {'raw': json.dumps({'error': {'code': 'insufficient_quota'}})}}, 3),
+		({'metadata': {'raw': json.dumps({'error': {'message': 'Rate limit reached for test on requests per day (RPD)'}})}}, 3),
 		({'message_text': 'You exceeded your current quota, please check your plan and billing details.'}, 3),
 		({'message_text': 'Rate limit reached for test on requests per day (RPD)'}, 3),
 		({'message_text': 'Request too large for test on tokens per min (TPM)'}, 3),
@@ -151,6 +152,40 @@ async def test_rate_limit_resets_without_replaying_tools(tmp_path, waits, header
 async def test_no_extra_attempts(tmp_path, waits, options, attempts):
 	result, calls, _ = await exercise(tmp_path, 11, **options)
 	assert (result.status, len(calls), len(waits)) == ('error', attempts, attempts - 1), result.error
+
+
+@pytest.mark.parametrize('raw', ['provider busy', json.dumps({'error': {'message': 'requests per minute'}})])
+async def test_transient_upstream_limit_still_retries(tmp_path, waits, raw):
+	result, calls, _ = await exercise(tmp_path, 3, metadata={'raw': raw})
+	assert (result.status, len(calls)) == ('completed', 4)
+
+
+@pytest.mark.parametrize('period, expected', [('Minute', ('completed', 4)), ('Day', ('error', 3))])
+@pytest.mark.parametrize('repeat_message', [False, True])
+async def test_forwarded_gemini_quota(tmp_path, waits, period, expected, repeat_message):
+	message = 'You exceeded your current quota, please check your plan and billing details.'
+	violation = {'quotaId': f'GenerateRequestsPer{period}PerProjectPerModel-FreeTier'}
+	details = [
+		{'@type': 'type.googleapis.com/google.rpc.QuotaFailure', 'violations': [violation]},
+		{'@type': 'type.googleapis.com/google.rpc.RetryInfo', 'retryDelay': '9s'},
+	]
+	raw = json.dumps({'error': {'code': 429, 'message': message, 'details': details}})
+	result, calls, _ = await exercise(tmp_path, 3, message_text=message if repeat_message else 'busy', metadata={'raw': raw})
+	assert (result.status, len(calls)) == expected, result.error
+
+
+async def test_forwarded_minute_limit_does_not_override_oversized_request(tmp_path, waits):
+	raw = json.dumps({'quotaId': 'GenerateRequestsPerMinutePerProjectPerModel'})
+	result, calls, _ = await exercise(
+		tmp_path, 3, message_text='Request too large for test on tokens per min (TPM)', metadata={'raw': raw}
+	)
+	assert (result.status, len(calls)) == ('error', 3)
+
+
+async def test_deeply_nested_forwarded_error_still_retries(tmp_path, waits):
+	raw = '[' * 3000 + '0' + ']' * 3000
+	result, calls, _ = await exercise(tmp_path, 3, metadata={'raw': raw})
+	assert (result.status, len(calls)) == ('completed', 4), result.error
 
 
 @pytest.mark.parametrize('settings, client_retries', [({'max_retries': 15}, 2), (None, 15)])

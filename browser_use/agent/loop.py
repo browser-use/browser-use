@@ -484,10 +484,15 @@ def _transport_retries(model: Model) -> bool:
 _QUOTA_CODES = ('insufficient_quota', 'billing_hard_limit_reached')
 
 
+def _daily_limit(message: str) -> bool:
+	return 'requests per day' in message or 'tokens per day' in message or 'free-models-per-day' in message
+
+
 def _terminal_limit(body: object) -> bool:
 	"""Some compatible endpoints omit the quota code, leaving only the provider's message."""
 	if isinstance(body, list):
 		return any(_terminal_limit(item) for item in body)
+	per_minute = False
 	if isinstance(body, dict):
 		body = body.get('error', body)
 		if isinstance(body, dict):
@@ -496,20 +501,22 @@ def _terminal_limit(body: object) -> bool:
 			# OpenRouter forwards an upstream provider's quota error as JSON in metadata.raw.
 			metadata = body.get('metadata')
 			raw = metadata.get('raw') if isinstance(metadata, dict) else None
-			if isinstance(raw, str) and re.search(
-				r'"(?:code|type)"\s*:\s*"(?:insufficient_quota|billing_hard_limit_reached)"', raw
-			):
-				return True
+			if isinstance(raw, str):
+				if re.search(r'"(?:code|type)"\s*:\s*"(?:insufficient_quota|billing_hard_limit_reached)"', raw):
+					return True
+				# Gemini uses the same billing message for per-minute and daily limits.
+				# Prefer explicit quota dimensions over generic billing text repeated by the router.
+				if _daily_limit(raw.lower()) or re.search(r'"quotaId"\s*:\s*"[^"]*PerDay', raw):
+					return True
+				per_minute = bool(re.search(r'"quotaId"\s*:\s*"[^"]*PerMinute', raw))
 			body = body.get('message')
 	if not isinstance(body, str):
 		return False
 	message = body.lower()
 	return (
-		'exceeded your current quota, please check your plan and billing details' in message
+		(not per_minute and 'exceeded your current quota, please check your plan and billing details' in message)
 		or message.startswith('request too large for ')
-		or 'requests per day' in message
-		or 'tokens per day' in message
-		or 'free-models-per-day' in message
+		or _daily_limit(message)
 	)
 
 
