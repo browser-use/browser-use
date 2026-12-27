@@ -153,6 +153,22 @@ async def test_no_extra_attempts(tmp_path, waits, options, attempts):
 	assert (result.status, len(calls), len(waits)) == ('error', attempts, attempts - 1), result.error
 
 
+@pytest.mark.parametrize(
+	'raw, failures, expected_status, attempts',
+	[
+		(json.dumps({'error': {'message': 'Rate limit reached for test on requests per day (RPD)'}}), 11, 'error', 3),
+		(json.dumps({'error': {'message': 'Rate limit reached for test on tokens per day (TPD)'}}), 11, 'error', 3),
+		(json.dumps({'error': {'message': 'Rate limit reached for test on requests per minute (RPM)'}}), 3, 'completed', 4),
+		(json.dumps({'message': 'Request too large for test on tokens per min (TPM)'}), 11, 'error', 3),
+		(json.dumps({'error': {'message': 'busy', 'details': 'requests per day'}}), 3, 'completed', 4),
+		('not JSON', 3, 'completed', 4),
+	],
+)
+async def test_openrouter_forwarded_rate_limit_message(tmp_path, waits, raw, failures, expected_status, attempts):
+	result, calls, _ = await exercise(tmp_path, failures, metadata={'raw': raw}, message_text='Provider returned error')
+	assert (result.status, len(calls), len(waits)) == (expected_status, attempts, attempts - 1), result.error
+
+
 @pytest.mark.parametrize('settings, client_retries', [({'max_retries': 15}, 2), (None, 15)])
 async def test_sdk_cannot_exceed_inference_budget(tmp_path, waits, settings, client_retries):
 	result, calls, _ = await exercise(tmp_path, 11, settings=settings, client_retries=client_retries)
