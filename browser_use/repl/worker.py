@@ -470,7 +470,7 @@ def _http_get(url, headers, timeout, urlopen):
 	h = {'User-Agent': 'Mozilla/5.0', 'Accept-Encoding': 'gzip', **(headers or {})}
 	with urlopen(urllib.request.Request(url, headers=h), timeout=timeout) as r:
 		data = r.read()
-		if r.headers.get('Content-Encoding') == 'gzip':
+		if r.headers.get('Content-Encoding', '').strip().lower() in ('gzip', 'x-gzip'):
 			data = gzip.decompress(data)
 	try:
 		return data.decode()

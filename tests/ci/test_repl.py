@@ -856,7 +856,8 @@ def test_worker_dies_with_its_parent_mid_cell(tmp_path, how):
 	assert [b.stat().st_size for b in beats] == sizes  # both heartbeats stopped
 
 
-async def test_http_get_returns_bytes_for_binary_and_text_for_text(tmp_path):
+@pytest.mark.parametrize('encoding', ['gzip', 'GZip', 'x-gzip'])
+async def test_http_get_returns_bytes_for_binary_and_text_for_text(tmp_path, encoding):
 	"""C31: browser-harness's http_get ended in data.decode(), so a zip or PDF raised UnicodeDecodeError and the model fell
 	back to raw urllib. Binary comes back as the exact bytes; text (gzip too) as str."""
 	import gzip
@@ -864,7 +865,7 @@ async def test_http_get_returns_bytes_for_binary_and_text_for_text(tmp_path):
 	from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 	zip_bytes = b'PK\x03\x04\x14\x00\xd9\x9c\xff\x00binary'
-	bodies = {'/a.zip': (zip_bytes, {}), '/t': (gzip.compress('héllo'.encode()), {'Content-Encoding': 'gzip'})}
+	bodies = {'/a.zip': (zip_bytes, {}), '/t': (gzip.compress('héllo'.encode()), {'Content-Encoding': encoding})}
 
 	class Handler(BaseHTTPRequestHandler):
 		def do_GET(self):
