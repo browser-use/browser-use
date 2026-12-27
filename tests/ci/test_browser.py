@@ -178,6 +178,21 @@ async def test_keep_alive_cloud_downloads_land_in_each_runs_workspace(cloud, mon
 	assert await browser.stop() == []
 
 
+async def test_result_downloads_excludes_directories_and_unfinished_files(cloud, tmp_path):
+	downloads = tmp_path / 'downloads'
+	downloads.mkdir()
+	(downloads / 'existing.csv').touch()
+	code = """
+from pathlib import Path
+Path('downloads/unpacked').mkdir()
+Path('downloads/report.csv').write_text('data')
+Path('downloads/partial.crdownload').touch()
+"""
+	model, _ = script(('python', {'code': code}), ('finish', {'result': 'ok'}))
+	result = await Agent('t', model, browser=Browser(), workspace=tmp_path).run()
+	assert result.downloads == [downloads / 'report.csv']
+
+
 async def test_a_socket_path_too_long_for_the_os_names_the_path_before_anything_starts(cloud, monkeypatch, tmp_path):
 	"""M40: a long BH_HOME / XDG_CONFIG_HOME failed inside the daemon with "AF_UNIX path too long", naming no path; on
 	cloud it showed as "stopped remote browser"."""
