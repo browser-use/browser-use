@@ -173,6 +173,10 @@ def handle(argv: list[str]) -> int:
 			print(f'Error: {exc}', file=sys.stderr)
 			return 1
 
+		# stdout may be a pipe on a console whose code page lacks characters of these paths (a Chinese user name on an English
+		# Windows): the lines below must not fail the installs after them
+		if hasattr(sys.stdout, 'reconfigure'):  # a replacement for stdout need not be a TextIOWrapper
+			sys.stdout.reconfigure(errors='backslashreplace')
 		failed = False
 		for output_path in output_paths:  # one unwritable agent dir must not skip the others
 			try:

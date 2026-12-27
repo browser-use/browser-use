@@ -297,6 +297,33 @@ def test_skill_install_reads_utf8_whatever_the_locale(tmp_path):
 	assert installed == skill_text()
 
 
+def test_skill_install_keeps_going_when_stdout_cannot_encode_the_path(tmp_path):
+	"""A home directory with characters outside the console's code page (a Chinese user name on an English Windows), stdout a
+	pipe: the "Installed Browser Use skill to <path>" line raised UnicodeEncodeError, so every assistant after the first got
+	no skill and the CLI ended with a traceback."""
+	from browser_use.skills.browser_use import skill_text
+
+	bin_dir = _fake_browser_harness_tools(tmp_path, '')
+	home = tmp_path / 'home-\u5f20\u4e09'  # in neither cp1252 nor ASCII
+	(home / '.claude').mkdir(parents=True)  # a second assistant to install for, after .agents
+	env = _isolated_env(tmp_path, bin_dir, home)
+	env.update(PYTHONIOENCODING='cp1252')  # an English Windows console's code page; stdout is a pipe here
+
+	result = subprocess.run(
+		[sys.executable, '-m', 'browser_use.cli', 'skill', 'install'],
+		cwd=ROOT,
+		env=env,
+		capture_output=True,
+		timeout=30,
+	)
+
+	assert result.returncode == 0, result.stderr.decode('utf-8', 'replace')
+	for assistant in ('.agents', '.claude'):
+		installed = home / assistant / 'skills' / 'browser-use' / 'SKILL.md'
+		assert installed.read_text(encoding='utf-8') == skill_text()
+	assert result.stdout.count(b'Installed Browser Use skill to') == 2
+
+
 def test_open_source_skill_shows_only_1_0_code():
 	"""M7: the bundled open-source skill taught 0.x code that breaks on 1.0 (@sandbox, ChatGroq, BrowserProfile,
 	ChatAnthropic(temperature=...), use_vision=...)."""
