@@ -227,13 +227,14 @@ async def test_archive_is_written_redacted_and_without_images(tmp_path):
 	assert PNG not in raw and '[Image omitted from text archive]' in raw
 
 
-async def test_truncated_summary_preserves_observations_for_retry(tmp_path):
+@pytest.mark.parametrize('reason', ['length', 'content_filter', 'error'])
+async def test_incomplete_summary_preserves_observations_for_retry(tmp_path, reason):
 	inner, turns, summaries = scripted(big={3, 4})
 
 	def fn(messages, info: AgentInfo):
 		response = inner(messages, info)
 		if not info.function_tools and len(summaries) == 1:
-			response.finish_reason = 'length'
+			response.finish_reason = reason
 		return response
 
 	result = await go(tmp_path, fn, compact_at_tokens=4700)
