@@ -283,7 +283,7 @@ class ChatBrowserUse(_Chat):
 
 
 class ChatOpenAI(_Chat):
-	"""OpenAI, or any OpenAI-compatible server via base_url (DeepSeek, vLLM, Ollama, OpenRouter, ...)."""
+	"""OpenAI, or any OpenAI-compatible server via base_url (DeepSeek, vLLM, Ollama, OpenRouter, AI/ML API, ...)."""
 
 	provider = 'openai'
 
@@ -320,6 +320,12 @@ class ChatOpenAI(_Chat):
 		"""api.openai.com, judged by the hostname of the URL the client will use."""
 		return not self.url or urlparse(self.url).hostname == 'api.openai.com'
 
+	@property
+	def is_aimlapi(self) -> bool:
+		"""AI/ML API (https://api.aimlapi.com/v1), https only: AIMLAPI_API_KEY is read for this exact host and no other."""
+		url = urlparse(self.url or '')
+		return url.scheme == 'https' and url.hostname == 'api.aimlapi.com'
+
 	def pydantic_model(self) -> Any:
 		from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
 		from pydantic_ai.providers.openai import OpenAIProvider
@@ -341,7 +347,8 @@ class ChatOpenAI(_Chat):
 				provider=router,
 				profile=cast(Any, {**(router.model_profile(self.model) or {}), **compatible_profile()}),
 			)
-		provider = OpenAIProvider(api_key=self.api_key or _env_key('OPENAI_API_KEY'), base_url=self.base_url)
+		key = self.api_key or (_env_key('AIMLAPI_API_KEY') if self.is_aimlapi else None) or _env_key('OPENAI_API_KEY')
+		provider = OpenAIProvider(api_key=key, base_url=self.base_url)
 		if self.is_official:  # Responses API + server-side compaction: what we evaluate
 			return OpenAIResponsesModel(self.model, provider=provider)
 		return OpenAIChatModel(self.model, provider=provider, profile=compatible_profile())  # no OpenAI-only settings
