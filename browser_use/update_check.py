@@ -71,12 +71,12 @@ def upgrade_command() -> str:
 
 
 def _key(v: str) -> tuple[int, ...] | None:
-	"""1.0.3rc1 < 1.0.3 < 1.0.10; None for 'unknown'."""
-	m = re.match(r'(\d+)\.(\d+)(?:\.(\d+))?(?:(a|b|rc)(\d+))?', v)
+	"""1.0.3rc1 < 1.0.3 < 1.0.3.post1 < 1.0.10; None for 'unknown'."""
+	m = re.match(r'(\d+)\.(\d+)(?:\.(\d+))?(?:(a|b|rc)(\d+))?(?:\.post(\d+))?', v)
 	if not m:
 		return None
-	major, minor, patch, pre, n = m.groups()
-	return (int(major), int(minor), int(patch or 0), {'a': 0, 'b': 1, 'rc': 2}.get(pre or '', 3), int(n or 0))
+	major, minor, patch, pre, n, post = m.groups()
+	return (int(major), int(minor), int(patch or 0), {'a': 0, 'b': 1, 'rc': 2}.get(pre or '', 3), int(n or 0), int(post or 0))
 
 
 def _latest() -> str | None:
