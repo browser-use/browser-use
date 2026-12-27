@@ -87,13 +87,24 @@ class Judgement(BaseModel):
 		return gotchas[:MAX_GOTCHAS]
 
 
-def _cut(value: Any, limit: int = MAX_PART_CHARS) -> Any:
+def _cut(value: Any, limit: int = MAX_PART_CHARS, *, tool_output: bool = False) -> Any:
 	if isinstance(value, str):
-		return value if len(value) <= limit else f'{value[:limit]}... [{len(value)} chars]'
+		if len(value) <= limit:
+			return value
+		if tool_output:
+			# A long cell can start with a success toast and end with a read-back or an error contradicting it.
+			marker = f'\n[... {len(value)} chars total ...]\n'
+			tail = limit // 5
+			head = limit - tail - len(marker)
+			if head > 0:
+				return value[:head] + marker + value[-tail:]
+		return f'{value[:limit]}... [{len(value)} chars]'
 	if isinstance(value, list):
-		return [_cut(v, limit) for v in value]
+		return [_cut(v, limit, tool_output=tool_output) for v in value]
 	if isinstance(value, dict):
-		return {k: _cut(v, limit) for k, v in value.items()}
+		return {
+			k: _cut(v, limit, tool_output=k == 'content' and value.get('part_kind') == 'tool-return') for k, v in value.items()
+		}
 	return value
 
 
