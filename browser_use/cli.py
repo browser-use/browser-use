@@ -296,6 +296,10 @@ def _run_doctor() -> int:
 	from browser_use.browser.local import find_binary
 
 	_name_daemon_files()  # the daemon this checks is the one the next call would use
+	# stdout may be a pipe on a console whose code page lacks characters of these paths (a Chinese user name on an
+	# English Windows): the report below must not fail on its local browser line
+	if isinstance(sys.stdout, TextIOWrapper):  # a replacement for stdout need not be one
+		sys.stdout.reconfigure(errors='backslashreplace')
 	print(f'browser-use {_browser_use_version()} (browser-harness {admin._version()}), Python {platform.python_version()}')
 	try:
 		local = find_binary()

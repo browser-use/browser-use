@@ -119,6 +119,36 @@ def test_browser_use_doctor_names_browser_use_install_once_for_snap_and_for_no_b
 		assert 'browser-harness' not in line, line  # `browser-harness doctor --fix-snap` is not on a uv tool install's PATH
 
 
+def test_browser_use_doctor_prints_a_browser_path_the_console_code_page_lacks(monkeypatch):
+	"""Windows: a redirected stdout is written with the ANSI code page (cp1252 on an en-US Windows), and a browser under a
+	user name outside it made the `local browser` line raise UnicodeEncodeError: the doctor exited with a traceback
+	instead of a report. The skill installer had the same failure (#6842)."""
+	import io
+
+	from browser_harness import admin
+
+	import browser_use.browser.browser as browser_module
+	import browser_use.browser.local as local_module
+	from browser_use import cli
+
+	monkeypatch.setenv('BROWSER_USE_API_KEY', 'k')
+	monkeypatch.setattr(browser_module, '_name_daemon_files', lambda: None)
+	monkeypatch.setattr(admin, '_chrome_running', lambda: False)
+	monkeypatch.setattr(admin, 'daemon_alive', lambda: False)
+	path = 'C:\\Users\\张伟\\AppData\\Local\\ms-playwright\\chromium-1194\\chrome-win64\\chrome.exe'  # 张伟 has no cp1252 byte
+	monkeypatch.setattr(local_module, 'find_binary', lambda *_a, **_k: path)
+	raw = io.BytesIO()
+	monkeypatch.setattr(sys, 'stdout', io.TextIOWrapper(raw, encoding='cp1252', write_through=True))  # what a pipe gets there
+
+	assert cli._run_doctor() == 0
+
+	lines = raw.getvalue().decode('cp1252').splitlines()
+	assert (
+		lines[1] == r'  local browser   C:\Users\\u5f20\u4f1f\AppData\Local\ms-playwright\chromium-1194\chrome-win64\chrome.exe'
+	)
+	assert lines[-1].startswith('  cloud key')  # the report ran to its end
+
+
 def test_browser_use_doctor_fix_snap_names_browser_use():
 	result = _run_browser_use_cli('doctor', '--fix-snap')
 
