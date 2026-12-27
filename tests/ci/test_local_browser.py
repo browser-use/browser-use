@@ -365,7 +365,13 @@ def test_dirs_left_by_dead_processes_are_swept_and_live_ones_kept(tmp_path):
 	unowned.mkdir()
 	young.mkdir()
 	(young / _local.OWNER).write_bytes(b'')
-	_local.sweep_stale_dirs(tmp_path)
+	# on Windows a venv's python.exe only starts the real Python, which can keep its lock a moment after proc.wait()
+	deadline = time.monotonic() + 10
+	while True:
+		_local.sweep_stale_dirs(tmp_path)
+		if not dead.exists() or time.monotonic() > deadline:
+			break
+		time.sleep(0.05)
 	assert not dead.exists() and unowned.exists() and young.exists()
 
 
