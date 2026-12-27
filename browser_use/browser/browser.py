@@ -311,16 +311,22 @@ def json_page_copies(log: Path | list[dict]) -> set[str]:
 	records = log
 	pages = {_no_query(str(r['json_page'])) for r in records if r.get('json_page')}
 	taken: set[str] = set()
+	next_number: dict[str, int] = {}
 	copies: set[str] = set()
 	for r in records:
 		if not r.get('name'):
 			continue
 		name = str(r['name'])
-		listed, stem, suffix = name, Path(name).stem, Path(name).suffix
-		for i in range(1, 10_000):
-			if listed not in taken:
-				break
-			listed = f'{stem} ({i}){suffix}'
+		listed = name
+		if listed in taken:
+			# Names never become free during this pass. Still check for explicitly numbered downloads.
+			path = Path(name)
+			stem, suffix = path.stem, path.suffix
+			for i in range(next_number.get(name, 1), 10_000):
+				listed = f'{stem} ({i}){suffix}'
+				if listed not in taken:
+					next_number[name] = min(i + 1, 9999)
+					break
 		taken.add(listed)
 		url = str(r.get('url') or '')
 		base = re.sub(r'%20\(\d+\)$', '', url.removesuffix('.json'))  # the cloud numbers a repeated copy's URL too

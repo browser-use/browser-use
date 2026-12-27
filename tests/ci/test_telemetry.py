@@ -185,7 +185,8 @@ def posthog(monkeypatch, tmp_path):
 			pass
 
 	server = ThreadingHTTPServer(('127.0.0.1', 0), Capture)
-	threading.Thread(target=server.serve_forever, daemon=True).start()
+	# shutdown waits for the next poll. The default adds up to half a second per test.
+	threading.Thread(target=server.serve_forever, kwargs={'poll_interval': 0.02}, daemon=True).start()
 	config = tmp_path / 'config'
 	monkeypatch.setattr(service, 'POSTHOG_HOST', f'http://127.0.0.1:{server.server_address[1]}')
 	monkeypatch.setenv('ANONYMIZED_TELEMETRY', 'true')
