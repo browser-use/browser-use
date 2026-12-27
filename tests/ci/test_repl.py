@@ -623,6 +623,19 @@ async def test_finish_from_repl_delivers_a_pydantic_model_as_json(tmp_path):
 	assert json.loads(r['value']) == [{'title': 'x', 'points': 3}], r
 
 
+async def test_finish_from_repl_keeps_variables_after_a_serialization_error(tmp_path):
+	"""A tuple key cannot be sent as JSON. The agent can retry with a different expression using the same data."""
+	repl = Repl(tmp_path)
+	try:
+		assert (await repl.call('exec', 'totals = {("Paris", "Monday"): 42}', 30))['error'] is None
+		failed = await repl.call('eval', 'totals', 30)
+		retry = await repl.call('eval', 'sum(totals.values())', 30)
+	finally:
+		await repl.close()
+	assert failed['error_type'] == 'TypeError' and failed['value'] is None, failed
+	assert retry['error'] is None and retry['value'] == '42', retry
+
+
 async def test_checkpoint_saves_a_pydantic_model_as_json(tmp_path):
 	"""Same root as Fable r3-3: checkpoint() serialized non-JSON values with str(), so a checkpointed model became
 	the string "title='x' points=3" in the file and in result.partial."""
