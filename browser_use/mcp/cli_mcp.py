@@ -734,6 +734,7 @@ class CLIMCPServer:
 			threading.Thread(target=run, args=(self._run_cell, cell, code), daemon=True, name='browser-exec').start()
 		waited = [cell] if cell else earlier
 		await asyncio.to_thread(lambda: [c.done.wait(max(0.0, deadline - time.monotonic())) for c in waited])
+		captcha = await asyncio.to_thread(captcha_note)
 		blocks, failed = [], False
 		if cell is not None:
 			blocks.append(_clipped(cell.new_output()) or '(no output)')
@@ -763,7 +764,7 @@ class CLIMCPServer:
 		if note:
 			blocks.append(note)
 		# its own block too: a solve running means wait with solve_captcha(), not reload. Same daemon the code drove.
-		if captcha := await asyncio.to_thread(captcha_note):
+		if captcha:
 			blocks.append(captcha)
 		return types.CallToolResult(content=[types.TextContent(type='text', text=b) for b in blocks], is_error=failed)
 
