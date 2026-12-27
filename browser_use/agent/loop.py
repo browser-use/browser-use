@@ -19,6 +19,7 @@ import uuid
 from collections.abc import AsyncGenerator, AsyncIterable, Awaitable, Callable, Sequence
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field, replace
+from datetime import date
 from typing import Annotated, Any, cast
 
 import httpx2
@@ -576,6 +577,22 @@ class BrowserLoop(AbstractCapability[Session]):
 			return await handler(request_context)
 		finally:
 			hooks.remove(count)
+
+	async def after_model_request(
+		self, ctx: RunContext[Session], *, request_context: ModelRequestContext, response: ModelResponse
+	) -> ModelResponse:
+		# pydantic-ai 2.80 raises IncompleteToolCall for a tool call the token limit cut off, ending the run:
+		# re-prompting at the same limit would only cut it off again. Here the model can send a shorter cell
+		# instead (bu-pi answers the bad call and goes on; max_steps bounds it), so the call takes the normal
+		# validation path and its retry prompt, as it did before 2.80.
+		if response.finish_reason == 'length' and response.parts and isinstance(call := response.parts[-1], ToolCallPart):
+			try:
+				call.args_as_dict(raise_if_invalid=True)
+			except (ValueError, AssertionError):  # malformed JSON or a non-object
+				return replace(response, finish_reason='tool_call')
+			if not call.args:
+				return replace(response, finish_reason='tool_call')
+		return response
 
 	async def before_model_request(self, ctx: RunContext[Session], request_context: ModelRequestContext):
 		s = ctx.deps
@@ -1241,6 +1258,8 @@ async def _compact(s: Session, messages: list[ModelMessage], request_context: Mo
 		model_settings=cast(Any, settings),
 	)
 	s.summaries.append(response)
+	if response.finish_reason == 'length':
+		raise ValueError('the summary reached the output limit')
 	if not response.text or not response.text.strip():
 		raise ValueError('the summary is empty')
 	path = s.repl.workspace / '.browser-use' / 'context' / f'{uuid.uuid4()}.json'
@@ -1480,6 +1499,21 @@ def gateway_charge(m: ModelResponse) -> float | None:
 	return parse_usd(((m.provider_details or {}).get('browser_use') or {}).get('charge_usd'))
 
 
+def _is_snapshot(served: str, requested: str) -> bool:
+	if not served.startswith(requested + '-'):
+		return False
+	suffix = served[len(requested) + 1 :]
+	if re.fullmatch(r'[0-9]{4}', suffix):  # legacy MMDD snapshots such as gpt-4-0613
+		suffix = '2000' + suffix
+	if not re.fullmatch(r'[0-9]{8}|[0-9]{4}-[0-9]{2}-[0-9]{2}', suffix):
+		return False
+	try:
+		date.fromisoformat(suffix)
+	except ValueError:
+		return False
+	return True
+
+
 def usage_and_cost(messages: list[ModelMessage], model_ref: str) -> tuple[dict[str, int], float | None]:
 	"""Tokens and USD cost of these messages. A gateway response's cost is what the gateway charged (browser_use.charge_usd);
 	others are priced by genai-prices. Cost is None when any request has no known price, and for a gateway model
@@ -1510,7 +1544,7 @@ def usage_and_cost(messages: list[ModelMessage], model_ref: str) -> tuple[dict[s
 			# gemini-3.5-flash, served and billed as gemini-3.6-flash). The requested name only when the answer names no
 			# model or a snapshot of the requested one (gpt-4.1 -> gpt-4.1-2025-04-14): another model's price is a guess.
 			served = m.model_name
-			names = [served] if served and not served.startswith(model_ref) else [served, model_ref]
+			names = [served] if served and not _is_snapshot(served, model_ref) else [served, model_ref]
 			for name in dict.fromkeys(filter(None, names)):
 				try:
 					cost += float(calc_price(u, model_ref=name, provider_id=provider).total_price)  # cache writes too

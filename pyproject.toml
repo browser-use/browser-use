@@ -18,9 +18,9 @@ classifiers = [
 dependencies = [
     "browser-harness==0.1.16",
     "pydantic==2.14.3",
-    "pydantic-ai-slim[openai,anthropic,google]==2.66.0",
+    "pydantic-ai-slim[openai,anthropic,google]==2.80.0",
     "google-genai==2.34.0",
-    "genai-prices==0.2.1",
+    "genai-prices==0.2.4",
     "idna==3.20",
     "pillow==13.0.0",
     "python-dotenv==1.2.4",
@@ -119,11 +119,19 @@ filterwarnings = ["ignore::DeprecationWarning"]
 allow-direct-references = true
 
 [tool.uv]
-# Supply-chain freeze: uv.lock resolves only packages published before this time.
+# Supply-chain freeze: uv.lock resolves packages published before this time unless listed below.
 # Move it forward on purpose (uv lock --upgrade), never implicitly.
 exclude-newer = "2026-11-09T09:48:30Z"
-# browser-harness 0.1.14 was published 2026-11-24 08:17 UTC; only it moves past the freeze.
-exclude-newer-package = { browser-harness = "2026-12-07T05:00:00Z" }
+
+[tool.uv.exclude-newer-package]
+# Keep pre-commit on the patched filelock 4.3.0 release via virtualenv.
+filelock = "2026-11-22T02:16:00Z"
+browser-harness = "2026-12-07T05:00:00Z"
+# Pydantic AI 2.80.0 fixes both CVEs in #6775 and raises the genai-prices and openai minimums.
+pydantic-ai-slim = "2026-12-09T02:00:00Z"
+pydantic-graph = "2026-12-09T02:00:00Z"
+genai-prices = "2026-11-17T20:00:00Z"
+openai = "2026-11-12T20:00:00Z"
 
 [dependency-groups]
 dev = [
