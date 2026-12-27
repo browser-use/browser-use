@@ -369,6 +369,33 @@ def test_dirs_left_by_dead_processes_are_swept_and_live_ones_kept(tmp_path):
 	assert not dead.exists() and unowned.exists() and young.exists()
 
 
+@pytest.mark.skipif(sys.platform != 'win32' and os.geteuid() == 0, reason='root deletes files in a read-only dir')
+def test_a_dir_a_file_lock_kept_at_stop_is_swept_later(tmp_path, monkeypatch):
+	"""Windows: Chrome's helper processes hold chrome.log (their stderr) and profile files a moment after the browser
+	exits, so stop() could not delete them. Its rmtree deleted OWNER first, and sweep_stale_dirs never deletes a dir
+	without one: every such stop left the profile copy (cookies, saved passwords) in the temp dir for good."""
+	import tempfile
+
+	monkeypatch.setattr(tempfile, 'tempdir', str(tmp_path))
+	lb = _local.LocalBrowser()
+	profile = lb.tmp / 'profile'
+	profile.mkdir()
+	(profile / 'Cookies').write_bytes(b'')
+	held = open(profile / 'Cookies', 'rb')  # Windows deletes no file a process holds open
+	if sys.platform != 'win32':
+		profile.chmod(0o500)  # POSIX deletes open files: a read-only dir keeps its files instead
+	try:
+		lb.stop()
+		assert lb.tmp.exists() and (lb.tmp / _local.OWNER).exists(), sorted(p.name for p in lb.tmp.glob('*'))
+	finally:
+		held.close()
+		profile.chmod(0o700)
+	old = time.time() - 3600
+	os.utime(lb.tmp / _local.OWNER, (old, old))
+	_local.sweep_stale_dirs(tmp_path)
+	assert not lb.tmp.exists()
+
+
 def test_snap_chromium_is_refused_with_the_fix(tmp_path, monkeypatch):
 	"""Snap confinement hides our /tmp profile: the browser never reports a DevTools port (a 30 s timeout)."""
 	wrapper = tmp_path / 'chromium-browser'  # Ubuntu's /usr/bin/chromium-browser
