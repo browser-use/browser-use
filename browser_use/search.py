@@ -74,7 +74,10 @@ class WebSearch:
 			with urlopen_keyed(request, SEARCH_TIMEOUT_S) as r:
 				text = r.read().decode('utf-8', 'replace')
 		except urllib.error.HTTPError as e:
-			detail = self._clean(e.read().decode('utf-8', 'replace')[:300])
+			try:
+				detail = self._clean(e.read().decode('utf-8', 'replace')[:300])
+			except (OSError, http.client.HTTPException):  # the body broke off: the status alone is the answer
+				detail = self._clean(str(e.reason))
 			budget = ' (run out of budget)' if e.code == 402 else ''
 			raise SearchError(f'Search failed: HTTP {e.code}{budget}: {detail}') from None
 		except (TimeoutError, urllib.error.URLError) as e:
