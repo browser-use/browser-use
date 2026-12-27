@@ -326,6 +326,20 @@ def test_invalid_urls_are_blocked():
 		assert not ok(url, ['example.com']), url
 
 
+def test_scheme_relative_urls_are_matched_on_their_host():
+	"""'//evil.com' inherits the current page's scheme in the browser, so it is a web navigation to evil.com:
+	prohibited_domains let it through because the parsed scheme is '' and a bare pattern only matches http/https."""
+	assert not ok('//evil.com/x', prohibited=['evil.com'])
+	assert not ok('//sub.evil.com/x', prohibited=['evil.com'])
+	assert not ok(' //evil.com/x', prohibited=['evil.com'])
+	assert ok('//good.com/x', prohibited=['evil.com'])
+	assert ok('//example.com/x', ['example.com'])
+	assert not ok('//evil.com/x', ['example.com'])
+	# The inherited scheme is unknown here: a scheme-specific pattern cannot vouch for it either way.
+	assert not ok('//example.com/x', ['https://example.com'])
+	assert not ok('//evil.com/x', prohibited=['http://evil.com'])
+
+
 # Fixed or added in 1.0
 
 

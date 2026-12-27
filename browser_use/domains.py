@@ -279,9 +279,15 @@ class DomainRules:
 			return f'blocked: {url[:100]!r} is a file: URL or has no host, and the browser is limited to {self._scope()}'
 		if self.block_ips and is_ip(u.host):
 			return f'blocked: {u.host} is an IP address (block_ip_addresses=True)'
+		# '//evil.com' inherits the current page's scheme, unknown here: allowed only if allowed as http and as
+		# https, prohibited if prohibited as either. Its parsed scheme '' matched no bare pattern, so a
+		# prohibited host passed this check and only the browser-level guard caught the navigation.
+		candidates = [u._replace(scheme=s) for s in WEB] if not u.scheme else [u]
 		if self.allowed:
-			return None if self._matches(u) else f'blocked: {u.host} is not in allowed_domains ({self._list(self.allowed)})'
-		if self.prohibited and self._matches(u):
+			if all(self._matches(c) for c in candidates):
+				return None
+			return f'blocked: {u.host} is not in allowed_domains ({self._list(self.allowed)})'
+		if self.prohibited and any(self._matches(c) for c in candidates):
 			return f'blocked: {u.host} is in prohibited_domains ({self._list(self.prohibited)})'
 		return None
 
