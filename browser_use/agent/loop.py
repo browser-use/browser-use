@@ -1496,7 +1496,8 @@ def build_agent(
 
 def gateway_charge(m: ModelResponse) -> float | None:
 	"""USD the Browser Use gateway charged for this response (browser_use.charge_usd, a decimal string)."""
-	return parse_usd(((m.provider_details or {}).get('browser_use') or {}).get('charge_usd'))
+	meta = (m.provider_details or {}).get('browser_use')
+	return parse_usd(meta.get('charge_usd')) if isinstance(meta, dict) else None
 
 
 def _is_snapshot(served: str, requested: str) -> bool:
