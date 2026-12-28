@@ -716,7 +716,11 @@ async def test_mcp_a_local_browser_that_cannot_attach_is_one_tool_error_naming_t
 
 
 def _desktop_with_chrome(monkeypatch):
+	from browser_harness import daemon
+
 	from browser_use.browser import local
+
+	monkeypatch.setattr(daemon, 'PROFILES', [])
 
 	monkeypatch.setattr(local, 'has_display', lambda: True)
 	monkeypatch.setenv('BH_CHROME_PATH', sys.executable)  # an installed browser, as far as find_binary can tell
@@ -885,6 +889,7 @@ def _setup_fails(monkeypatch, error: str = 'remote-debugging-setup: none of your
 		'CDP WS handshake failed: timed out during opening handshake',
 		'connection timed out',
 		'CDP WS handshake failed: connection closed',
+		'CDP WS handshake failed -- remote browser WebSocket connection failed.',
 	],
 )
 async def test_mcp_suggests_manual_consent_before_retrying_local_chrome(monkeypatch, reason):
@@ -901,7 +906,9 @@ async def test_mcp_suggests_manual_consent_before_retrying_local_chrome(monkeypa
 	for name, args in [('browser_exec', {'code': 'print("ran")'}), ('browser_screenshot', {})]:
 		result = await handler(None, types.CallToolRequestParams(name=name, arguments=args))
 		text = result.content[0].text
-		assert result.is_error and 'Allow' in text and 'retry' in text and 'user confirms' in text
+		assert result.is_error and 'chrome://inspect/#remote-debugging' in text
+		assert 'click Allow only if they recognize this request' in text
+		assert 'Only retry the tool after the user confirms' in text
 		assert all(
 			word not in text
 			for word in ('ran', 'permission-blocked', 'declined', 'did not approve', 'browser_login', 'start_remote_daemon')

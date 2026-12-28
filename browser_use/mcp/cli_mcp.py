@@ -255,7 +255,7 @@ def _attach_chrome() -> None:
 			reason = 'Connecting to local Chrome timed out.'
 		elif str(e).startswith(('permission-blocked:', 'handshake-wait:')):
 			reason = 'Local Chrome has not connected.'
-		elif str(e).startswith('CDP WS handshake failed:'):
+		elif str(e).startswith('CDP WS handshake failed'):
 			reason = 'Local Chrome failed to connect (CDP WebSocket handshake failed).'
 		else:
 			raise
