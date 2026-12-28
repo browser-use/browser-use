@@ -41,6 +41,25 @@ async def go(env, tmp_path, steps, **kw):
 	return result, seen
 
 
+async def test_cancelled_run_restores_previous_recorder(tmp_path):
+	import asyncio
+
+	session = Session(repl=FakeRepl(tmp_path))
+	previous = Session(repl=FakeRepl(tmp_path)).rec
+
+	async def cancelled_model(messages, info: AgentInfo):
+		assert loop.CURRENT.get() is session.rec
+		raise asyncio.CancelledError
+
+	token = loop.CURRENT.set(previous)
+	try:
+		with pytest.raises(asyncio.CancelledError):
+			await run(build_agent(FunctionModel(cancelled_model)), 'task', session, 'function:x')
+		assert loop.CURRENT.get() is previous
+	finally:
+		loop.CURRENT.reset(token)
+
+
 async def test_browser_screenshot_and_finish_from_repl(daemon, tmp_path):
 	result, seen = await go(
 		daemon,
