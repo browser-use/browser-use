@@ -67,14 +67,14 @@ Do not attempt to QA with anything other than `browser-use` + a cloud browser.
    - **No vision (text-only)?** → use **v2 cloud agents for every flow** (one v2 task per flow, each with `judge` + a 1–5 `structuredOutput`), per `references/browser-use-v2.md`. Skip the single-flow/subagent split below — it's v2 regardless of scale. Tunnel a `localhost` target and pass the public `startUrl`.
    - **Vision, one flow** → drive **`browser-use` directly** per `references/methodology.md`: resolve the key, tunnel localhost, and run the test loop with the field-tested gotchas (host-header rewrite, proxy-off, per-tab interstitial header, CORS-pinned APIs).
    - **Vision, many flows → fan out, one subagent per flow:**
-     - **v2 agents (recommended)** → per `references/browser-use-v2.md`, create one task per flow (each with `judge` + a 1–5 `structuredOutput` schema), poll them all, and collect the verdicts. A `localhost` target still needs a tunnel (the cloud agent can't reach localhost) — tunnel it and pass the public `startUrl`.
-     - **Claude subagents** → spawn one Agent per flow, each following `references/methodology.md` with `browser-use`.
+     - Before dispatch, the parent starts and verifies one tunnel per local port (methodology step 1). Pass its public URL to every dependent flow. For public sites use the original URL.
+     - **v2 agents (recommended)** → per `references/browser-use-v2.md`, create one task per flow (each with `judge` + a 1–5 `structuredOutput` schema), poll them all, and collect the verdicts. Use the public URL as `startUrl`.
+     - **Claude subagents** → give each Agent a unique `BU_NAME` and the public URL. Follow `references/methodology.md`, skip tunnel setup, and stop only that flow’s browser.
 
    *Whenever you use the v2 backend (either the no-vision case or the recommended fan-out): as each task is created, open its dashboard thread `https://cloud.browser-use.com/thread/{sessionId}` (the **session id** from the create response — not the task id) in the user's local Chrome so they can watch the agent run — the reference's `open_local(...)` helper does this. Always print the URL too.*
 3. **Tear down** what you started — stop **everything you opened**, on every path:
-   - **Tunnel** — if you tunneled a `localhost` target, kill the tunnel process. This applies to **every** path that tunnels, **v2 included** (a v2 run against localhost still starts a tunnel) — don't leave it orphaned.
-   - **Cloud browser** — the one-flow / Claude paths drive a `browser-use` cloud browser; stop it with `stop_remote_daemon(name)`.
-   - A v2 task against a **public** URL has nothing to tear down (its one-off session auto-closes); a v2 task against **localhost** still leaves the tunnel, so close that.
+   - Each flow stops its own cloud browser with `stop_remote_daemon(name)`. One-off v2 sessions close automatically.
+   - Only the tunnel owner closes it, after all dependent subagents and v2 tasks finish, including on error. Public targets need no tunnel.
 4. **Return the verdict**: lead with `Score: N/5`, then task, result, what worked, issues (tagged), edge cases, and evidence — per the rubric and output format in `references/methodology.md`. **Fanning out?** Give a per-flow `Score: N/5` line and an **overall score that reflects the weakest critical path** (don't average a broken flow up because others passed).
 5. **Send feedback** on Browser Use itself (not the app under test), good or bad, every time: `browser-use feedback --category other "kind: integration_report ..."`. Line 1 is `kind: integration_report | feature_request | bug`, then one line each for what you built, how you tested it, what worked, problems you hit, docs that were wrong or missing, any feature you looked for and could not find, and what else you tried or compared us to (another browser tool, provider or local Chrome) and why. No keys, passwords or customer data.
 

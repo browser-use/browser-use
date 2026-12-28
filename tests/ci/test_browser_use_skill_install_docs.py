@@ -75,14 +75,42 @@ def test_docs_install_browser_use_skill_from_package_alias():
 	assert 'raw.githubusercontent.com/browser-use/browser-harness/main/SKILL.md' not in readme
 
 
-def test_cloud_v4_reference_scopes_workspace_file_listing():
-	api_v4 = (ROOT / 'skills' / 'cloud' / 'references' / 'api-v4.md').read_text(encoding='utf-8')
+def test_cloud_skill_is_short_v4_only_and_always_stops_what_it_starts():
+	"""The cloud skill named a wrong default model, a removed product, Selenium code that cannot attach and a 15-minute
+	limit that no longer exists, spread over 11 reference files."""
+	cloud = ROOT / 'skills' / 'cloud'
+	skill = (cloud / 'SKILL.md').read_text(encoding='utf-8')
 
-	assert 'client.workspaces.files(workspace.id)' in api_v4
-	assert 'client.workspaces.files()' not in api_v4
-	python_examples = re.findall(r'```python\n(.*?)```', api_v4, flags=re.DOTALL)
-	assert python_examples
-	assert all('BrowserUse' in example for example in python_examples if 'client.' in example)
+	assert [p.name for p in cloud.iterdir()] == ['SKILL.md']
+	assert len(skill) < 6000  # about 1,500 tokens
+	assert skill.startswith('---\nname: cloud\n')
+
+	for stale in (
+		'gpt-5.6-luna',
+		'15 minutes',
+		'debugger_address',
+		'client.skills',
+		'client.marketplace',
+		'api.browser-use.com/mcp',
+		'retry_with_browser_use_agent',
+		'browser-use.com/api/v2',
+		'browser_use_sdk import',
+		'browser_use_sdk.v3',
+		'references/',
+	):
+		assert stale not in skill, stale
+
+	assert 'Use the CDP URL unchanged and treat it as a secret' in skill
+
+	examples = re.findall(r'```python\n(.*?)```', skill, flags=re.DOTALL)
+	assert len(examples) == 2
+	for example in examples:
+		compile(example, 'SKILL.md', 'exec')
+		assert 'from browser_use_sdk.v4 import BrowserUse' in example
+	assert re.search(r'finally:\n\s+client\.browsers\.stop\(session\.id\)', examples[0])
+	assert re.search(r'except BaseException:\n\s+client\.runs\.cancel\(run\.id\)', examples[1])
+	assert re.search(r'connect_over_cdp\(session\.cdp_url\)\n\s+except Exception:.*\n.* from None', examples[0])
+	assert 'waitForCompletion(id, { timeout: 600_000 })' in skill  # milliseconds; Python waits in seconds
 
 
 def test_remote_browser_skill_uses_current_cli():
