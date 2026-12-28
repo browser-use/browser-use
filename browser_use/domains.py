@@ -180,7 +180,9 @@ def pattern_matches(pattern: str, u: Url, subdomains: bool = False) -> bool:
 	h = canonical_host(p_host)
 	if subdomains:
 		return u.host == h or u.host.endswith(f'.{h}')
-	return u.host == h or (p_host.count('.') == 1 and u.host == f'www.{h}')  # 0.x _is_root_domain: www for a.b only
+	return u.host == h or (
+		p_host.count('.') == 1 and not is_ip(h) and u.host == f'www.{h}'
+	)  # 0.x _is_root_domain: www for a.b only
 
 
 def is_ip(host: str) -> bool:
@@ -249,7 +251,7 @@ class DomainRules:
 				return None
 			h = canonical_host(p_host)
 			hosts.add(h)
-			if www and p_host.count('.') == 1:
+			if www and p_host.count('.') == 1 and not is_ip(h):
 				hosts.add(f'www.{h}')
 		return frozenset(hosts)
 

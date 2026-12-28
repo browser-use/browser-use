@@ -364,6 +364,13 @@ def test_a_bare_ipv6_pattern_is_not_read_as_host_and_port():
 	assert ok('http://[2001:db8::1]/', ['2001:db8::1']) and not ok('http://[2001:db8::2]/', ['2001:db8::1'])
 
 
+def test_shorthand_ipv4_pattern_does_not_allow_www_prefix():
+	assert ok('http://127.0.0.1/', ['127.1'])
+	assert not ok('http://www.127.0.0.1/', ['127.1'])
+	assert ok('http://1.0.0.2/', ['1.2'])
+	assert not ok('http://www.1.0.0.2/', ['1.2'])
+
+
 def test_scheme_patterns_compare_hosts_not_string_prefixes():
 	"""0.x matched 'https://example.com' as a string prefix: https://example.com.evil.com and
 	https://example.com@evil.com passed."""
