@@ -246,6 +246,9 @@ async def judge_cached(
 	else:
 		messages = [*history, ModelRequest(parts=[UserPromptPart(content)], instructions=instructions)]
 	model = agent.model
+	judge_params = replace(params, allow_text_output=True)
+	if hasattr(model, 'prepare_messages'):
+		messages = model.prepare_messages(messages, judge_params)
 	if isinstance(model, OpenAIResponsesModel):
 		model = StreamedRequest(model)
 	try:
@@ -254,7 +257,7 @@ async def judge_cached(
 				cast(Any, model),
 				messages,
 				model_settings=cast(Any, _cached_settings(agent)),
-				model_request_parameters=replace(params, allow_text_output=True),
+				model_request_parameters=judge_params,
 			)
 	except Exception as e:  # the class and HTTP status only: a provider's message can quote what it was sent
 		status = getattr(e, 'status_code', None)

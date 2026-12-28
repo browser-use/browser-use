@@ -364,3 +364,49 @@ def test_a_hidden_tab_is_not_captured(monkeypatch):
 	monkeypatch.setattr(browser_module, '_daemon_request', daemon)
 	assert Browser(local=True)._screenshot(10) is None
 	assert asked == ['Runtime.evaluate']  # never activated, never captured
+
+
+async def test_judge_cached_runs_prepare_messages_before_model_request():
+	"""judge_cached calls model.prepare_messages so its request prefix matches the agent loop's."""
+	from dataclasses import replace
+	from types import SimpleNamespace
+
+	from pydantic_ai.messages import ModelRequest, ModelResponse, TextPart, UserPromptPart
+	from pydantic_ai.models import Model, ModelRequestParameters
+
+	from browser_use.agent.judge import judge_cached
+
+	seen_messages = []
+	prepared_calls = []
+
+	class PreparingModel(Model):
+		@property
+		def model_name(self) -> str:
+			return 'preparing-test-model'
+
+		@property
+		def system(self) -> str:
+			return 'test'
+
+		def prepare_messages(self, messages, model_request_parameters=None):
+			prepared_calls.append(len(messages))
+			return [replace(m, instructions='prepared-prefix') if isinstance(m, ModelRequest) else m for m in messages]
+
+		async def request(self, messages, model_settings, model_request_parameters):
+			seen_messages.append(messages)
+			return ModelResponse(parts=[TextPart(json.dumps(VERDICT))])
+
+	history = [
+		ModelRequest(parts=[UserPromptPart('start')], instructions='raw-prefix'),
+		ModelResponse(parts=[TextPart('done')]),
+	]
+	loop_agent = SimpleNamespace(model=PreparingModel(), model_settings={})
+	result = AgentHistoryList('completed', 'done', 'done', 1, 1.0, {}, None, None, None, [], True)
+
+	judgement, responses = await judge_cached(loop_agent, history, ModelRequestParameters(), 'find the price', result, None, {})
+
+	assert judgement == Judgement(**VERDICT)
+	assert len(responses) == 1
+	assert prepared_calls == [3]
+	assert seen_messages[0][0].instructions == 'prepared-prefix'
+	assert seen_messages[0][-1].instructions == 'prepared-prefix'
