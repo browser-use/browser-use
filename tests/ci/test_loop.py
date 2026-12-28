@@ -92,6 +92,25 @@ async def test_cell_timeout_restarts_worker_keeps_files(daemon, tmp_path):
 	assert 'ValueError: boom' in [p for p in seen[3].parts if isinstance(p, ToolReturnPart)][0].content[0]
 
 
+async def test_external_timeout_restores_the_callers_recorder(tmp_path):
+	import asyncio
+
+	from browser_use.telemetry.recorder import CURRENT
+
+	session = Session(repl=FakeRepl(tmp_path))
+	previous = CURRENT.get()
+
+	async def cancel_during_request(messages, info):
+		assert CURRENT.get() is session.rec
+		deadline.reschedule(asyncio.get_running_loop().time())
+		await asyncio.Event().wait()
+
+	with pytest.raises(TimeoutError):
+		async with asyncio.timeout(None) as deadline:
+			await run(build_agent(FunctionModel(cancel_during_request)), 'task', session, 'function:test')
+	assert CURRENT.get() is previous
+
+
 async def test_timeout_returns_partial(daemon, tmp_path):
 	import asyncio
 
