@@ -11,6 +11,7 @@ import os
 import subprocess
 import sys
 import threading
+import time
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -25,6 +26,10 @@ FAKE_KEY = 'bu_' + 'f' * 40  # shaped like a real key, so the redaction rule wou
 class FakeAuthServer:
 	def __init__(self, auto_approve: bool):
 		self.auto_approve = auto_approve
+		self.device_approved = False  # what approving the device code on any device does
+		self.device_expires_in: int | None = None
+		self.device_starts: list[dict] = []
+		self.device_polls = 0
 		self.starts: list[dict] = []
 		self.tokens: list[dict] = []
 		owner = self
@@ -40,9 +45,20 @@ class FakeAuthServer:
 						200, {'authorization_uri': f'{owner.url}/device/authorize?state={body["state"]}', 'expires_in': 600}
 					)
 				elif self.path == '/cloud/cli-auth/device':
-					self._json(200, {'device_code': 'd1', 'user_code': 'ABCD-1234', 'verification_uri': owner.url, 'interval': 1})
+					owner.device_starts.append(body)
+					reply = {
+						'device_code': 'd1',
+						'user_code': 'ABCD-1234',
+						'verification_uri': f'{owner.url}/device',
+						'interval': 1,
+					}
+					self._json(200, {**reply, 'expires_in': owner.device_expires_in} if owner.device_expires_in else reply)
 				elif self.path == '/cloud/cli-auth/token' and body.get('device_code'):
-					self._json(400, {'error': 'authorization_pending'})  # the user never approves
+					owner.device_polls += 1
+					if owner.device_approved:
+						self._json(200, {'api_key': FAKE_KEY, 'api_key_id': 'k1', 'project_id': 'p1', 'scopes': ['*:*:*']})
+					else:
+						self._json(400, {'error': 'authorization_pending'})  # not approved (yet)
 				elif self.path == '/cloud/cli-auth/token':
 					owner.tokens.append(body)
 					start = owner.starts[-1]
@@ -376,6 +392,7 @@ def test_mcp_browser_login_finishes_across_calls_and_never_returns_the_key(store
 
 	server = auth_server(auto_approve=False)
 	opened: list[str] = []
+	desktop(monkeypatch)
 	monkeypatch.setattr(cli_mcp, '_open_url', lambda url: opened.append(url) or True)  # never a real browser
 	monkeypatch.setenv('BH_DEVICE_NAME', 'placeholder')
 	monkeypatch.delenv('BH_DEVICE_NAME')
@@ -385,13 +402,13 @@ def test_mcp_browser_login_finishes_across_calls_and_never_returns_the_key(store
 	output = mcp._execute('start_remote_daemon("browser-use-tests-login")')[0]
 	assert cli_mcp.LOGIN_HINT in output
 
-	first = mcp._sign_in(force=False, wait=0.2)[0]
-	assert 'Waiting for the user to approve' in first and 'call browser_login again' in first.lower()
+	first, state = mcp._sign_in(force=False, wait=0.2)  # replies at once: the agent shows the link while it waits
+	assert state == 'started' and 'call browser_login again' in first and 'Do not start another login' in first
 	assert opened == [f'{server.url}/device/authorize?state={server.starts[0]["state"]}'] and opened[0] in first
-	assert server.starts[0]['device_name'] == 'browser-use-mcp'
+	assert server.starts[0]['device_name'] == 'browser-use-mcp' and not server.device_starts
 
-	assert mcp._sign_in(force=False, wait=0.2)[0] == first  # still pending: no second login is started
-	assert len(server.starts) == 1
+	pending, state = mcp._sign_in(force=False, wait=0.2)  # still pending: no second login is started
+	assert state == 'waiting' and opened[0] in pending and len(server.starts) == 1
 
 	server.approve()
 	done = mcp._sign_in(force=False, wait=10)[0]
@@ -409,8 +426,8 @@ def test_mcp_browser_login_reports_a_denied_approval(store, monkeypatch, auth_se
 	server = auth_server(auto_approve=False)
 	monkeypatch.setattr(cli_mcp, '_open_url', lambda url: False)
 	mcp = cli_mcp.CLIMCPServer()
-	pending = mcp._sign_in(force=False, wait=0.2)[0]
-	assert 'by opening this URL in a browser' in pending
+	pending = mcp._sign_in(force=False, method='browser', wait=0.2)[0]
+	assert pending.startswith('If the user does not see it, show them this link') and server.starts[0]['state'] in pending
 	start = server.starts[0]
 	urllib.request.urlopen(f'{start["redirect_uri"]}?error=access_denied&state={start["state"]}', timeout=10).read()
 	result = mcp._sign_in(force=False, wait=10)[0]
@@ -425,6 +442,111 @@ def test_mcp_browser_login_with_an_env_key(store, monkeypatch):
 	mcp = cli_mcp.CLIMCPServer()
 	assert 'key from BROWSER_USE_API_KEY' in mcp._sign_in(force=False, wait=0)[0]
 	assert 'BROWSER_USE_API_KEY is set' in mcp._sign_in(force=True, wait=0)[0]  # a new stored key would not be used
+
+
+def desktop(monkeypatch) -> None:
+	"""A desktop session (macOS, Windows, or Linux with a display), not over SSH, with a browser Python can open."""
+	import webbrowser
+
+	from browser_use.mcp import cli_mcp
+
+	monkeypatch.setenv('DISPLAY', ':0')  # what Linux needs; macOS and Windows always have a display
+	for var in ('SSH_CONNECTION', 'SSH_TTY'):
+		monkeypatch.delenv(var, raising=False)
+	monkeypatch.setattr(webbrowser, 'get', lambda *a: object())
+	monkeypatch.setattr(cli_mcp, '_open_url', lambda url: pytest.fail('opened a real browser'))
+
+
+def headless(monkeypatch, ssh: bool) -> None:
+	"""Over SSH (a remote dev box, Cursor/VS Code remote), or a Linux box without a display: no browser reaches the
+	loopback callback on this machine."""
+	from browser_use import utils
+	from browser_use.mcp import cli_mcp
+
+	for var in ('SSH_CONNECTION', 'SSH_TTY', 'DISPLAY', 'WAYLAND_DISPLAY'):
+		monkeypatch.delenv(var, raising=False)
+	if ssh:  # on any OS, a Mac too: its screen is not the user's
+		monkeypatch.setenv('SSH_CONNECTION', '10.0.0.2 50000 10.0.0.1 22')
+	elif not sys.platform.startswith('linux'):  # the macOS / Windows CI runners: what a Linux box without one reports
+		monkeypatch.setattr(utils, 'has_display', lambda: False)
+	monkeypatch.setattr(cli_mcp, '_open_url', lambda url: pytest.fail(f'tried to open {url} with no browser to show it'))
+
+
+@pytest.mark.parametrize('ssh', [True, False], ids=['ssh', 'linux-no-display'])
+def test_mcp_browser_login_without_a_reachable_browser_gives_a_device_link_and_code(store, monkeypatch, auth_server, ssh):
+	"""Every MCP login used the browser flow, and most timed out waiting for the callback, Linux the most. Over SSH or
+	without a display the approving browser runs on another machine and cannot reach this one's 127.0.0.1."""
+	from browser_use.mcp import cli_mcp
+
+	server = auth_server(auto_approve=False)
+	headless(monkeypatch, ssh)
+	mcp = cli_mcp.CLIMCPServer()
+	first, state = mcp._sign_in(force=False, wait=0.2)
+	assert state == 'started' and not server.starts and len(server.device_starts) == 1
+	assert f'{server.url}/device' in first and 'code: ABCD-1234' in first and 'any device' in first
+	assert 'd1' not in first.split() and 'xdg-open' not in first  # the device_code stays in this process
+
+	pending, state = mcp._sign_in(force=False, wait=0.2)  # a second call reuses the pending login
+	assert state == 'waiting' and 'ABCD-1234' in pending and len(server.device_starts) == 1
+
+	server.device_approved = True
+	done, state = mcp._sign_in(force=False, wait=10)
+	assert state == 'signed_in' and done.startswith('Signed in to Browser Use Cloud') and FAKE_KEY not in first + done
+	assert json.loads(store.read_text())['browser_use']['api_key'] == FAKE_KEY
+
+
+def test_mcp_browser_login_on_a_desktop_uses_the_browser_and_can_switch_to_a_device_code(store, monkeypatch, auth_server):
+	"""macOS and Windows MCP logins time out too although a browser opens (the user's browser on another
+	machine, a Remote Desktop): the reply offers method='device', which replaces the pending browser login."""
+	from browser_harness import auth
+
+	from browser_use.mcp import cli_mcp
+
+	server = auth_server(auto_approve=False)
+	desktop(monkeypatch)
+	opened: list[str] = []
+	monkeypatch.setattr(cli_mcp, '_open_url', lambda url: opened.append(url) or True)
+	mcp = cli_mcp.CLIMCPServer()
+	first, state = mcp._sign_in(force=False, wait=0.2)
+	assert state == 'started' and len(server.starts) == 1 and not server.device_starts
+	assert first.startswith('A browser tab opened on this machine') and len(opened) == 1 and opened[0] in first
+	assert "method='device'" in first
+	browser_login = mcp._login
+	assert browser_login is not None
+
+	device, state = mcp._sign_in(force=False, method='device', wait=0.2)
+	assert state == 'started' and 'code: ABCD-1234' in device and len(server.device_starts) == 1
+	browser_login.thread.join(5)  # the browser login stopped waiting and closed its callback port
+	assert not browser_login.thread.is_alive() and browser_login.error == 'auth failed: cancelled'
+	device_login = mcp._login
+	assert device_login is not None and device_login.method == 'device'
+	assert auth.auth_status()['status'] != 'authenticated'
+
+	back, state = mcp._sign_in(force=False, method='browser', wait=0.2)  # and back: the device login stops polling
+	assert state == 'started' and len(server.starts) == 2
+	device_login.thread.join(5)  # within one poll interval, not when its code expires
+	assert not device_login.thread.is_alive() and device_login.error == 'auth failed: cancelled'
+	polls = server.device_polls
+	time.sleep(1.5)
+	assert server.device_polls == polls
+	assert mcp._login is not None
+	mcp._login.cancel()
+	mcp._login.thread.join(5)
+
+
+def test_mcp_browser_login_that_expires_is_an_error_with_a_retry_hint(store, monkeypatch, auth_server):
+	from browser_use.mcp import cli_mcp
+
+	server = auth_server(auto_approve=False)
+	server.device_expires_in = 1
+	headless(monkeypatch, ssh=True)
+	mcp = cli_mcp.CLIMCPServer()
+	assert mcp._sign_in(force=False, wait=0)[1] == 'started'
+	text, state = mcp._sign_in(force=False, wait=10)
+	assert state == 'failed' and 'timed out waiting for device auth' in text
+	assert text.endswith('Call browser_login for a new link and code.')
+	again, state = mcp._sign_in(force=False, wait=0)  # the failure is reported once; the next call starts a new login
+	assert state == 'started' and len(server.device_starts) == 2
 
 
 async def test_mcp_lists_browser_login():
@@ -577,7 +699,7 @@ def test_a_callback_with_the_wrong_state_neither_completes_nor_aborts_the_login(
 	server = auth_server(auto_approve=False)
 	monkeypatch.setattr(cli_mcp, '_open_url', lambda url: True)
 	mcp = cli_mcp.CLIMCPServer()
-	assert 'Waiting for the user to approve' in mcp._sign_in(force=False, wait=0.2)[0]
+	assert mcp._sign_in(force=False, method='browser', wait=0.2)[1] == 'started'
 	start = server.starts[0]
 	with pytest.raises(urllib.error.HTTPError) as raised:
 		urllib.request.urlopen(f'{start["redirect_uri"]}?code=stolen&state=wrong', timeout=10)

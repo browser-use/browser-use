@@ -93,7 +93,9 @@ def device_code_approves(monkeypatch, starts: list[str]) -> None:
 
 	def start(open_url=True):
 		starts.append('device')
-		return SimpleNamespace(open_uri='https://cloud.browser-use.test/device?code=WXYZ-1234', user_code='WXYZ-1234')
+		return SimpleNamespace(
+			open_uri='https://cloud.browser-use.test/device?code=WXYZ-1234', user_code='WXYZ-1234', expires_in=None, interval=1
+		)
 
 	def complete(start, timeout=None):
 		auth.save_auth_record(auth.AuthRecord(api_key=KEY, source='oauth'))
@@ -528,11 +530,11 @@ async def test_mcp_browser_login_reports_a_failed_login_as_an_error(events, monk
 	from browser_use.mcp import cli_mcp
 
 	class Denied:
-		def __init__(self):
+		def __init__(self, method):
 			self.thread = threading.Thread(target=lambda: None)
 			self.thread.start()
 			self.thread.join()
-			self.error, self.opened = 'auth failed: access_denied', False
+			self.method, self.error, self.outcome, self.opened = method, 'auth failed: access_denied', 'denied', False
 
 	monkeypatch.setattr(cli_mcp, '_Login', Denied)
 	mcp = cli_mcp.CLIMCPServer()
@@ -544,7 +546,7 @@ async def test_mcp_browser_login_reports_a_failed_login_as_an_error(events, monk
 	assert (call['error_type'], call['error_message']) == ('login_failed', None)
 	assert 'access_denied' not in json.dumps(events)
 
-	def broken(force):  # a login state is this call's own: the failed one before was reported on this one too
+	def broken(force, method):  # a login state is this call's own: the failed one before was reported on this one too
 		raise RuntimeError('boom')
 
 	monkeypatch.setattr(mcp, '_sign_in', broken)
@@ -555,3 +557,98 @@ async def test_mcp_browser_login_reports_a_failed_login_as_an_error(events, monk
 	output = mcp._execute('start_remote_daemon("browser-use-tests-funnel")')[0]
 	assert cli_mcp.LOGIN_HINT in output
 	assert [(e['stage'], e['entry'], e['key_gate']) for e in auth_events_of(events)] == [('missing_key', 'mcp', 'mcp_cloud')]
+
+
+async def test_mcp_login_over_ssh_is_a_device_login_in_telemetry_and_never_sends_the_code(events, monkeypatch):
+	"""library_auth entry=mcp said method=browser for every MCP login, most ending in a callback timeout. Over SSH it is a device login now: its events say so, and the tool reply carries the link and code."""
+	from browser_harness import auth
+	from mcp import types
+
+	from browser_use.mcp import cli_mcp
+
+	starts: list[str] = []
+	device_code_approves(monkeypatch, starts)
+	approved, complete = threading.Event(), auth.complete_device_auth
+	monkeypatch.setattr(auth, 'complete_device_auth', lambda start, timeout=None: approved.wait(5) and complete(start))
+	monkeypatch.setenv('SSH_CONNECTION', '10.0.0.2 50000 10.0.0.1 22')
+	monkeypatch.setattr(cli_mcp, '_open_url', lambda url: pytest.fail('opened a browser over SSH'))
+	mcp = cli_mcp.CLIMCPServer()
+	handler = mcp.server._request_handlers['tools/call'].handler
+	reply = await handler(None, types.CallToolRequestParams(name='browser_login', arguments={}))  # pyright: ignore[reportArgumentType]
+	text = reply.content[0].text  # type: ignore[union-attr]
+	assert not reply.is_error and 'https://cloud.browser-use.test/device?code=WXYZ-1234' in text and 'WXYZ-1234' in text
+	assert mcp._login is not None
+	approved.set()  # the user approves the code on their phone
+	mcp._login.thread.join(5)
+	await handler(None, types.CallToolRequestParams(name='browser_login', arguments={}))  # pyright: ignore[reportArgumentType]
+	assert starts == ['device']
+	assert [(e['stage'], e['method'], e['entry']) for e in auth_events_of(events)] == [
+		('login_started', 'device', 'mcp'),
+		('login_succeeded', 'device', 'mcp'),
+	]
+	assert [e['login_state'] for e in events if e['event'] == 'mcp_server_event'] == ['started', 'already']
+	no_key_material(events)
+
+
+async def test_mcp_browser_login_callback_timeout_is_an_error_that_offers_the_device_code(events, monkeypatch):
+	from browser_harness import auth
+	from mcp import types
+
+	from browser_use.mcp import cli_mcp
+
+	expired = threading.Event()
+
+	def timed_out(start, timeout=None):
+		expired.wait(5)
+		raise auth.AuthError('timed out waiting for browser auth callback')
+
+	monkeypatch.setattr(auth, 'start_browser_auth', lambda **kw: SimpleNamespace(auth_url='https://x.test/a?state=s'))
+	monkeypatch.setattr(auth, 'complete_browser_auth', timed_out)
+	monkeypatch.setattr(cli_mcp, '_open_url', lambda url: False)
+	mcp = cli_mcp.CLIMCPServer()
+	handler = mcp.server._request_handlers['tools/call'].handler
+	bad = await handler(None, types.CallToolRequestParams(name='browser_login', arguments={'method': 'oauth'}))  # pyright: ignore[reportArgumentType]
+	assert bad.is_error and "'method' must be 'browser' or 'device'" in bad.content[0].text  # type: ignore[union-attr]
+	started = await handler(None, types.CallToolRequestParams(name='browser_login', arguments={'method': 'browser'}))  # pyright: ignore[reportArgumentType]
+	assert not started.is_error
+	expired.set()  # 600 s later
+	failed = await handler(None, types.CallToolRequestParams(name='browser_login', arguments={}))  # pyright: ignore[reportArgumentType]
+	text = failed.content[0].text  # type: ignore[union-attr]
+	assert failed.is_error and 'timed out waiting for browser auth callback' in text and "method='device'" in text
+	assert [(e['stage'], e['method'], e.get('outcome')) for e in auth_events_of(events)] == [
+		('login_started', 'browser', None),
+		('login_failed', 'browser', 'callback_timeout'),
+	]
+	# a bad method is the agent's mistake (invalid_arguments), not a failed login
+	assert [(e['login_state'], e['error_type']) for e in events if e['event'] == 'mcp_server_event'] == [
+		(None, 'invalid_arguments'),
+		('started', None),
+		('failed', 'login_failed'),
+	]
+
+
+async def test_mcp_browser_login_errors_from_6405(events, monkeypatch):
+	"""Folded in from #6405 (Mahmoud Ghazy): force=True with BROWSER_USE_API_KEY set signs nobody in, so it is an
+	error; a login that fails with an empty message still says what failed."""
+	from browser_harness import auth
+	from mcp import types
+
+	from browser_use.mcp import cli_mcp
+
+	mcp = cli_mcp.CLIMCPServer()
+	handler = mcp.server._request_handlers['tools/call'].handler
+	monkeypatch.setenv('BROWSER_USE_API_KEY', 'fake-env-key')
+	signed_in = await handler(None, types.CallToolRequestParams(name='browser_login', arguments={}))  # pyright: ignore[reportArgumentType]
+	refused = await handler(None, types.CallToolRequestParams(name='browser_login', arguments={'force': True}))  # pyright: ignore[reportArgumentType]
+	assert not signed_in.is_error and refused.is_error
+	assert 'BROWSER_USE_API_KEY is set' in refused.content[0].text  # type: ignore[union-attr]
+	monkeypatch.delenv('BROWSER_USE_API_KEY')
+
+	def empty(start, timeout=None):
+		raise auth.AuthError()
+
+	monkeypatch.setattr(auth, 'start_browser_auth', lambda **kw: SimpleNamespace(auth_url='https://x.test/a?state=s'))
+	monkeypatch.setattr(auth, 'complete_browser_auth', empty)
+	monkeypatch.setattr(cli_mcp, '_open_url', lambda url: False)
+	failed = await handler(None, types.CallToolRequestParams(name='browser_login', arguments={'method': 'browser'}))  # pyright: ignore[reportArgumentType]
+	assert failed.is_error and 'login failed: AuthError.' in failed.content[0].text  # type: ignore[union-attr]
