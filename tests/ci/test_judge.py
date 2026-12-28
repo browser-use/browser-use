@@ -229,6 +229,29 @@ def test_the_judge_gets_the_last_distinct_screenshots_and_the_final_page():
 	assert screenshots([]) == []
 
 
+def test_judge_stops_once_it_has_enough_distinct_screenshots(monkeypatch):
+	from types import SimpleNamespace
+
+	from pydantic_ai import BinaryContent
+	from pydantic_ai.messages import ModelRequest, ToolReturnPart
+
+	from browser_use.agent import judge
+
+	hashed = []
+	sha256 = judge.hashlib.sha256
+
+	def record(data):
+		hashed.append(data)
+		return sha256(data)
+
+	monkeypatch.setattr(judge, 'hashlib', SimpleNamespace(sha256=record))
+	images = [BinaryContent(bytes([i]), media_type='image/jpeg') for i in range(6)]
+	message = ModelRequest(parts=[ToolReturnPart('python', images[:3]), ToolReturnPart('python', images[3:])])
+	# The final page repeats the newest screenshot. It must only take one slot.
+	assert judge.screenshots([message], images[-1]) == images[-judge.MAX_SCREENSHOTS :]
+	assert len(hashed) == judge.MAX_SCREENSHOTS + 1
+
+
 async def test_the_screenshots_go_to_the_judge_as_images_after_the_text(monkeypatch):
 	from types import SimpleNamespace
 
