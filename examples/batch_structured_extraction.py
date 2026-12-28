@@ -20,6 +20,9 @@ from pathlib import Path
 from typing import Any
 
 
+RESERVED_FIELDS = frozenset({'url', 'status', 'error', 'attempts', 'retrieved_at'})
+
+
 @dataclass(frozen=True)
 class ExtractionConfig:
     fields: tuple[str, ...]
@@ -73,17 +76,27 @@ def extract_json(text: str) -> dict[str, Any]:
 
 def normalize_record(url: str, raw: str, fields: tuple[str, ...]) -> dict[str, str]:
     """Validate the model payload and return CSV-safe string values."""
+    reserved = sorted(set(fields) & RESERVED_FIELDS)
+    if reserved:
+        raise ValueError(f'fields cannot overwrite reserved columns: {", ".join(reserved)}')
     payload = extract_json(raw)
     missing = [field for field in fields if field not in payload]
     if missing:
         raise ValueError(f'missing fields: {", ".join(missing)}')
-    return {'url': url, **{field: str(payload[field]) for field in fields}}
+    return {'url': url, **{field: '' if payload[field] is None else str(payload[field]) for field in fields}}
 
 
 def append_state(path: Path, record: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open('a', encoding='utf-8', newline='\\n') as handle:
-        handle.write(json.dumps(record, ensure_ascii=False) + '\\n')
+    with path.open('a', encoding='utf-8', newline='') as handle:
+        handle.write(json.dumps(record, ensure_ascii=False) + '\n')
+
+
+def csv_cell(value: object) -> object:
+    """Prevent spreadsheet formula injection from model-controlled text."""
+    if isinstance(value, str) and value[:1] in {'=', '+', '-', '@'}:
+        return f"'{value}"
+    return value
 
 
 def write_csv(path: Path, state: dict[str, dict[str, Any]], fields: tuple[str, ...]) -> None:
@@ -95,7 +108,7 @@ def write_csv(path: Path, state: dict[str, dict[str, Any]], fields: tuple[str, .
         writer = csv.DictWriter(handle, fieldnames=columns, extrasaction='ignore')
         writer.writeheader()
         for row in rows:
-            writer.writerow(row)
+            writer.writerow({key: csv_cell(value) for key, value in row.items()})
         temporary = Path(handle.name)
     temporary.replace(path)
 
@@ -139,10 +152,12 @@ async def run_batch(urls: list[str], output: Path, state_path: Path, config: Ext
     semaphore = asyncio.Semaphore(config.max_concurrency)
     for start in range(0, len(pending), config.max_concurrency):
         batch = pending[start : start + config.max_concurrency]
-        for result in await asyncio.gather(*(extract_one(url, config, semaphore) for url in batch)):
+        tasks = [asyncio.create_task(extract_one(url, config, semaphore)) for url in batch]
+        for task in asyncio.as_completed(tasks):
+            result = await task
             state[result['url']] = result
-            append_state(state_path, result)
             write_csv(output, state, config.fields)
+            append_state(state_path, result)
     return state
 
 
@@ -166,6 +181,8 @@ def main() -> None:
     if not fields:
         raise SystemExit('--fields must contain at least one field')
     state = args.state or args.output.with_name(f'{args.output.name}.state.jsonl')
+    if state.resolve() == args.output.resolve():
+        raise SystemExit('--state must be different from --output')
     config = ExtractionConfig(fields, args.model, args.max_concurrency, args.retries)
     result = asyncio.run(run_batch(load_urls(args.input), args.output, state, config))
     successes = sum(record.get('status') == 'success' for record in result.values())
