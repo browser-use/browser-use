@@ -238,6 +238,36 @@ class NoBrowserError(RuntimeError):
 	"""Nothing to drive: no Chrome to attach and the server's own Chromium could not start. One line, with the fix."""
 
 
+class ChromeAttachError(RuntimeError):
+	"""Local Chrome needs the user's attention before another connection attempt."""
+
+
+def _attach_chrome() -> None:
+	from browser_harness import admin
+
+	try:
+		harness_cloud.ensure_daemon()
+	except (RuntimeError, TimeoutError) as e:
+		if isinstance(e, CloudBrowserError) or not admin._is_local_chrome_mode():
+			raise
+		# The harness can report a handshake timeout as permission-blocked. Neither tells us what the user chose.
+		if isinstance(e, TimeoutError) or 'timed out' in str(e).lower():
+			reason = 'Connecting to local Chrome timed out.'
+		elif str(e).startswith(('permission-blocked:', 'handshake-wait:')):
+			reason = 'Local Chrome has not connected.'
+		elif str(e).startswith('CDP WS handshake failed'):
+			reason = 'Local Chrome failed to connect (CDP WebSocket handshake failed).'
+		else:
+			raise
+		raise ChromeAttachError(
+			f'{reason} Ask the user to check chrome://inspect/#remote-debugging and click Allow only if they recognize '
+			'this request. Only retry the tool after the user confirms.'
+		) from None
+
+
+LOCAL_CHROME = 'Browser: attached to local Chrome. Check list_tabs() for the expected tab.'
+
+
 def _no_chrome_here() -> str | None:
 	"""Why --cli-mcp cannot use the user's Chrome on this machine, or None when it can (maybe after the chrome://inspect
 	setup): no Chrome is attachable, and that setup needs a display and an installed Chrome, Chromium or Edge (Playwright's
@@ -269,7 +299,7 @@ def _no_chrome_here() -> str | None:
 
 
 CHROME_SETUP = (
-	'your Chrome has remote debugging off. For your Chrome with its tabs and logins: in Chrome open '
+	'your Chrome has remote debugging off. In Chrome open '
 	'chrome://inspect/#remote-debugging, tick "Allow remote debugging for this browser instance", then call '
 	'use_my_chrome()'
 )
@@ -827,8 +857,8 @@ class CLIMCPServer:
 			if not self._hinted:
 				self._hinted = True
 				self._note = (
-					'Your Chrome now has remote debugging on. Call use_my_chrome() to switch to it (with its tabs and '
-					"logins); that closes this server's temp Chromium and the pages open in it."
+					'Your Chrome now has remote debugging on. Call use_my_chrome() to switch to it. '
+					"That closes this server's temp Chromium and the pages open in it."
 				)
 		if self._browser is None:
 			with self._attach_lock:
@@ -837,7 +867,7 @@ class CLIMCPServer:
 		setup: RuntimeError | None = None
 		if self._browser is None:
 			try:
-				return harness_cloud.ensure_daemon()
+				return _attach_chrome()
 			except RuntimeError as e:
 				# 1.0.0/1.0.1: ~390 Mac/Windows devices and most Cursor-on-Linux ones never got past this error. It also
 				# opened chrome://inspect in their Chrome: the user can turn it on and restart the server for their logins.
@@ -901,21 +931,21 @@ class CLIMCPServer:
 				pass
 		harness_cloud.route(self._base, self._namespace)
 		self._switched = True
-		harness_cloud.ensure_daemon()
+		self._note = None
+		_attach_chrome()
 
 	def _use_my_chrome(self) -> str:
-		"""use_my_chrome(): switch from this server's temp Chromium to the user's own Chrome (its tabs and logins). The
+		"""use_my_chrome(): switch from this server's temp Chromium to the user's own Chrome. The
 		temp Chromium closes with the pages open in it."""
 		if self._cloud_started:
 			raise RuntimeError('A cloud browser is in use: stop_remote_daemon() first, then use_my_chrome().')
 		if self._browser is None:
-			return 'Already on your own Chrome.'
+			return 'Already using the configured browser. Check list_tabs() for the expected tab.'
 		if not self._user_chrome_back():
 			raise RuntimeError(f'Your Chrome is not ready yet: {self._fallback or CHROME_SETUP}.')
 		self._leave_own()
-		self._switched = False
-		self._announced = 'Browser: your own Chrome (its tabs and logins).'
-		return 'Switched to your own Chrome (its tabs and logins); the temp Chromium is closed.'
+		self._note = self._browser_note()
+		return 'Switched to local Chrome. The temp Chromium is closed.'
 
 	async def _start_own(self, browser: Browser) -> dict[str, str]:
 		"""browser.start(); on a machine with no browser and no display (a server, a container), installs Playwright's
@@ -943,11 +973,11 @@ class CLIMCPServer:
 		if self._browser is None:
 			from browser_harness import admin
 
-			note = 'Browser: your own Chrome (its tabs and logins).'
-			note = note if admin._is_local_chrome_mode() else 'Browser: the Chrome at BU_CDP_URL / BU_CDP_WS.'
+			note = LOCAL_CHROME if admin._is_local_chrome_mode() else 'Browser: the Chrome at BU_CDP_URL / BU_CDP_WS.'
 			if self._switched:  # announced even when this Chrome was named before the fallback
-				self._switched, self._announced = False, None
-				note = note.removesuffix('.') + "; switched from this server's temp Chromium."
+				self._switched = False
+				self._announced = note
+				return note + " Switched from this server's temp Chromium."
 		else:
 			note = "Browser: this server's own Chromium on a temp profile, not your Chrome"
 			note += f' ({self._fallback}).' if self._fallback else '.'
@@ -1007,7 +1037,7 @@ class CLIMCPServer:
 				failed = False
 			except BaseException as e:
 				_error_class(e)
-				if isinstance(e, CloudAuthRequired | CloudBrowserError):
+				if isinstance(e, CloudAuthRequired | CloudBrowserError | ChromeAttachError):
 					print(self._error(e), file=buffer)
 				else:
 					from browser_use.telemetry.stats import raised_by_cell
@@ -1028,7 +1058,7 @@ class CLIMCPServer:
 		if isinstance(e, CloudAuthRequired):  # its own message names `browser-harness auth login`, not this server's tool
 			record_auth_event('missing_key', key_gate='mcp_cloud', key_reason='missing', entry='mcp')
 			return LOGIN_HINT
-		if isinstance(e, CloudBrowserError | NoBrowserError):
+		if isinstance(e, CloudBrowserError | NoBrowserError | ChromeAttachError):
 			return f'Error: {e}'
 		from browser_harness import admin
 
