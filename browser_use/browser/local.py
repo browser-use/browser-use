@@ -541,11 +541,26 @@ def signal_owned(pid, stamp, force=False, group=False):
             (os.killpg if group else os.kill)(pid, signal.SIGKILL)
         else:
             os.kill(pid, signal.SIGTERM)
+        return True
     except (OSError, subprocess.TimeoutExpired):
         pass
 
+def chrome_helpers():
+    # Record group members while we can still verify the leader. A surviving member
+    # can then prove the group is still ours after Browser.close exits the leader.
+    if win:
+        return {}
+    try:
+        rows = subprocess.check_output(['ps', '-axo', 'pid=,pgid='], timeout=2).splitlines()
+        helpers = {int(pid): fingerprint(int(pid)) for pid, pgid in map(bytes.split, rows)
+                   if int(pgid) == chrome and int(pid) != chrome}
+        return helpers if owns(chrome, chrome_started) else {}
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return {}
+
 signal_owned(daemon, daemon_started)
 if owns(chrome, chrome_started):
+    helpers = chrome_helpers()
     closed = False
     if ws:
         try:
@@ -558,7 +573,14 @@ if owns(chrome, chrome_started):
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline and owns(chrome, chrome_started):
         time.sleep(0.1)
-    signal_owned(chrome, chrome_started, force=True, group=True)
+    if not signal_owned(chrome, chrome_started, force=True, group=True):
+        for pid, stamp in helpers.items():
+            try:
+                if owns(pid, stamp) and os.getpgid(pid) == chrome:
+                    os.killpg(chrome, signal.SIGKILL)
+                    break
+            except OSError:
+                pass
 if not win and owns(daemon, daemon_started):
     time.sleep(3)
     signal_owned(daemon, daemon_started, force=True)

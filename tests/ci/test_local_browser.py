@@ -1172,6 +1172,35 @@ asyncio.run(main())
 
 
 @posix_only
+def test_watchdog_reaps_helpers_after_the_browser_exits():
+	"""The leader exits on SIGTERM. Its helper ignores SIGTERM and holds the output pipe until killed."""
+	import select
+	import signal
+	import subprocess
+
+	code = """
+import subprocess, sys, time
+helper = 'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); print("ready", flush=True); time.sleep(30)'
+subprocess.Popen([sys.executable, '-c', helper])
+time.sleep(30)
+"""
+	with subprocess.Popen([sys.executable, '-c', code], start_new_session=True, stdout=subprocess.PIPE) as chrome:
+		assert chrome.stdout
+		try:
+			assert chrome.stdout.readline() == b'ready\n'
+			watchdog = _local.start_watchdog(chrome.pid, '', f'butestnodaemon{os.getpid()}', None)
+			assert watchdog and watchdog.stdin
+			watchdog.stdin.close()
+			assert watchdog.wait(15) == 0
+			assert chrome.wait(5) == -signal.SIGTERM
+			assert select.select([chrome.stdout], [], [], 2)[0], 'the helper survived the browser'
+			assert chrome.stdout.read(1) == b''
+		finally:
+			if not select.select([chrome.stdout], [], [], 0)[0]:
+				os.killpg(chrome.pid, signal.SIGKILL)
+
+
+@posix_only
 @pytest.mark.parametrize('stamp', ['when Chrome started', None])
 def test_the_watchdog_never_signals_a_process_group_that_reused_the_chrome_pid(tmp_path, monkeypatch, stamp):
 	"""The watchdog SIGTERMed, then SIGKILLed, the process group of the Chrome pid it started with, unchecked. A Chrome
