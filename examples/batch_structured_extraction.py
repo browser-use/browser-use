@@ -138,7 +138,7 @@ async def extract_one(url: str, config: ExtractionConfig, semaphore: asyncio.Sem
                     'retrieved_at': datetime.now(UTC).isoformat(),
                     'attempts': attempt + 1,
                 }
-            except Exception as error:  # noqa: BLE001 - keep the batch moving per URL
+            except Exception as error:  # - keep the batch moving per URL
                 last_error = f'{type(error).__name__}: {error}'
                 if attempt < config.max_retries:
                     await asyncio.sleep(2**attempt)
