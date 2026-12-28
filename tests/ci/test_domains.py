@@ -338,6 +338,13 @@ def test_scheme_relative_urls_are_matched_on_their_host():
 	# The inherited scheme is unknown here: a scheme-specific pattern cannot vouch for it either way.
 	assert not ok('//example.com/x', ['https://example.com'])
 	assert not ok('//evil.com/x', prohibited=['http://evil.com'])
+	# Backslashes are slashes in a special-scheme relative URL (WHATWG): Chrome reads the host as evil.com,
+	# so the authority must not be parsed as userinfo for allowed.com.
+	assert not ok(r'//evil.com\@allowed.com', ['allowed.com'])
+	assert not ok(r'//evil.com\@allowed.com', prohibited=['evil.com'])
+	assert not ok(r'\\evil.com/x', prohibited=['evil.com'])
+	assert ok(r'\\example.com/x', ['example.com'])
+	assert not ok(r'/\evil.com/x', prohibited=['evil.com'])
 
 
 # Fixed or added in 1.0

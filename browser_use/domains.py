@@ -82,7 +82,7 @@ def parse_url(url: str) -> Url | None:
 	"""None for a URL without a host. Read as the browser does (WHATWG): leading and trailing C0 controls and spaces
 	stripped, tabs and newlines removed, backslashes as slashes in http(s) URLs."""
 	url = re.sub(r'[\t\n\r]', '', url.strip(C0_AND_SPACE))
-	if url.split(':', 1)[0].lower() in WEB:
+	if url.split(':', 1)[0].lower() in WEB or re.match(r'[\\/]{2}', url):  # scheme-relative: backslash is a slash too
 		url = url.replace('\\', '/')
 	try:
 		u = urlsplit(url)
