@@ -23,8 +23,9 @@ from pydantic_ai.messages import (
 	UserPromptPart,
 )
 from pydantic_ai.models.openai import OpenAIResponsesModel
+from pydantic_ai.models.wrapper import WrapperModel
 
-from browser_use.agent.loop import StreamedRequest, _is_image, _plain, as_text, reasoning_supported
+from browser_use.agent.loop import StreamedRequest, _is_image, _plain, _unwrap_model, as_text, reasoning_supported
 from browser_use.repl import redact
 
 if TYPE_CHECKING:
@@ -157,11 +158,15 @@ async def judge_run(
 		if settings.get(key) and settings[key] != 'none':
 			settings[key] = 'low'
 	model = agent.model  # Responses requests stream, as the loop: some backends take only streamed ones
-	responses = isinstance(model, OpenAIResponsesModel)
+	responses = isinstance(model, (OpenAIResponsesModel, WrapperModel)) and isinstance(_unwrap_model(model), OpenAIResponsesModel)
 	if responses and 'openai_reasoning_effort' not in settings and reasoning_supported(model):
 		settings['openai_reasoning_effort'] = 'low'  # a gateway bu-* alias sends none in the loop: its own effort
 	judge = Agent(
-		StreamedRequest(model) if responses else model,
+		StreamedRequest(model)
+		if isinstance(model, (OpenAIResponsesModel, WrapperModel))
+		and isinstance(_unwrap_model(model), OpenAIResponsesModel)
+		and not isinstance(model, StreamedRequest)
+		else model,
 		output_type=Judgement,
 		instructions=JUDGE_PROMPT,
 		model_settings=cast(Any, settings),
@@ -246,7 +251,11 @@ async def judge_cached(
 	else:
 		messages = [*history, ModelRequest(parts=[UserPromptPart(content)], instructions=instructions)]
 	model = agent.model
-	if isinstance(model, OpenAIResponsesModel):
+	if (
+		isinstance(model, (OpenAIResponsesModel, WrapperModel))
+		and isinstance(_unwrap_model(model), OpenAIResponsesModel)
+		and not isinstance(model, StreamedRequest)
+	):
 		model = StreamedRequest(model)
 	try:
 		async with asyncio.timeout(JUDGE_TIMEOUT_S):

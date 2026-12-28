@@ -124,6 +124,37 @@ async def test_a_responses_model_is_judged_streamed_at_low_effort(monkeypatch):
 	assert built['retries'] == {'output': 0}
 
 
+async def test_a_wrapped_responses_model_is_judged_streamed_at_low_effort(monkeypatch):
+	"""A Responses model behind a WrapperModel (a concurrency limit) is judged as the bare one: streamed, at low effort."""
+	from types import SimpleNamespace
+
+	from pydantic_ai.models.concurrency import ConcurrencyLimitedModel
+	from pydantic_ai.models.openai import OpenAIResponsesModel
+	from pydantic_ai.providers.openai import OpenAIProvider
+
+	import browser_use.agent.judge as judge
+	from browser_use.agent.judge import judge_run
+	from browser_use.agent.loop import StreamedRequest
+
+	built = {}
+
+	class Recorded:
+		def __init__(self, model, **kwargs):
+			built.update(kwargs, model=model)
+
+		async def run(self, text):
+			raise RuntimeError('no provider in tests')
+
+	monkeypatch.setattr(judge, 'Agent', Recorded)
+	inner = OpenAIResponsesModel('gpt-6-luna', provider=OpenAIProvider(api_key='k'))
+	model = ConcurrencyLimitedModel(inner, limiter=2)
+	loop_agent = SimpleNamespace(model=model, model_settings={'openai_store': False, 'tool_choice': 'required'})
+	result = AgentHistoryList('completed', 'done', 'done', 1, 1.0, {}, None, None, None, [], True)
+	assert await judge_run(loop_agent, 't', result, None, {}) == (None, [])
+	assert isinstance(built['model'], StreamedRequest)
+	assert built['model_settings'] == {'openai_store': False, 'openai_reasoning_effort': 'low'}
+
+
 def test_the_schema_rejects_an_incomplete_judgement():
 	with pytest.raises(ValidationError):
 		Judgement.model_validate({'success': True})
