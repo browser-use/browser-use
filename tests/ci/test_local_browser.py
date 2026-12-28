@@ -1062,18 +1062,23 @@ async def test_a_kept_user_data_dir_keeps_its_cookies_across_a_normal_stop(chrom
 
 
 @posix_only
-def test_sigkill_of_python_leaves_no_chrome_daemon_or_profile(chrome_binary, tmp_path):
+@pytest.mark.parametrize('keep', [False, True])
+def test_sigkill_of_python_cleans_up_and_preserves_kept_cookies(chrome_binary, tmp_path, keep):
 	"""M16: SIGKILL of the Python process orphaned the launched Chrome, its daemon and the temp profile."""
 	import signal
 	import subprocess
 
+	udd = str(tmp_path / 'profile') if keep else None
 	code = f"""
-import asyncio, json, sys
+import asyncio, json, time
+from browser_use.browser.browser import _daemon_cdp
 from browser_harness import _ipc as ipc
 from browser_use import Browser
 async def main():
-    b = Browser('chromium', headless=True, executable_path={chrome_binary!r})
+    b = Browser('chromium', headless=True, executable_path={chrome_binary!r}, user_data_dir={udd!r})
     await b.start()
+    cookie = dict(name='c', value='kept', domain='example.test', path='/', expires=time.time() + 86400)
+    _daemon_cdp(b.name, 'Storage.setCookies', cookies=[cookie])
     print(json.dumps({{'chrome': b._local.proc.pid, 'daemon': ipc.identify(b.name), 'tmp': str(b._local.tmp)}}), flush=True)
     await asyncio.sleep(600)
 asyncio.run(main())
@@ -1088,6 +1093,20 @@ asyncio.run(main())
 	while time.monotonic() < deadline and (alive(info['chrome']) or alive(info['daemon']) or Path(info['tmp']).exists()):
 		time.sleep(0.2)
 	assert not alive(info['chrome']) and not alive(info['daemon']) and not Path(info['tmp']).exists()
+
+	if keep:
+
+		async def reopen():
+			browser = Browser('chromium', headless=True, executable_path=chrome_binary, user_data_dir=udd)
+			await browser.start()
+			try:
+				assert browser.name
+				cookies = browser_mod._daemon_cdp(browser.name, 'Storage.getCookies')['cookies']
+				assert [(c['name'], c['value']) for c in cookies if c['domain'] == 'example.test'] == [('c', 'kept')]
+			finally:
+				await browser.stop()
+
+		asyncio.run(reopen())
 
 
 @posix_only
@@ -1153,7 +1172,37 @@ asyncio.run(main())
 
 
 @posix_only
-def test_the_watchdog_never_signals_a_process_group_that_reused_the_chrome_pid(tmp_path, monkeypatch):
+def test_watchdog_reaps_helpers_after_the_browser_exits():
+	"""The leader exits on SIGTERM. Its helper ignores SIGTERM and holds the output pipe until killed."""
+	import select
+	import signal
+	import subprocess
+
+	code = """
+import subprocess, sys, time
+helper = 'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); print("ready", flush=True); time.sleep(30)'
+subprocess.Popen([sys.executable, '-c', helper])
+time.sleep(30)
+"""
+	with subprocess.Popen([sys.executable, '-c', code], start_new_session=True, stdout=subprocess.PIPE) as chrome:
+		assert chrome.stdout
+		try:
+			assert chrome.stdout.readline() == b'ready\n'
+			watchdog = _local.start_watchdog(chrome.pid, '', f'butestnodaemon{os.getpid()}', None)
+			assert watchdog and watchdog.stdin
+			watchdog.stdin.close()
+			assert watchdog.wait(15) == 0
+			assert chrome.wait(5) == -signal.SIGTERM
+			assert select.select([chrome.stdout], [], [], 2)[0], 'the helper survived the browser'
+			assert chrome.stdout.read(1) == b''
+		finally:
+			if not select.select([chrome.stdout], [], [], 0)[0]:
+				os.killpg(chrome.pid, signal.SIGKILL)
+
+
+@posix_only
+@pytest.mark.parametrize('stamp', ['when Chrome started', None])
+def test_the_watchdog_never_signals_a_process_group_that_reused_the_chrome_pid(tmp_path, monkeypatch, stamp):
 	"""The watchdog SIGTERMed, then SIGKILLed, the process group of the Chrome pid it started with, unchecked. A Chrome
 	that already exited (crashed, quit by the user) before its Python died left that number free: the group that reused
 	it (another Chrome, a shell's job) was killed. Only the process with the Chrome's start time is signalled."""
@@ -1165,13 +1214,19 @@ def test_the_watchdog_never_signals_a_process_group_that_reused_the_chrome_pid(t
 
 	reused = subprocess.Popen(['sleep', '60'], start_new_session=True)  # a group leader now holding the Chrome's pid
 	real = admin._process_start_time
-	monkeypatch.setattr(admin, '_process_start_time', lambda pid: 'when Chrome started' if pid == reused.pid else real(pid))
+	monkeypatch.setattr(admin, '_process_start_time', lambda pid: stamp if pid == reused.pid else real(pid))
+	tmp = tmp_path / f'{_local.TMP_PREFIX}test'
+	tmp.mkdir()
+	(tmp / _local.OWNER).touch()
 	try:
-		watchdog = start_watchdog(reused.pid, tmp_path / 'gone', f'butestnodaemon{os.getpid()}', None)
+		watchdog = start_watchdog(reused.pid, tmp, f'butestnodaemon{os.getpid()}', None)
 		assert watchdog and watchdog.stdin
+		tmp.rename(tmp_path / 'original')
+		tmp.mkdir()
 		watchdog.stdin.close()  # what the death of the process that started it does
 		watchdog.wait(20)
 		time.sleep(0.2)
+		assert tmp.exists(), 'the watchdog deleted a replacement directory'
 		assert reused.poll() is None, 'the watchdog signalled a process group that is not its Chrome'
 	finally:
 		reused.kill()
