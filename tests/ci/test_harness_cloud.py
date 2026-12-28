@@ -847,7 +847,10 @@ async def test_cli_mcp_keeps_the_users_chrome_where_it_can_be_set_up(monkeypatch
 	monkeypatch.setattr(harness_cloud, 'ensure_daemon', lambda *a, **k: attached.append(1))
 	monkeypatch.setattr(Browser, 'start', lambda self: pytest.fail('started its own Chromium'))
 	mcp = cli_mcp.CLIMCPServer()
-	assert await _exec(mcp, 'print(1)') == (['1\n', 'Browser: your own Chrome (its tabs and logins).'], False)
+	assert await _exec(mcp, 'print(1)') == (
+		['1\n', 'Browser: attached to local Chrome. Check list_tabs() for the expected tab.'],
+		False,
+	)
 	assert await _exec(mcp, 'print(2)') == (['2\n'], False) and attached == [1, 1]
 
 
@@ -871,6 +874,61 @@ def _setup_fails(monkeypatch, error: str = 'remote-debugging-setup: none of your
 
 	monkeypatch.setattr(harness_cloud, 'ensure_daemon', ensure_daemon)
 	return attempts
+
+
+@pytest.mark.parametrize(
+	'reason',
+	[
+		'permission-blocked: Chrome did not approve the connection',
+		'connection timed out',
+		'CDP WS handshake failed: connection closed',
+	],
+)
+async def test_mcp_suggests_manual_consent_before_retrying_local_chrome(monkeypatch, reason):
+	from typing import Any
+
+	from mcp import types
+
+	from browser_use import harness_cloud
+	from browser_use.mcp import cli_mcp
+
+	attempts = _setup_fails(monkeypatch, reason)
+	mcp = cli_mcp.CLIMCPServer()
+	handler: Any = mcp.server._request_handlers['tools/call'].handler
+	for name, args in [('browser_exec', {'code': 'print("ran")'}), ('browser_screenshot', {})]:
+		result = await handler(None, types.CallToolRequestParams(name=name, arguments=args))
+		text = result.content[0].text
+		assert result.is_error and 'Allow' in text and 'retry' in text and 'user confirms' in text
+		assert all(word not in text for word in ('ran', 'declined', 'did not approve', 'browser_login', 'start_remote_daemon'))
+		assert ('timed out' in text) == ('timed out' in reason)
+	assert attempts == [1, 1]
+	monkeypatch.setattr(harness_cloud, 'ensure_daemon', lambda: None)
+	(out, note), failed = await _exec(mcp, 'print("ran")')
+	assert not failed and out == 'ran\n' and 'attached to local Chrome' in note
+
+
+async def test_use_my_chrome_reports_the_switch_even_without_print(monkeypatch):
+	from browser_use import Browser, harness_cloud
+	from browser_use.mcp import cli_mcp
+
+	_setup_fails(monkeypatch)
+
+	async def start(self):
+		return {'BU_NAME': 'own-chromium'}
+
+	async def stop(self):
+		pass
+
+	monkeypatch.setattr(Browser, 'start', start)
+	monkeypatch.setattr(Browser, 'stop', stop)
+	mcp = cli_mcp.CLIMCPServer()
+	await _exec(mcp, 'print(1)')
+	monkeypatch.setattr(mcp, '_user_chrome_back', lambda: mcp._browser is not None)
+	monkeypatch.setattr(mcp, '_own_pages', lambda: ['about:blank'])
+	monkeypatch.setattr(harness_cloud, 'ensure_daemon', lambda: None)
+	(_, note), failed = await _exec(mcp, 'use_my_chrome()')
+	assert not failed and 'attached to local Chrome' in note and 'Switched from' in note
+	assert await _exec(mcp, 'print(2)') == (['2\n'], False)
 
 
 async def test_cli_mcp_with_remote_debugging_off_drives_its_own_chromium_and_says_how_to_get_chrome(monkeypatch):
@@ -1047,7 +1105,12 @@ async def test_a_desktop_keeps_any_browser_it_can_set_up_and_never_installs_chro
 	monkeypatch.setattr(harness_cloud, 'ensure_daemon', lambda *a, **k: attached.append(1))
 	(text, *note), failed = await _exec(cli_mcp.CLIMCPServer(), 'print(1)')
 	if browser == 'brave':
-		assert (text, note, failed, attached) == ('1\n', ['Browser: your own Chrome (its tabs and logins).'], False, [1])
+		assert (text, note, failed, attached) == (
+			'1\n',
+			['Browser: attached to local Chrome. Check list_tabs() for the expected tab.'],
+			False,
+			[1],
+		)
 		return
 	assert failed and not attached and text.startswith('Error: No browser to drive') and 'browser-use install' in text, text
 	why = 'only Snap Chromium is installed' if browser == 'snap' else 'no Chrome, Chromium or Edge is installed'
