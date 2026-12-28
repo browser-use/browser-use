@@ -2,7 +2,7 @@
 name = "browser-use"
 description = "Stealth browser infrastructure for AI agents: the open-source browser agent on raw CDP, cloud or local Chrome"
 authors = [{ name = "Gregor Zunic" }]
-version = "1.0.12"
+version = "1.0.13"
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.11,<4.0"

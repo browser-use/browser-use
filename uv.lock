@@ -86,7 +86,7 @@ wheels = [
 
 [[package]]
 name = "browser-use"
-version = "1.0.12"
+version = "1.0.13"
 source = { editable = "." }
 dependencies = [
     { name = "browser-harness" },
