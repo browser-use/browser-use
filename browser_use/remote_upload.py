@@ -36,7 +36,19 @@ def find(selector) -> str:
 	}})()"""
 
 
-SIZES = 'function () { return Array.from(this.files || [], f => f.size) }'
+# A change handler can consume the files and reset the input before DOM.setFileInputFiles returns.
+# Measure the selection at the input event so we don't send the same files through the page a second time.
+WATCH = """function (key) {
+	const sizes = () => Array.from(this.files || [], f => f.size);
+	let selected;
+	const remember = () => { selected = sizes(); };
+	this.addEventListener('input', remember, {capture: true, once: true});
+	this[key] = () => {
+		this.removeEventListener('input', remember, true);
+		delete this[key];
+		return selected ?? sizes();
+	};
+}"""
 PUT = """function (key, i, n, b64) {
 	const w = this.ownerDocument.defaultView;
 	((w[key] ||= [])[i] ||= [])[n] = Uint8Array.from(atob(b64), c => c.charCodeAt(0));
@@ -47,18 +59,19 @@ SET = """function (key, meta) {
 	const dt = new DataTransfer();
 	meta.forEach(([name, type], i) => dt.items.add(new File(parts[i] || [], name, {type})));
 	this.files = dt.files;
+	const count = this.files.length;
 	this.dispatchEvent(new Event('input', {bubbles: true}));
 	this.dispatchEvent(new Event('change', {bubbles: true}));
-	return this.files.length;
+	return count;
 }"""
 
 
 def set_files(cdp, object_id: str, path, remote: bool) -> int:
-	"""Set local file(s) on the file input object_id; returns how many it holds. A remote browser cannot read a local
+	"""Set local file(s) on the file input object_id; returns how many were set. A remote browser cannot read a local
 	path: Browser Use cloud rejects it ('Files must exist in the downloads directory'), another host's Chrome sets empty
-	or missing files. There, and whenever the input does not then hold files of the local sizes (Browser(cdp_url=) to a
-	remote host), the bytes go through the page, in parts (one browser-harness request takes at most 64 KiB), several
-	at a time. cdp(method, **params) runs on the element's session."""
+	or missing files. There, and whenever the selected files do not match the local sizes (Browser(cdp_url=) to a remote
+	host), the bytes go through the page, in parts (one browser-harness request takes at most 64 KiB), several at
+	a time. cdp(method, **params) runs on the element's session."""
 	import mimetypes
 
 	paths = local_paths(path)
@@ -75,13 +88,17 @@ def set_files(cdp, object_id: str, path, remote: bool) -> int:
 			raise RuntimeError(f'upload_file: {r["exceptionDetails"].get("text", "the page refused the files")}')
 		return r.get('result', {}).get('value')
 
+	key = f'__buUpload{os.urandom(4).hex()}'
 	if not remote:
 		with contextlib.suppress(RuntimeError):  # rejected: a remote browser behind cdp_url
-			cdp('DOM.setFileInputFiles', objectId=object_id, files=paths)
-			if call(SIZES) == [os.path.getsize(p) for p in paths]:
+			call(WATCH, key)
+			try:
+				cdp('DOM.setFileInputFiles', objectId=object_id, files=paths)
+			finally:
+				sizes = call('function (key) { return this[key]() }', key)
+			if sizes == [os.path.getsize(p) for p in paths]:
 				return len(paths)
 	files = [Path(p).read_bytes() for p in paths]
-	key = f'__buUpload{os.urandom(4).hex()}'
 	parts = [(i, n, k) for i, data in enumerate(files) for n, k in enumerate(range(0, len(data), UPLOAD_PART))]
 
 	def put(part: tuple[int, int, int]) -> None:  # part n of file i, decoded in the page

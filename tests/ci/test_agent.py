@@ -388,6 +388,26 @@ def test_reasoning_on_a_chat_backend_warns_instead_of_silently_doing_nothing(mon
 	assert 'ignored' not in caplog.text
 
 
+@pytest.mark.parametrize('remote', [False, True])
+async def test_upload_when_change_handler_clears_input(chrome, tmp_path, remote):
+	"""A site can consume the files and clear the input to allow choosing the same file again."""
+	browser = Browser(cdp_url=chrome['http'])
+	env = await browser.start()
+	repl = Repl(tmp_path, {**env, 'BU_REMOTE_BROWSER': '1'} if remote else env)
+	try:
+		(tmp_path / 'cv.txt').write_text('hello')
+		page = """<script>window.uploads = []</script><input type=file id=f onchange="uploads.push(this.files[0].size); this.value = ''">"""
+		r = await repl.call(
+			'exec',
+			f"new_tab({'data:text/html,' + page!r}); wait_for_load(); print(upload_file('#f', 'cv.txt'), js('uploads'))",
+			60,
+		)
+		assert r['error'] is None and r['output'].strip() == '1 [5]', r
+	finally:
+		await repl.close()
+		await browser.stop()
+
+
 async def test_remote_upload_sends_bytes(chrome, tmp_path):
 	"""Cloud browsers can't read local paths: upload_file sends the file's bytes through the page."""
 	browser = Browser(cdp_url=chrome['http'])
