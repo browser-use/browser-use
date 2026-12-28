@@ -22,6 +22,7 @@ from pydantic_ai.messages import (
 	UserContent,
 	UserPromptPart,
 )
+from pydantic_ai.models import Model
 from pydantic_ai.models.openai import OpenAIResponsesModel
 
 from browser_use.agent.loop import StreamedRequest, _is_image, _plain, as_text, reasoning_supported
@@ -245,16 +246,19 @@ async def judge_cached(
 		messages = [*history[:-1], replace(last, parts=[*last.parts, UserPromptPart(content)], instructions=instructions)]
 	else:
 		messages = [*history, ModelRequest(parts=[UserPromptPart(content)], instructions=instructions)]
-	model = agent.model
-	if isinstance(model, OpenAIResponsesModel):
-		model = StreamedRequest(model)
 	try:
+		model = agent.model
+		judge_params = replace(params, allow_text_output=True)
+		if isinstance(model, Model):
+			messages = model.prepare_messages(messages, judge_params)
+		if isinstance(model, OpenAIResponsesModel):
+			model = StreamedRequest(model)
 		async with asyncio.timeout(JUDGE_TIMEOUT_S):
 			response = await model_request(
 				cast(Any, model),
 				messages,
 				model_settings=cast(Any, _cached_settings(agent)),
-				model_request_parameters=replace(params, allow_text_output=True),
+				model_request_parameters=judge_params,
 			)
 	except Exception as e:  # the class and HTTP status only: a provider's message can quote what it was sent
 		status = getattr(e, 'status_code', None)
