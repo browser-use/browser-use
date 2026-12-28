@@ -226,13 +226,15 @@ POINT_JS = r"""function(editableCover) {
   if (!r.width || !r.height || x < 0 || y < 0 || x >= innerWidth || y >= innerHeight) throw Error('Target outside viewport');
   const hit = e.getRootNode().elementFromPoint(x, y);
   const textField = (n) => n && (['INPUT','TEXTAREA'].includes(n.tagName) || n.isContentEditable);
-  const covered = !e.contains(hit) && !(hit && hit.contains(e) && getComputedStyle(hit).pointerEvents !== 'none' && hit.tagName === 'LABEL') && !(editableCover && textField(e) && textField(hit));
+  let covered = !e.contains(hit) && !(hit && hit.contains(e) && getComputedStyle(hit).pointerEvents !== 'none' && hit.tagName === 'LABEL') && !(editableCover && textField(e) && textField(hit));
   // Inside same-origin iframes, add each frame's content-box offset to get top-level viewport coordinates.
   let px = x, py = y;
   for (let w = e.ownerDocument.defaultView; w && w.frameElement; w = w.parent) {
     const f = w.frameElement, fr = f.getBoundingClientRect(), cs = getComputedStyle(f);
     px += fr.x + f.clientLeft + parseFloat(cs.paddingLeft);
     py += fr.y + f.clientTop + parseFloat(cs.paddingTop);
+    // The target can be clear inside its document while a parent page covers the frame.
+    if (f.getRootNode().elementFromPoint(px, py) !== f) covered = true;
   }
   return {x: px, y: py, covered};
 }"""

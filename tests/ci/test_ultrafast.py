@@ -51,6 +51,11 @@ PAGES = {
 	'/aria': """<title>Aria</title><form action="/next"><input aria-label="Search" name=q aria-disabled=true></form>""",
 	'/hidden': '<title>Hidden</title><main aria-hidden=true><button>Behind popup</button></main>',
 	'/inner': """<title>Inner</title><button onclick="this.textContent = 'Inner done'">Inner button</button>""",
+	'/covered-frame': """<title>Checkout</title><iframe src="/frames" width=480 height=240></iframe>
+<button style="position:fixed;inset:0" onclick="document.title='Clicked overlay'; this.remove()">Dismiss</button>""",
+	'/covered-shadow-frame': """<title>Checkout</title>
+<div><template shadowrootmode="open"><iframe src="/inner"></iframe></template></div>
+<button style="position:fixed;inset:0" onclick="document.title='Clicked overlay'; this.remove()">Dismiss</button>""",
 	# A lone surrogate, as left by text cut in the middle of an emoji.
 	'/emoji': r"""<title>Emoji</title><input aria-label="Note">
 <button onclick="document.getElementById('out').textContent = 'Tweet text \ud83d'; document.querySelector('input').value = 'x\ud83d'">Cut</button>
@@ -240,6 +245,18 @@ async def test_state_shadow_dom_iframe_and_hidden_file_input(repl, site):
 	assert err is None, err
 	assert re.search(r'\[ok\] click \[\d+\] button "Inner button" -> page changed', out), out
 	assert 'button "Inner done"' in out
+
+
+@pytest.mark.parametrize('page', ['covered-frame', 'covered-shadow-frame'])
+async def test_click_does_not_hit_an_overlay_above_an_iframe(repl, site, page):
+	"""The target is clear in its own document. A button in the outer page covers the frame."""
+	out, err = await cell(repl, f"new_tab('{site}/{page}'); bu.state()" + IDOF)
+	assert err is None and 'button "Inner button"' in out, (out, err)
+	out, err = await cell(repl, "bu.click(idof('Inner button'))")
+	assert err and re.search(r'Target covered by \[\d+\] button "Dismiss"; nothing was clicked', err), (out, err)
+	assert '[state] Checkout |' in out
+	out, err = await cell(repl, "bu.click(idof('Dismiss')); bu.click(idof('Inner button'))")
+	assert err is None and 'button "Inner done"' in out, (out, err)
 
 
 async def test_a_change_inside_a_same_origin_iframe_is_reported(repl, site):
