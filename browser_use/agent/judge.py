@@ -7,6 +7,7 @@ import hashlib
 import json
 import logging
 from dataclasses import replace
+from itertools import chain
 from typing import TYPE_CHECKING, Any, cast
 
 from pydantic import BaseModel, Field, field_validator
@@ -110,22 +111,24 @@ def trace(messages: list[ModelMessage]) -> str:
 def screenshots(messages: list[ModelMessage], final: BinaryContent | None = None) -> list[BinaryContent]:
 	"""The judge's images: the run's screenshots (tool results; older ones the loop pruned are gone) and the final page,
 	each distinct one once, the last MAX_SCREENSHOTS of them, oldest first."""
-	images = [
+	images = (
 		c
-		for m in messages
+		for m in reversed(messages)
 		if isinstance(m, ModelRequest)
-		for p in m.parts
+		for p in reversed(m.parts)
 		if isinstance(p, ToolReturnPart) and isinstance(p.content, list)
-		for c in p.content
+		for c in reversed(p.content)
 		if _is_image(c)
-	]
+	)
 	shots: list[BinaryContent] = []
 	seen: set[bytes] = set()
-	for c in reversed([*images, *filter(None, [final])]):
+	for c in chain((final,) if final is not None else (), images):
 		if (digest := hashlib.sha256(c.data).digest()) not in seen:
 			seen.add(digest)
 			shots.append(c)
-	return shots[:MAX_SCREENSHOTS][::-1]
+			if len(shots) == MAX_SCREENSHOTS:
+				break
+	return shots[::-1]
 
 
 def prompt(task: str, result: AgentHistoryList, judge_context: str | None) -> str:
