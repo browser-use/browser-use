@@ -288,6 +288,36 @@ async def test_a_text_only_model_that_rejects_the_images_is_judged_from_the_text
 	assert [type(c) for c in sent] == [list, str]
 
 
+async def test_failed_text_retry_after_image_rejection_still_counts_usage(fake_browser, tmp_path, monkeypatch):
+	from unittest.mock import AsyncMock
+
+	from pydantic_ai.exceptions import ModelHTTPError
+	from pydantic_ai.messages import ModelResponse, ToolCallPart
+	from pydantic_ai.models.function import FunctionModel
+	from pydantic_ai.usage import RequestUsage
+
+	monkeypatch.setattr(Agent, '_final_screenshot', AsyncMock(return_value=b'page'))
+	seen = []
+
+	def reply(messages, info):
+		if not seen:
+			seen.append('task')
+			return ModelResponse(parts=[ToolCallPart(*FINISH)], usage=RequestUsage(input_tokens=100, output_tokens=10))
+		if isinstance(messages[-1].parts[-1].content, list):
+			seen.append('image')
+			raise ModelHTTPError(400, 'm', {'error': 'image input is not supported'})
+		seen.append('text')
+		return ModelResponse(
+			parts=[ToolCallPart('final_result', {'success': 'maybe'})],
+			usage=RequestUsage(input_tokens=41, output_tokens=6),
+		)
+
+	result = await agent(FunctionModel(reply), tmp_path).run()
+	assert seen == ['task', 'image', 'image', 'text']
+	assert (result.status, result.text, result.judgement) == ('completed', 'done', None)
+	assert (result.usage['requests'], result.usage['input'], result.usage['output']) == (2, 141, 16)
+
+
 async def test_the_final_page_is_taken_through_the_daemon_and_never_fails_the_run(fake_browser, tmp_path, monkeypatch):
 	import base64
 

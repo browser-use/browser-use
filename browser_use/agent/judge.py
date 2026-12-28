@@ -188,7 +188,9 @@ async def judge_run(
 						# a 429's body names its x-ratelimit-limit-input-images header: a rate limit, not images rejected
 						raise
 					logger.info(f'The model rejected the screenshots ({e.status_code}): judging the run from the text alone')
-					run = await judge.run(text)
+					# Each capture records only the first run. Keep the retry's usage even if its answer is invalid.
+					with capture_run_messages() as messages:
+						run = await judge.run(text)
 		except Exception as e:  # a provider error, an answer that does not fit the schema, the timeout
 			# the class and HTTP status only: a provider's message can quote what it was sent
 			status = getattr(e, 'status_code', None)
