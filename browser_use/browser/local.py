@@ -468,7 +468,7 @@ class LocalBrowser:
 		"""Start the watchdog that cleans up after this process if it dies without stopping Chrome (SIGKILL, OOM).
 		daemon: the browser-harness daemon's name (a reattach replaces the process, never the name)."""
 		if self.proc is not None and self.watchdog is None:
-			self.watchdog = start_watchdog(self.proc.pid, self.tmp, daemon, daemon_pid)
+			self.watchdog = start_watchdog(self.proc.pid, self.tmp, daemon, daemon_pid, ws=self.ws)
 
 	def stop(self) -> None:
 		watchdog, self.watchdog = self.watchdog, None
@@ -507,37 +507,68 @@ sys.stdin.buffer.read()
 chrome, tmp, name, first, started = int(sys.argv[1]), sys.argv[2], sys.argv[3], int(sys.argv[4]), json.loads(sys.argv[5])
 chrome_started = json.loads(sys.argv[6])
 cloud = os.environ.get('BU_CLEANUP_BROWSER_ID', '')
-daemon = 0
+ws = os.environ.pop('BU_CLEANUP_CHROME_WS', '')
+tmp_id = json.loads(sys.argv[7])
+def fingerprint(pid):
+    try:
+        from browser_harness import admin
+        return admin._process_start_time(pid)
+    except Exception:
+        return None
+
+def owns(pid, stamp):
+    return pid > 0 and stamp is not None and fingerprint(pid) == stamp
+
+daemon, daemon_started = first, started
 try:
     from browser_harness import _ipc, admin
     if cloud:
         admin._stop_cloud_browser(cloud)
-    daemon = _ipc.identify(name, 2.0) or 0
-    if not daemon and first and started is not None and admin._process_start_time(first) == started:
-        daemon = first
-    if chrome and chrome_started is not None and admin._process_start_time(chrome) != chrome_started:
-        chrome = 0  # exited before us: the number may be another process group's now
+    current = _ipc.identify(name, 2.0)
+    if current and current != first:
+        daemon, daemon_started = current, fingerprint(current)
 except Exception:
     pass
-def kill(pid, group, sig):
+
+win = sys.platform == 'win32'
+def signal_owned(pid, stamp, force=False, group=False):
+    if not owns(pid, stamp):
+        return
     try:
-        if sys.platform == 'win32':
-            subprocess.run(['taskkill', '/F', '/T', '/PID', str(pid)], capture_output=True)
+        if win:
+            subprocess.run(['taskkill', '/F', '/T', '/PID', str(pid)], capture_output=True, timeout=5)
+        elif force:
+            (os.killpg if group else os.kill)(pid, signal.SIGKILL)
         else:
-            (os.killpg if group else os.kill)(pid, sig)
-    except OSError:
+            os.kill(pid, signal.SIGTERM)
+    except (OSError, subprocess.TimeoutExpired):
         pass
-if daemon:
-    kill(daemon, False, signal.SIGTERM)
-if chrome:  # never 0: killpg(0) is this watchdog's own group
-    kill(chrome, True, signal.SIGTERM)
-time.sleep(3)
-if sys.platform != 'win32':
-    if chrome:
-        kill(chrome, True, signal.SIGKILL)
-    if daemon:
-        kill(daemon, False, signal.SIGKILL)
-for _ in range(20 if tmp else 0):
+
+signal_owned(daemon, daemon_started)
+if owns(chrome, chrome_started):
+    closed = False
+    if ws:
+        try:
+            from browser_use.browser.local import _close_over_cdp
+            closed = owns(chrome, chrome_started) and _close_over_cdp(ws)
+        except Exception:
+            pass
+    if not closed and not win:
+        signal_owned(chrome, chrome_started)  # leave the network service alive to flush cookies
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and owns(chrome, chrome_started):
+        time.sleep(0.1)
+    signal_owned(chrome, chrome_started, force=True, group=True)
+if not win and owns(daemon, daemon_started):
+    time.sleep(3)
+    signal_owned(daemon, daemon_started, force=True)
+for _ in range(20 if tmp_id else 0):
+    try:
+        st = os.lstat(tmp)
+    except OSError:
+        break
+    if [st.st_dev, st.st_ino] != tmp_id:
+        break  # the original directory was swept and its path reused
     shutil.rmtree(tmp, ignore_errors=True)
     if not os.path.exists(tmp):
         break
@@ -546,7 +577,7 @@ for _ in range(20 if tmp else 0):
 
 
 def start_watchdog(
-	chrome_pid: int, tmp: Path | str, daemon: str, daemon_pid: int | None, cloud_id: str = ''
+	chrome_pid: int, tmp: Path | str, daemon: str, daemon_pid: int | None, cloud_id: str = '', *, ws: str | None = None
 ) -> subprocess.Popen | None:
 	"""The watchdog (WATCHDOG) for a launched Chrome, or for a daemon alone (chrome_pid 0, tmp '') and the cloud browser
 	cloud_id; None when it cannot start. The id drives the browser without a key (its CDP hostname): it goes in the
@@ -555,13 +586,18 @@ def start_watchdog(
 	with contextlib.suppress(Exception):
 		from browser_harness import admin
 
-		started = admin._process_start_time(daemon_pid) if daemon_pid else None
 		chrome_started = admin._process_start_time(chrome_pid) if chrome_pid else None
+		started = admin._process_start_time(daemon_pid) if daemon_pid else None
+	tmp_id = None
+	if tmp and Path(tmp).name.startswith(TMP_PREFIX) and (Path(tmp) / OWNER).is_file():
+		with contextlib.suppress(OSError):
+			st = os.lstat(tmp)
+			tmp_id = (st.st_dev, st.st_ino)
 	try:
 		args = (str(chrome_pid), str(tmp), daemon, str(daemon_pid or 0), json.dumps(started), json.dumps(chrome_started))
 		return subprocess.Popen(
-			[sys.executable, '-P', '-c', WATCHDOG, *args],
-			env={**os.environ, 'BU_CLEANUP_BROWSER_ID': cloud_id},
+			[sys.executable, '-P', '-c', WATCHDOG, *args, json.dumps(tmp_id)],
+			env={**os.environ, 'BU_CLEANUP_BROWSER_ID': cloud_id, 'BU_CLEANUP_CHROME_WS': ws or ''},
 			stdin=subprocess.PIPE,
 			stdout=subprocess.DEVNULL,
 			stderr=subprocess.DEVNULL,
