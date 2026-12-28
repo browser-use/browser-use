@@ -880,6 +880,9 @@ def _setup_fails(monkeypatch, error: str = 'remote-debugging-setup: none of your
 	'reason',
 	[
 		'permission-blocked: Chrome did not approve the connection',
+		'permission-blocked: the pending Chrome connection ended before approval',
+		'permission-blocked: timed out during opening handshake',
+		'CDP WS handshake failed: timed out during opening handshake',
 		'connection timed out',
 		'CDP WS handshake failed: connection closed',
 	],
@@ -899,7 +902,10 @@ async def test_mcp_suggests_manual_consent_before_retrying_local_chrome(monkeypa
 		result = await handler(None, types.CallToolRequestParams(name=name, arguments=args))
 		text = result.content[0].text
 		assert result.is_error and 'Allow' in text and 'retry' in text and 'user confirms' in text
-		assert all(word not in text for word in ('ran', 'declined', 'did not approve', 'browser_login', 'start_remote_daemon'))
+		assert all(
+			word not in text
+			for word in ('ran', 'permission-blocked', 'declined', 'did not approve', 'browser_login', 'start_remote_daemon')
+		)
 		assert ('timed out' in text) == ('timed out' in reason)
 	assert attempts == [1, 1]
 	monkeypatch.setattr(harness_cloud, 'ensure_daemon', lambda: None)

@@ -250,10 +250,11 @@ def _attach_chrome() -> None:
 	except (RuntimeError, TimeoutError) as e:
 		if isinstance(e, CloudBrowserError) or not admin._is_local_chrome_mode():
 			raise
-		if str(e).startswith(('permission-blocked:', 'handshake-wait:')):
-			reason = 'permission-blocked: Local Chrome has not connected.'
-		elif isinstance(e, TimeoutError) or 'timed out' in str(e).lower():
+		# The harness can report a handshake timeout as permission-blocked. Neither tells us what the user chose.
+		if isinstance(e, TimeoutError) or 'timed out' in str(e).lower():
 			reason = 'Connecting to local Chrome timed out.'
+		elif str(e).startswith(('permission-blocked:', 'handshake-wait:')):
+			reason = 'Local Chrome has not connected.'
 		elif str(e).startswith('CDP WS handshake failed:'):
 			reason = 'Local Chrome failed to connect (CDP WebSocket handshake failed).'
 		else:
