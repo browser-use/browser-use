@@ -89,7 +89,13 @@ async def test_keep_alive_keeps_browser_and_repl_between_runs(chrome, tmp_path):
 	await agent.close()
 	assert admin.daemon_alive(name)  # keep_alive: the caller stops it
 	await browser.stop()
-	assert browser.name is None and not admin.daemon_alive(name)
+	assert browser.name is None
+	# The daemon acknowledges shutdown before its IPC endpoint stops answering pings.
+	deadline = time.monotonic() + 5
+	while await asyncio.to_thread(admin.daemon_alive, name):
+		if time.monotonic() >= deadline:
+			pytest.fail(f'Daemon {name} still answers pings after Browser.stop()')
+		await asyncio.sleep(0.05)
 
 
 async def test_a_keep_alive_browser_whose_daemon_died_between_runs_starts_in_the_agents_tab(chrome, tmp_path):
@@ -204,13 +210,20 @@ async def test_a_page_exception_in_the_step_log_cannot_drive_the_terminal(chrome
 	assert handler.format(raw).endswith('page said \\x1b]52;c;ZWNobw==\\x07\\x9b2K')  # any browser_use line, C1 too
 
 
-async def test_your_chrome_reads_titles_unmarked_on_a_daemon_that_marks_them(chrome, tmp_path, monkeypatch):
+@pytest.mark.parametrize('owner, mark', [('', ''), ('amy', ''), ('amy', 'deliverable')])  # BH_OWNER; mark_tab
+async def test_your_chrome_reads_titles_unmarked_on_a_daemon_that_marks_them(chrome, tmp_path, monkeypatch, owner, mark):
 	"""Retest round 2: after `browser-use` (CLI) or an older wheel started the shared daemon with browser-harness's
 	default BH_TAB_MARKER, Browser('chrome') reused it (it cannot change a running daemon's env) and answered 'What is
-	the title of https://example.com?' with '🐴 Example Domain'. The daemon re-marks the attached tab after every load."""
+	the title of https://example.com?' with '🐴 Example Domain'. The daemon re-marks the attached tab after every load.
+	Its marker is the horse and then the owner's label and an optional mark: with a named owner (BH_OWNER=<name>, which
+	sub-agents and parallel agents are told to set; name_session) the title was read back as '🐴amy Example Domain'."""
 	from browser_harness import admin
 
-	name = f'butestmarked{os.getpid()}'
+	if owner:
+		monkeypatch.setenv('BH_OWNER', owner)
+	else:
+		monkeypatch.delenv('BH_OWNER', raising=False)
+	name = f'butestmarked{os.getpid()}{owner}{mark}'  # a daemon per case
 	monkeypatch.setenv('BU_NAME', name)
 	monkeypatch.setattr(admin, 'NAME', name)
 	monkeypatch.setenv('BU_CDP_WS', chrome['ws'])
@@ -220,6 +233,8 @@ async def test_your_chrome_reads_titles_unmarked_on_a_daemon_that_marks_them(chr
 	# The tab that daemon already drives and marked (a CLI call left it there): the agent starts on it.
 	tab = _daemon_cdp(name, 'Target.createTarget', url='data:text/html,<title>Before</title><h1>ok</h1>')['targetId']
 	assert 'error' not in _daemon_request(name, {'meta': 'switch_tab', 'target_id': tab})
+	if mark:  # mark_tab: a tab the owner holds, which switch_tab() made it
+		assert 'error' not in _daemon_request(name, {'meta': 'mark_tab', 'target_id': tab, 'mark': mark})
 	deadline = time.time() + 5
 	while not _daemon_cdp(name, 'Runtime.evaluate', expression='document.title')['result']['value'].startswith('\U0001f434'):
 		assert time.time() < deadline, 'the daemon never marked the tab'
