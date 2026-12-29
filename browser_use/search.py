@@ -13,6 +13,7 @@ import re
 import threading
 import urllib.error
 import urllib.request
+from contextvars import ContextVar
 from typing import Any
 from urllib.parse import urlparse
 
@@ -54,6 +55,8 @@ class WebSearch:
 	def __init__(self, api_key: str, url: str):
 		self.api_key, self.url = api_key, url
 		self.charges: list[float] = []
+		# asyncio.to_thread copies the calling context. A late response still belongs to the run that sent the query.
+		self.run_charges: ContextVar[list[float] | None] = ContextVar('search_charges', default=None)
 		self._lock = threading.Lock()  # a cancelled call's thread can still finish while the next one runs
 
 	def __call__(self, query: str, num_results: int | None = None, category: str | None = None) -> dict[str, Any]:
@@ -93,6 +96,8 @@ class WebSearch:
 		if (charge := parse_usd(meta.get('charge_usd')) if isinstance(meta, dict) else None) is not None:
 			with self._lock:
 				self.charges.append(charge)
+				if (charges := self.run_charges.get()) is not None:
+					charges.append(charge)
 		results = parsed.get('results')
 		if isinstance(results, list):
 			hits = results
