@@ -1147,6 +1147,50 @@ async def test_a_custom_tool_returning_an_object_pydantic_cannot_serialize_does_
 	assert 'Response(status=ok, rows=3)' in str(seen[1][-1].parts[0].content)
 
 
+@pytest.mark.parametrize('secrets', [None, {'pin': '123'}])
+@pytest.mark.parametrize('result_kind', ['dict', 'dataclass', 'model'])
+async def test_custom_tool_binary_values_reach_the_next_turn(tmp_path, secrets, result_kind):
+	"""A non-UTF-8 digest was accepted by Pydantic AI but broke redaction or the next request's context estimate."""
+	from dataclasses import dataclass
+
+	from pydantic_ai import BinaryContent, ToolReturn
+
+	from browser_use import Tools
+	from browser_use.agent.judge import trace
+
+	@dataclass
+	class Download:
+		digest: bytes
+		pin: bytes
+
+	class DownloadModel(BaseModel):
+		digest: bytes
+		pin: bytes
+
+	container = {'dict': dict, 'dataclass': Download, 'model': DownloadModel}[result_kind]
+	tools = Tools()
+	image = BinaryContent(b'\xff\xd8', media_type='image/jpeg')
+
+	@tools.action('Inspect the download')
+	def inspect_download(preview: bool) -> object:
+		if preview:
+			return ToolReturn(return_value=[image, b'\xff\xd8'])
+		return container(digest=b'\xff\xd8', pin=b'123')
+
+	model, seen = script(
+		('inspect_download', {'preview': False}),
+		('inspect_download', {'preview': True}),
+		('finish', {'result': 'ok', 'success': True}),
+	)
+	session = Session(repl=FakeRepl(tmp_path, secrets))
+	result = await run(build_agent(model, tools=tools.functions), 'task', session, 'function:x')
+	assert result.status == 'completed', result.error
+	first = seen[1][-1].parts[0]
+	assert json.loads(first.model_response_str()) == {'digest': '_9g=', 'pin': '<secret:pin>' if secrets else 'MTIz'}
+	assert seen[2][-1].parts[0].content[0] == image
+	assert '_9g=' in trace(result.messages)
+
+
 @pytest.mark.parametrize('secrets', [None, {'pw': 'hunter2-value'}])
 async def test_a_custom_tool_returning_a_value_that_contains_itself_does_not_end_the_run(tmp_path, secrets):
 	"""A tree with parent links (a dict or dataclass that reaches itself) raised ValueError 'Circular reference
