@@ -848,7 +848,7 @@ async def test_output_model_schema_that_is_not_a_type_raises_at_agent(fake_brows
 	from pydantic_ai import StructuredDict
 
 	schema = {'type': 'object', 'properties': {'titles': {'type': 'array', 'items': {'type': 'string'}}}}
-	for bad in (schema, 3, 'x'):
+	for bad in (schema, 3, 'x', {}, [], False, 0):  # falsy invalid values silently became str
 		with pytest.raises(TypeError, match=r'output_model_schema must be a type .*StructuredDict'):
 			Agent('t', script()[0], browser=Browser(local=True), output_model_schema=bad)
 	model, _ = script(('finish', {'success': True, 'result': {'titles': ['a', 'b']}}))
