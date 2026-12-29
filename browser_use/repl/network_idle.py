@@ -24,12 +24,15 @@ def wait_for_network_idle(timeout=10.0, idle_ms=500):
 	documents, which finish on their own targets, are not waited for."""
 	from browser_harness import helpers
 
-	deadline = time.time() + timeout
-	last_activity = time.time()
+	# The deadline and the idle window are durations, so a wall-clock step must
+	# not decide them: with `time.time()` a forward step skipped the idle window
+	# (the first quiet poll returned True) and a backward step ran past `timeout`.
+	deadline = time.monotonic() + timeout
+	last_activity = time.monotonic()
 	inflight: dict[str, str | None] = {}  # requestId -> frameId
 	remote: set[str] = set()  # frames of the tab now in another process (out-of-process iframes)
 	active_session = helpers._send({'meta': 'session'}).get('session_id')
-	while time.time() < deadline:
+	while time.monotonic() < deadline:
 		for e in helpers.drain_events():
 			if e.get('session_id') != active_session:
 				continue
@@ -38,18 +41,18 @@ def wait_for_network_idle(timeout=10.0, idle_ms=500):
 			if method == 'Network.requestWillBeSent':
 				if params.get('loaderId') != '' and params.get('frameId') not in remote:
 					inflight[params.get('requestId')] = params.get('frameId')
-				last_activity = time.time()
+				last_activity = time.monotonic()
 			elif method in ('Network.loadingFinished', 'Network.loadingFailed'):
 				inflight.pop(params.get('requestId'), None)
-				last_activity = time.time()
+				last_activity = time.monotonic()
 			elif method.startswith('Network.'):
-				last_activity = time.time()
+				last_activity = time.monotonic()
 			elif method == 'Page.frameDetached' and params.get('reason') == 'swap':
 				remote.add(params.get('frameId'))
 				inflight = {r: f for r, f in inflight.items() if f != params.get('frameId')}
 			elif method == 'Page.frameAttached':
 				remote.discard(params.get('frameId'))
-		if not inflight and (time.time() - last_activity) * 1000 >= idle_ms:
+		if not inflight and (time.monotonic() - last_activity) * 1000 >= idle_ms:
 			return True
 		time.sleep(0.1)
 	return False
