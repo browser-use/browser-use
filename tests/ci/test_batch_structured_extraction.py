@@ -133,10 +133,10 @@ def test_csv_formula_escape(value):
 
 def test_url_input_and_schema(tmp_path):
 	path = tmp_path / 'urls.txt'
-	path.write_text('\ufeff# header\nhttps://example.com/a\n\nhttps://example.com/a\nhttps://example.com/b\n')
+	path.write_text('\ufeff# header\nhttps://example.com/a\n\nhttps://example.com/a\nhttps://example.com/b\n', encoding='utf-8')
 	assert read_urls(path) == URLS[:2]
 	for invalid in ('file:///etc/passwd', 'https://user:pass@example.com', 'https://example.com:bad', 'not a URL'):
-		path.write_text(invalid)
+		path.write_text(invalid, encoding='utf-8')
 		with pytest.raises(ValueError, match='Line 1'):
 			read_urls(path)
 	with pytest.raises(ValidationError):

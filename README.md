@@ -301,7 +301,7 @@ You can also host the Python library and browsers on your own infrastructure.
 
 ### Batch structured extraction
 
-For multiple public pages, the [batch example](examples/batch_structured_extraction.py) extracts a Pydantic record per URL:
+For multiple public pages, the [batch example](https://github.com/browser-use/browser-use/blob/main/examples/batch_structured_extraction.py) extracts a Pydantic record per URL:
 
 ```bash
 uv run python examples/batch_structured_extraction.py urls.txt --concurrency 3 --retries 2
