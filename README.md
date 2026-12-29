@@ -299,6 +299,18 @@ You can also host the Python library and browsers on your own infrastructure.
 
 <br/>
 
+### Batch structured extraction
+
+For multiple public pages, the [batch example](https://github.com/browser-use/browser-use/blob/main/examples/batch_structured_extraction.py) extracts a Pydantic record per URL:
+
+```bash
+uv run python examples/batch_structured_extraction.py urls.txt --concurrency 3 --retries 2
+```
+
+Put one HTTP(S) URL per line in `urls.txt`. Change `PageData` and the extraction prompt for your own schema. Each extraction attempt opens a fresh browser session; use `--local --model <model>` for local Chromium with your own provider credentials. Without these flags the example uses the default Browser Use Cloud/model (which may incur charges). Use only public pages you are authorized to access.
+
+Successful records are committed to `extraction.sqlite3`; `extraction.csv` is replaced atomically after each success. Re-run with the same input, model, timeout, mode and paths to retry failures or resume after interruption. If the CSV is missing or stale, it is regenerated from SQLite before extraction begins. Use new paths when changing inputs or schema. Only one process should write a given checkpoint/output pair. The attempt timeout requests cancellation; a 30-second cleanup grace period allows cooperative browser shutdown before retries. If cleanup fails or exceeds its grace period, the batch stops rather than launching another attempt. This is not a hard process deadline (blocking code or a cancellation-resistant coroutine can delay exit). The example is designed for moderate batches: rewriting the CSV per result prioritizes correctness over throughput. Structured output validates shape, not factual accuracy. Browser domain restrictions are an agent guard, not a security sandbox.
+
 ## Citation
 
 If you use Browser Use in your research or project, please cite:
