@@ -951,7 +951,10 @@ async def test_cost_uses_the_service_tier_returned_by_the_model(responses_server
 	from pydantic_ai.providers.openai import OpenAIProvider
 
 	url, requests, replies = responses_server
-	replies.append({'service_tier': tier, 'output': [call('finish', {'result': 'ok'}, 1)]})
+	reply: dict = {'output': [call('finish', {'result': 'ok'}, 1)]}
+	if tier is not None:
+		reply['service_tier'] = tier
+	replies.append(reply)
 	model = OpenAIResponsesModel('gpt-6-luna', provider=OpenAIProvider(base_url=url, api_key='fake-test-key'))
 	agent = build_agent(model, model_settings={'service_tier': 'auto'})
 	result = await run(agent, 'task', Session(repl=Repl(tmp_path)), 'openai:gpt-6-luna')
