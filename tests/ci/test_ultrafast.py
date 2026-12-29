@@ -149,6 +149,12 @@ def static_instructions(agent):
 	return [i.instruction for i in agent._instructions if isinstance(i.instruction, str)]
 
 
+def test_ultrafast_click_refusals():
+	[prompt] = static_instructions(build_agent(mode='ultrafast'))
+	assert 'Never retry a covered or disabled target raw' in prompt
+	assert 'If a helper fails once, do it raw.' not in prompt
+
+
 def test_default_prompt_unchanged():
 	"""Default mode is the evaluated path: its system prompt must stay byte-identical (sha256 from 0.2.0, plus the
 	finish success line that made success required, minus the finish-whole-job and verify-answer paragraphs bu-pi lacks,
@@ -156,10 +162,11 @@ def test_default_prompt_unchanged():
 	from this machine, not the browser, and returns bytes for binary: C31; native <select> is set in page code, never
 	clicked: C34; downloads are checked with downloads(), not Browser.downloadProgress events, which a cell drained
 	before they arrived, so the model clicked again; uploads take the task's existing file, which the agent never creates
-	or overwrites, without the hand-written DataTransfer fallback upload_file now does itself: t8_files)."""
+	or overwrites, without the hand-written DataTransfer fallback upload_file now does itself: t8_files; report_issue()
+	tells the Browser Use team when browser-use gets in the agent's way, a missing helper included: library_feedback)."""
 	default = static_instructions(build_agent())
 	assert default == [SYSTEM_PROMPT] == static_instructions(build_agent(mode='default'))
-	assert hashlib.sha256(default[0].encode()).hexdigest() == 'ede89c21572d7ecf37ad2f24a61c529a54a82bbf01d0f715082afcde33ce970b'
+	assert hashlib.sha256(default[0].encode()).hexdigest() == '01cd1da6278fdb263bcca92a24adf61a949efd26445a54a8cfab373a1c506023'
 	assert static_instructions(build_agent(instructions='X')) == [f'{SYSTEM_PROMPT}\nX']
 	assert static_instructions(build_agent(mode='ultrafast')) == [(SYSTEM_PROMPT + AX_PROMPT).rstrip()]
 	assert static_instructions(build_agent(mode='ultrafast', instructions='X')) == [f'{SYSTEM_PROMPT}{AX_PROMPT}\nX']
@@ -493,3 +500,58 @@ async def test_agent_ultrafast_end_to_end(chrome, site, tmp_path):
 	text = ret.content[0]
 	assert re.search(r'\[ok\] click \[\d+\] button "Go" -> page changed\n\[state\] Act', text), text
 	assert '\nClicked\n' in text
+
+
+@pytest.fixture
+def network_tracker():
+	from collections import OrderedDict
+
+	from browser_use.ax import AxHelpers
+
+	bu = object.__new__(AxHelpers)
+	bu.inflight = {}
+	bu.last_net = {}
+	bu.nav_errors = {}
+	bu._worker_scripts = OrderedDict()
+	return bu
+
+
+@pytest.mark.parametrize('completion', ['Network.loadingFinished', 'Network.loadingFailed'])
+def test_worker_requests_do_not_hold_settle_open(network_tracker, completion):
+	bu = network_tracker
+	bu._observe('Network.requestWillBeSent', {'type': 'Script', 'requestId': 'worker', 'loaderId': ''}, 'tab')
+	assert 'tab' not in bu.last_net
+	# A dropped connection can fail on the initiating tab before the worker target exists.
+	bu._observe(completion, {'type': 'Other', 'requestId': 'worker'}, 'tab')
+	assert 'tab' not in bu.last_net
+	assert not bu.inflight['tab']
+	assert not bu._worker_scripts
+
+
+def test_only_matching_worker_completions_are_ignored(network_tracker):
+	bu = network_tracker
+	bu._observe('Network.requestWillBeSent', {'type': 'Script', 'requestId': 'id', 'loaderId': ''}, 'tab')
+	bu._observe('Network.loadingFinished', {'requestId': 'id'}, 'other')
+	assert 'other' in bu.last_net and 'tab' not in bu.last_net
+	for kind, loader_id in [('Preflight', ''), ('Script', 'loader'), ('Fetch', '')]:
+		bu._observe('Network.requestWillBeSent', {'type': kind, 'requestId': 'id', 'loaderId': loader_id}, 'tab')
+		assert 'id' in bu.inflight['tab']
+		bu.last_net.clear()
+		bu._observe('Network.loadingFinished', {'requestId': 'id'}, 'tab')
+		assert not bu.inflight['tab'] and 'tab' in bu.last_net
+	bu.last_net.clear()
+	bu._observe('Network.loadingFinished', {'requestId': 'unseen'}, 'tab')
+	assert 'tab' in bu.last_net
+
+
+def test_worker_tracking_is_bounded_when_completions_go_elsewhere(network_tracker):
+	from browser_use.ax import EVENT_BUFFER
+
+	bu = network_tracker
+	for i in range(EVENT_BUFFER + 1):
+		bu._observe('Network.requestWillBeSent', {'type': 'Script', 'requestId': str(i), 'loaderId': ''}, 'tab')
+	assert len(bu._worker_scripts) == EVENT_BUFFER
+	bu._observe('Network.loadingFailed', {'requestId': '0'}, 'tab')
+	assert 'tab' in bu.last_net  # evicted IDs conservatively restart the quiet window
+	bu._observe('Target.detachedFromTarget', {'sessionId': 'tab'}, None)
+	assert not bu._worker_scripts

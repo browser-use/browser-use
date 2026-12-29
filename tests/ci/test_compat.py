@@ -38,7 +38,6 @@ GUIDE = r' Migration guide: https://github\.com/browser-use/browser-use/blob/mai
 		'register_should_stop_callback',
 		'generate_gif',
 		'judge_llm',  # judge
-		'ground_truth',
 		'enable_planning',  # planner
 		'planner_llm',
 		'planning_replan_on_stall',
@@ -78,7 +77,7 @@ def test_available_file_paths_error_says_there_is_no_allowlist(no_browser):
 
 def test_0x_tuning_knobs_warn_and_construct(no_browser, caplog, monkeypatch):
 	"""use_vision=False alone is on 31% of 0.x devices: a script that only tuned the old loop keeps running."""
-	knobs = dict(use_vision=False, max_actions_per_step=3, flash_mode=True, use_judge=False, use_thinking=True, max_failures=5)
+	knobs = dict(use_vision=False, max_actions_per_step=3, flash_mode=True, use_thinking=True, max_failures=5)
 	monkeypatch.setattr(logging.getLogger('browser_use'), 'propagate', True)  # caplog listens on the root logger
 	with caplog.at_level('WARNING', logger='browser_use'):
 		Agent('t', script()[0], **knobs)
@@ -252,8 +251,13 @@ def test_0x_module_paths_name_their_replacement(path, instead):
 	with pytest.raises(ModuleNotFoundError, match=rf'^browser_use\.[\w.]+ {REMOVED}.*{GUIDE}') as raised:
 		importlib.import_module(path)
 	assert instead in str(raised.value) and path.startswith(raised.value.name or '-')
+
+
+def test_unknown_module_keeps_pythons_import_error():
+	import importlib
+
 	with pytest.raises(ModuleNotFoundError, match=r"^No module named 'browser_use\.not_a_0x_module'$"):
-		importlib.import_module('browser_use.not_a_0x_module')  # a path 0.x never had is left to Python
+		importlib.import_module('browser_use.not_a_0x_module')
 
 
 @pytest.mark.parametrize(
@@ -271,12 +275,13 @@ def test_0x_module_paths_name_their_replacement(path, instead):
 def test_0x_submodules_imported_from_their_package_name_their_replacement(package, module):
 	"""`from browser_use.browser import session`: Python's from-import asks the package for the name first and swallows
 	the import hook's ModuleNotFoundError for a missing submodule, so it raised a bare "cannot import name 'session'"."""
-	import subprocess
-
 	with pytest.raises(ModuleNotFoundError, match=rf'^{re.escape(package)}\.{module} {REMOVED}.*{GUIDE}'):
 		exec(f'from {package} import {module}')
-	# real 1.0 modules under a 0.x prefix the hook knows (browser_use.tools, browser_use.llm) still import, in a fresh
-	# interpreter where no package has them as attributes yet
+
+
+def test_real_modules_under_0x_prefixes_import_in_a_fresh_interpreter():
+	import subprocess
+
 	code = 'from browser_use import tools, llm, agent, skills; from browser_use.mcp import cli_mcp; from browser_use.skills import install'
 	r = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, timeout=60)
 	assert r.returncode == 0, r.stderr
@@ -492,7 +497,7 @@ def test_result_keeps_common_0x_methods():
 	assert (failed.final_result(), failed.is_done(), failed.is_successful(), failed.errors()) == (None, False, None, ['boom'])
 
 
-@pytest.mark.parametrize('name', ['urls', 'screenshots', 'action_names', 'model_thoughts', 'history', 'judgement', 'is_judged'])
+@pytest.mark.parametrize('name', ['urls', 'screenshots', 'action_names', 'model_thoughts', 'history', 'is_judged'])
 def test_removed_result_methods_raise_attribute_error(name):
 	with pytest.raises(AttributeError, match=rf'^AgentHistoryList\.{name} {REMOVED} In 1\.0: '):
 		getattr(result(), name)
@@ -1089,7 +1094,7 @@ async def test_failed_run_fallback_output_never_shows_a_secret(tmp_path):
 	assert secret not in str(r.output) and secret not in r.text and '<secret:pw>' in str(r.output)
 
 
-def test_cost_is_the_price_of_the_model_that_answered():
+def test_cost_is_the_price_of_the_model_that_answered(monkeypatch):
 	"""H12: Gemini was priced as the requested alias (gemini-3.5-flash) while the response came from (and was billed as)
 	gemini-3.6-flash: about 2.3x too high. Review: an unknown served model was priced as the requested one; only a
 	snapshot of the requested model (or no served name) falls back to the requested price."""
@@ -1106,7 +1111,18 @@ def test_cost_is_the_price_of_the_model_that_answered():
 	assert usage_and_cost([answer], 'google-gla:gemini-2.5-pro')[1] == pytest.approx(served) != pytest.approx(requested)
 	unknown = ModelResponse(parts=[TextPart('x')], usage=u, model_name='gemini-made-up-model-9')
 	assert usage_and_cost([unknown], 'google-gla:gemini-2.5-pro')[1] is None
-	for served in ('gemini-2.5-pro-made-up-snapshot-9', None):
+
+	# Pricing providers may match prefixes themselves. Only the base model has a known price here.
+	def base_price(usage, *, model_ref, provider_id):
+		if model_ref != 'gemini-2.5-pro':
+			raise LookupError(model_ref)
+		return calc_price(usage, model_ref=model_ref, provider_id=provider_id)
+
+	monkeypatch.setattr('browser_use.agent.loop.calc_price', base_price)
+	for suffix in ('-spark', '-2025-02-30', '-20250101-preview', 'plus'):
+		answer = ModelResponse(parts=[TextPart('x')], usage=u, model_name='gemini-2.5-pro' + suffix)
+		assert usage_and_cost([answer], 'google-gla:gemini-2.5-pro')[1] is None, suffix
+	for served in ('gemini-2.5-pro-2025-04-14', 'gemini-2.5-pro-20250414', 'gemini-2.5-pro-0613', None):
 		answer = ModelResponse(parts=[TextPart('x')], usage=u, model_name=served)
 		assert usage_and_cost([answer], 'google-gla:gemini-2.5-pro')[1] == pytest.approx(requested), served
 
@@ -1222,7 +1238,7 @@ async def test_browser_exec_output_is_capped_like_agent_cells():
 	mcp = cli_mcp.CLIMCPServer()
 	# not in Windows' cp1252: the overflow file failed the whole call there; and Windows wrote each \n as \r\n
 	big = 'A\n' * 1_000_000 + '\U0001f600 \u4e2d'
-	mcp._execute = lambda code: (big, False)  # what print("A"*2_000_000) captures, without a browser
+	mcp._execute = lambda code, buffer: (buffer.write(big), False)  # print('A'*2_000_000), without a browser
 	handler = mcp.server._request_handlers['tools/call'].handler
 	r = await handler(None, types.CallToolRequestParams(name='browser_exec', arguments={'code': 'print(1)'}))
 	text = r.content[0].text  # type: ignore[union-attr]
