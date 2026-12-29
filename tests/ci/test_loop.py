@@ -1263,11 +1263,11 @@ async def test_agent_history_list_exposes_budget_hit_on_timeout_delivery(tmp_pat
 		nonlocal calls
 		calls += 1
 		if calls == 1:
-			await asyncio.sleep(0.15)
+			await asyncio.sleep(0.6)
 			return ModelResponse(parts=[ToolCallPart('python', {'code': 'x = 1'})])
 		return ModelResponse(parts=[ToolCallPart('finish', {'result': 'ran out of time', 'success': False})])
 
-	result = await run(build_agent(FunctionModel(fn)), 'task', Session(repl=FakeRepl(tmp_path), timeout_s=0.2), 'function:x')
+	result = await run(build_agent(FunctionModel(fn)), 'task', Session(repl=FakeRepl(tmp_path), timeout_s=1.0), 'function:x')
 	assert (result.status, result.success, result.final_result()) == ('completed', False, 'ran out of time')
 	assert (result.budget_hit, result.finish_via) == ('timeout', 'finish')
 
