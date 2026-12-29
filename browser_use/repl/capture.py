@@ -53,8 +53,6 @@ def install() -> None:
 
 	@functools.wraps(raw_cdp)
 	def cdp(method, session_id=None, **params):
-		if method == 'Page.captureScreenshot':
-			return capture(raw_cdp, helpers.current_tab, session_id, activate=on_cloud, **params)
 		from browser_use.repl.worker import DIALOG_PROBE_S, FROZEN_BY_DIALOG
 
 		def pending_dialog() -> dict | None:
@@ -65,18 +63,37 @@ def install() -> None:
 			except Exception:  # an older daemon, or none
 				return None
 
+		def dialog_error(d: dict) -> str:
+			return (
+				f'A JavaScript {d.get("type") or "dialog"} is open ({str(d.get("message", ""))[:200]!r}): the '
+				'page is frozen until it is handled. Accept or dismiss it: cdp("Page.handleJavaScriptDialog", accept=True) '
+				'(or accept=False; promptText="..." for a prompt).'
+			)
+
 		dialog = pending_dialog()
-		timeout = params.pop('_response_timeout', CDP_TIMEOUT_S)
+		screenshot = method == 'Page.captureScreenshot'
+		timeout = params.pop('_response_timeout', SCREENSHOT_TIMEOUT_S if screenshot else CDP_TIMEOUT_S)
+		call_timeout = min(timeout, DIALOG_PROBE_S) if dialog else timeout
 		try:
-			return raw_cdp(method, session_id, _response_timeout=min(timeout, DIALOG_PROBE_S) if dialog else timeout, **params)
+			if screenshot:
+				return capture(
+					raw_cdp,
+					helpers.current_tab,
+					session_id,
+					activate=on_cloud,
+					frozen=bool(dialog),
+					_response_timeout=call_timeout,
+					**params,
+				)
+			return raw_cdp(method, session_id, _response_timeout=call_timeout, **params)
+		except RuntimeError as e:  # with a dialog open, Chrome may also answer an error ('Unable to capture screenshot')
+			if not dialog:
+				raise
+			raise RuntimeError(f'{e}. {dialog_error(dialog)}') from None
 		except TimeoutError:
 			if not (dialog := dialog or pending_dialog()):
 				raise
-			raise RuntimeError(
-				f'A JavaScript {dialog.get("type") or "dialog"} is open ({str(dialog.get("message", ""))[:200]!r}): the '
-				'page is frozen until it is handled. Accept or dismiss it: cdp("Page.handleJavaScriptDialog", accept=True) '
-				'(or accept=False; promptText="..." for a prompt).'
-			) from None
+			raise RuntimeError(dialog_error(dialog)) from None
 
 	cdp.__bu_hidden_capture__ = True  # type: ignore[attr-defined]
 	helpers.cdp = cdp

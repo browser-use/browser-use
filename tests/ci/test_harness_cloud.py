@@ -1008,6 +1008,31 @@ def test_cli_and_mcp_cdp_calls_on_a_page_a_dialog_froze_say_so(monkeypatch, open
 		helpers.cdp('Runtime.evaluate', expression='1')
 
 
+@pytest.mark.parametrize('failure', [TimeoutError(), RuntimeError('Unable to capture screenshot')])
+def test_cli_and_mcp_screenshot_on_a_page_a_dialog_froze_says_so(monkeypatch, failure):
+	"""capture.install() returned early for Page.captureScreenshot before checking pending_dialog, so a screenshot on a
+	page frozen by alert()/confirm() stalled 5 s on document.visibilityState and 60 s on captureScreenshot before failing
+	without naming the dialog."""
+	from browser_harness import helpers
+
+	from browser_use.repl import capture
+
+	calls = []
+	dialog = {'type': 'alert', 'message': 'Blocked'}
+
+	def raw(method, session_id=None, **params):
+		calls.append((method, params.get('_response_timeout')))
+		raise failure
+
+	monkeypatch.setattr(helpers, 'cdp', raw)
+	monkeypatch.setattr(helpers, '_send', lambda req: {'dialog': dialog})
+	capture.install()
+	with pytest.raises(RuntimeError, match=r"A JavaScript alert is open \('Blocked'\).*Page\.handleJavaScriptDialog"):
+		helpers.cdp('Page.captureScreenshot', format='png')
+	# No 5 s visibilityState probe (frozen=True), and 2 s dialog probe timeout instead of 60 s.
+	assert calls == [('Page.captureScreenshot', 2.0)]
+
+
 @pytest.mark.parametrize('browser', ['brave', 'none', 'snap'])
 async def test_a_desktop_keeps_any_browser_it_can_set_up_and_never_installs_chromium(browser, tmp_path, monkeypatch):
 	"""1.0.1 review: on a desktop whose browser find_binary does not know (Brave, Arc, Dia, a Flatpak Chrome) --cli-mcp
