@@ -1,4 +1,8 @@
 <!-- mcp-name: com.browser-use/browser-use -->
+<div align="center">
+<a href="https://github.com/browser-use/browser-use/blob/main/README.ar.md">العربية</a>
+</div>
+
 <picture>
   <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/browser-use/browser-use/main/static/readme/headline-light.png">
   <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/browser-use/browser-use/main/static/readme/headline-dark.png">
