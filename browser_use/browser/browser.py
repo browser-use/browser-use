@@ -974,11 +974,14 @@ class Browser:
 			# gets Ctrl-C, which must end a login this starts (auth._ctrl_c_interrupts). It signs in only when this run is
 			# the loop's one task (auth._login_can_block): a server's or gather's other tasks would stall for the wait
 			self._key(auto_login=True)
-			if ((self.id and not self.stopped) or self._creating is not None) and not await asyncio.to_thread(self._stop_now):
-				raise RuntimeError(
-					f'Cloud browser {self.id or "(still being created)"} is still running and could not be stopped; retry '
-					'browser.stop()'
-				)
+			if (self.id and not self.stopped) or self._creating is not None:
+				if not await asyncio.to_thread(self._stop_now):
+					raise RuntimeError(
+						f'Cloud browser {self.id or "(still being created)"} is still running and could not be stopped; retry '
+						'browser.stop()'
+					)
+				self.id = None
+				self._download_records, self.json_page_copies, self._fetched = [], set(), set()
 		_install_cleanup()
 		_name_daemon_files()
 		self.name = f'bu{uuid.uuid4().hex[:8]}'
@@ -1219,11 +1222,13 @@ class Browser:
 			stopped = await asyncio.shield(self._stopping)
 			self._stopping = None
 		# and after: files that finished while the browser stopped (the cloud lists a download ~1 s after it completes)
-		if downloads_dir and self.use_cloud and (cancel_deadline is None or time.monotonic() < cancel_deadline):
-			await self._fetch_downloads(downloads_dir, fetched, files, browser_id, cancel_deadline)
-		if stopped and self.id == browser_id:
-			self.id = None
-			self._download_records, self.json_page_copies, self._fetched = [], set(), set()  # the next session starts anew
+		try:
+			if downloads_dir and self.use_cloud and (cancel_deadline is None or time.monotonic() < cancel_deadline):
+				await self._fetch_downloads(downloads_dir, fetched, files, browser_id, cancel_deadline)
+		finally:
+			if stopped and self.id == browser_id:
+				self.id = None
+				self._download_records, self.json_page_copies, self._fetched = [], set(), set()  # the next session starts anew
 		return files
 
 	async def _finish_downloads(self) -> int:
