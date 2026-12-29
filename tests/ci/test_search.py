@@ -1,5 +1,6 @@
 """Agent(web_search=...): search() in the REPL, answered by the parent against a fake /api/v4/search. No browser."""
 
+import asyncio
 import json
 import threading
 import time
@@ -224,6 +225,49 @@ async def test_search_charges_are_added_to_cost(endpoint, tmp_path):
 		r = await run(build_agent(script(*turns)[0]), 'task', Session(repl=repl), 'browser-use:bu-fast')
 		assert r.cost_usd is None
 	finally:
+		await repl.close()
+
+
+async def test_late_search_charge_does_not_belong_to_the_next_run(endpoint, tmp_path):
+	"""Cancelling the run stops the wait, but the search thread can finish during the next run."""
+	started, release, done = asyncio.Event(), threading.Event(), threading.Event()
+	loop = asyncio.get_running_loop()
+
+	class DelayedSearch(WebSearch):
+		def __call__(self, query, **kwargs):
+			if query == 'first':
+				loop.call_soon_threadsafe(started.set)
+				assert release.wait(30)
+				try:
+					return super().__call__(query, **kwargs)
+				finally:
+					done.set()
+			release.set()
+			assert done.wait(30)
+			return super().__call__(query, **kwargs)
+
+	search = DelayedSearch(KEY, endpoint.url)
+	repl = Repl(tmp_path, search=search)
+
+	async def task(query, session):
+		model = charged_script(('python', {'code': f'search({query!r})'}), ('finish', {'result': 'done'}))
+		return await run(build_agent(model), query, session, 'browser-use:bu-fast')
+
+	first = asyncio.create_task(task('first', Session(repl=repl)))
+	try:
+		await asyncio.wait_for(started.wait(), 30)
+		first.cancel()
+		with pytest.raises(asyncio.CancelledError):
+			await first
+		session = Session(repl=repl)
+		result = await task('second', session)
+		assert search.charges == [0.007, 0.007]
+		assert result.cost_usd == pytest.approx(2 * 0.001 + 0.007)
+		assert session.rec.cost_search == pytest.approx(0.007)
+	finally:
+		release.set()
+		first.cancel()
+		await asyncio.gather(first, return_exceptions=True)
 		await repl.close()
 
 

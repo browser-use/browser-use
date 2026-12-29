@@ -1595,9 +1595,10 @@ async def run(
 	status, output, error = 'completed', None, None
 	(session.repl.state / 'partial.json').unlink(missing_ok=True)  # a partial belongs to one run
 	search = session.repl.search
-	searched = len(search.charges) if search else 0
+	charges: list[float] = []
 	budget = asyncio.timeout(session.timeout_s)
 	task = redact(task, session.repl.secrets)  # 0.x: a secret written into the task reaches the model as its name only
+	tracking = search.run_charges.set(charges) if search else None
 	recording = CURRENT.set(session.rec)  # this task's context: StreamedRequest reaches the recorder through it
 	try:
 		async with budget:
@@ -1618,6 +1619,8 @@ async def run(
 		error, messages = (explain_error and explain_error(e)) or described(e), session.messages
 	finally:
 		CURRENT.reset(recording)
+		if search and tracking is not None:
+			search.run_charges.reset(tracking)
 	partial = session.partial()
 	new = messages[len(message_history or []) :]  # an earlier task's text is never this run's fallback
 	if output is None and status != 'completed':  # a completed run delivered it: None from a nullable schema is the answer
@@ -1628,11 +1631,11 @@ async def run(
 	session.rec.loop_ended()
 	usage, cost = usage_and_cost(new + session.summaries, model_ref)
 	if search:
-		session.rec.cost_search = sum(search.charges[searched:])
+		session.rec.cost_search = sum(charges)
+		if cost is not None:  # an unknown model cost stays unknown
+			cost += session.rec.cost_search
 	if session.summaries:
 		session.rec.cost_compaction = usage_and_cost(list(session.summaries), model_ref)[1]
-	if cost is not None and search:  # web searches that named a charge; an unknown model cost stays unknown
-		cost += sum(search.charges[searched:])
 	steps = sum(isinstance(m, ModelResponse) for m in new)
 	duration = time.monotonic() - session.started
 	success = session.success if status == 'completed' else None
