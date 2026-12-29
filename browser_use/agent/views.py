@@ -102,10 +102,13 @@ class AgentHistoryList:
 	downloads: list[Path] = field(default_factory=list)  # files this run downloaded, in agent.workspace/downloads
 	# the judge's verdict, labels and gotchas (Agent(judge=True), the default); None when off, not run or failed
 	judgement: Judgement | None = None
+	budget_hit: str | None = None  # max_steps | timeout | browser_gone: what forced a delivery-only turn
+	finish_via: str | None = None  # finish | finish_from_repl | text: how a completed run delivered its result
 
 	def __post_init__(self) -> None:
 		if self.status != 'completed':
 			self.success = None
+			self.finish_via = None
 		if not isinstance(self.usage, Usage):
 			self.usage = Usage(self.usage)
 
