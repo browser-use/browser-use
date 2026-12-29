@@ -1478,6 +1478,28 @@ def test_openai_compatible_backends_are_priced_as_the_provider_at_their_url():
 	assert agent._model_ref == 'openai:my-model'  # unknown backend: unchanged, no made-up price
 
 
+def test_cost_is_priced_for_model_names_containing_a_colon(tmp_path):
+	"""OpenAI fine-tunes ('ft:...'), Bedrock IDs ('...-v1:0'), and OpenRouter variants (':thinking')
+	carry colons in the model name: Agent must keep the provider prefix so usage_and_cost does not
+	treat the model name prefix as the provider."""
+	from pydantic_ai.messages import ModelResponse, TextPart
+	from pydantic_ai.usage import RequestUsage
+
+	from browser_use import Browser
+	from browser_use.agent.loop import usage_and_cost
+
+	name = 'ft:gpt-4o-mini-2024-07-18:acme::AbCd1234'
+	agent = Agent('t', ChatOpenAI(name, api_key='sk-test'), browser=Browser('chromium'), workspace=tmp_path)
+	agent._build()
+	assert agent._model_ref == f'openai:{name}'
+	reply = ModelResponse(
+		parts=[TextPart('x')],
+		usage=RequestUsage(input_tokens=1_000_000, output_tokens=100_000),
+		model_name=name,
+	)
+	assert usage_and_cost([reply], agent._model_ref)[1] == pytest.approx(0.42)
+
+
 def strict_violations(schema: dict, path: str = '$') -> list[str]:
 	"""OpenAI's strict-mode rules, which Bedrock enforces on a tool sent with "strict": true."""
 	bad = [f'{path}: default'] if 'default' in schema else []
