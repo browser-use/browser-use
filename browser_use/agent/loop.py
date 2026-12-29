@@ -1058,7 +1058,7 @@ class Compaction(AbstractCapability[Session]):
 	def _due(self, s: Session, request_context: ModelRequestContext) -> bool:
 		messages, window = request_context.messages, request_context.model.context_window
 		params = request_context.model_request_parameters
-		system = sum(len(p.content) for p in params.instruction_parts or [])
+		system = sum(_js_length(p.content) for p in params.instruction_parts or [])
 		tools = len(
 			_js(
 				[
@@ -1192,9 +1192,14 @@ def _js(value: Any) -> str:  # as JSON.stringify: no spaces, a CJK character cou
 	return json.dumps(value, ensure_ascii=False, separators=(',', ':'), default=str)
 
 
+def _js_length(text: str) -> int:
+	"""JavaScript String.length counts UTF-16 code units: one for 好, two for 👍."""
+	return len(text) if text.isascii() else len(text.encode('utf-16-le', 'surrogatepass')) // 2
+
+
 def _chars(messages: list[ModelMessage]) -> int:
 	"""bu-pi contextChars: the length of JSON.stringify of the messages."""
-	return len(_js(_pi(messages)))
+	return _js_length(_js(_pi(messages)))
 
 
 def _estimate(messages: list[ModelMessage]) -> int:

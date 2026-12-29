@@ -109,6 +109,23 @@ async def test_compacts_past_bu_pi_character_budget_without_a_token_trigger(tmp_
 	assert [checkpoint_text(r) is not None for r in agent_requests] == [False] * 3 + [True] * 3
 
 
+@pytest.mark.parametrize('symbol, compacted', [('好', False), ('👍', True)])
+async def test_compaction_counts_tool_output_in_javascript_string_units(tmp_path, symbol, compacted):
+	"""Three tool results with 6k reactions each use 18k or 36k JS string units. Only the latter crosses
+	the 36k character threshold with the system prompt and message metadata included."""
+
+	class Reactions(FakeRepl):
+		async def call(self, op, code, timeout):
+			return {'output': symbol * 6000, 'error': None, 'images': []}
+
+	fn, requests, summaries = scripted(big=set(), steps=3)
+	agent = build_agent(FunctionModel(fn, profile={'context_window': None}), max_context_chars=48_000)
+	result = await run(agent, 'Read the reactions', Session(repl=Reactions(tmp_path)), 'function:x')
+	assert result.output == 'done', result.error
+	assert (checkpoint_text(requests[3]) is not None) == compacted
+	assert len(summaries) == int(compacted)
+
+
 @pytest.mark.parametrize('kw', [{'window': 1_000_000}, {'max_context_chars': 1_000_000}])
 async def test_character_budget_is_bu_pi_default_or_the_agent_setting(tmp_path, kw):
 	"""matrix 1107: a fixed 240k budget compacted at 180k characters, 3-6x earlier than bu-pi (4 per token of the window,
