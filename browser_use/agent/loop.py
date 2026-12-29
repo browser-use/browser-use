@@ -765,7 +765,7 @@ class BrowserLoop(AbstractCapability[Session]):
 			result = _sendable(await handler(args))
 		except ToolRetryError as e:  # the tool's ModelRetry, already turned into the retry part
 			raise ToolRetryError(replace(e.tool_retry, content=redact_forms(e.tool_retry.content, forms))) from None
-		plain = result if isinstance(result, str) else to_jsonable_python(result, fallback=str)
+		plain = _redactable(result)
 		clean = redact_forms(plain, forms)
 		return result if clean == plain else clean  # untouched (images, types) unless a secret was in it
 
@@ -787,6 +787,19 @@ class Recording(AbstractCapability[Session]):
 	async def on_model_request_error(self, ctx: RunContext[Session], *, request_context: ModelRequestContext, error: Exception):
 		ctx.deps.rec.attempt_failed(error)
 		raise error
+
+
+def _redactable(value: Any) -> Any:
+	"""Keep UTF-8 bytes readable for secret matching even when a sibling value needs base64."""
+	try:
+		return value if isinstance(value, str) else to_jsonable_python(value, fallback=str)
+	except UnicodeDecodeError:
+		if isinstance(value, dict):
+			# Let Pydantic serialize keys (e.g. tuples) in their dictionary context.
+			value = {(_redactable(k) if isinstance(k, bytes) else k): _redactable(v) for k, v in value.items()}
+		elif isinstance(value, (list, tuple, set, frozenset)):
+			return [_redactable(v) for v in value]
+		return to_jsonable_python(value, fallback=str, bytes_mode='base64')
 
 
 def _sendable(result: Any) -> Any:
@@ -1113,6 +1126,7 @@ def _plain(messages: list[ModelMessage]) -> Any:
 			for m in messages
 		],
 		fallback=str,
+		bytes_mode='base64',
 	)
 
 
@@ -1127,8 +1141,11 @@ def _pi(messages: list[ModelMessage]) -> list[dict[str, Any]]:
 
 	def blocks(content: Any) -> list[dict[str, Any]]:
 		items = content if isinstance(content, list) else [content]
+		# Match Pydantic AI's wire encoding for bytes in custom tool results.
 		return [
-			{'type': 'image'} if _is_image(c) else {'type': 'text', 'text': c if isinstance(c, str) else as_text(c)}
+			{'type': 'image'}
+			if _is_image(c)
+			else {'type': 'text', 'text': c if isinstance(c, str) else to_json(c, fallback=str, bytes_mode='base64').decode()}
 			for c in items
 		]
 
