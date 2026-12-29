@@ -92,3 +92,36 @@ async def test_cloud_download_files_honors_deadline(monkeypatch, case):
 		assert copied == ['a.txt', 'b.txt']
 		assert skip == {'/dl/a.txt', '/dl/b.txt'}
 		assert len(calls) == 2
+
+
+@pytest.mark.parametrize('elapsed', [4.0, 10.0])
+async def test_cloud_download_listing_uses_remaining_budget(monkeypatch, elapsed):
+	browser = Browser()
+	clock = [0.0]
+	calls = []
+	budgets = []
+
+	class SlowBrowserId(str):
+		def __format__(self, format_spec):
+			clock[0] += elapsed
+			return super().__format__(format_spec)
+
+	def cloud(path):
+		calls.append(path)
+		return {'files': []}
+
+	def timeout(seconds):
+		budgets.append(seconds)
+		return asyncio.timeout(seconds)
+
+	monkeypatch.setattr(browser_mod, 'time', SimpleNamespace(monotonic=lambda: clock[0]))
+	monkeypatch.setattr(browser_mod, 'asyncio', SimpleNamespace(timeout=timeout, to_thread=asyncio.to_thread))
+	monkeypatch.setattr(browser_mod, '_cloud', cloud)
+	result = await browser.download_files('.', browser_id=SlowBrowserId('fake-browser'), deadline=10.0)
+
+	assert result == []
+	if elapsed == 10.0:
+		assert not calls and not budgets
+	else:
+		assert len(calls) == 1
+		assert budgets == [10.0 - elapsed]

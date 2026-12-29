@@ -1414,10 +1414,13 @@ class Browser:
 		deadline = time.monotonic() + DOWNLOADS_TIMEOUT_S if deadline is None else deadline
 		dest, cursor, skip = Path(dest), None, set() if skip is None else skip
 		out = [] if out is None else out
-		while (left := deadline - time.monotonic()) > 0:
+		while time.monotonic() < deadline:
 			q = f'/browsers/{browser_id}/downloads?includeUrls=true&limit=100' + (f'&cursor={cursor}' if cursor else '')
 			# Only the read-only listing wait is cancelled here. _download manages
 			# its own deadline and file cleanup; do not abandon a writing thread.
+			left = deadline - time.monotonic()
+			if left <= 0:
+				return out
 			listing = asyncio.timeout(left)
 			try:
 				async with listing:
