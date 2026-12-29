@@ -3,11 +3,11 @@
 import enum
 import json
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 
 import pytest
 from conftest import script
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from test_compaction import FakeRepl
@@ -1093,6 +1093,8 @@ class _Answer(enum.StrEnum):
 	[
 		(Literal['yes', 'no'], ('maybe', 'no'), 'no'),
 		(_Answer, ('maybe', 'no'), _Answer.no),
+		(Annotated[Literal['yes', 'no'], Field(description='Answer')], ('maybe', 'no'), 'no'),
+		(Annotated[_Answer, Field(description='Answer')], ('maybe', 'no'), _Answer.no),
 		(bool, ('no', 'true'), True),
 	],
 )

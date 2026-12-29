@@ -20,7 +20,7 @@ from collections.abc import AsyncGenerator, AsyncIterable, Awaitable, Callable, 
 from contextlib import AsyncExitStack, suppress
 from dataclasses import dataclass, field, replace
 from datetime import date
-from typing import Annotated, Any, Literal, cast, get_origin
+from typing import Annotated, Any, Literal, cast, get_args, get_origin
 
 import httpx2
 from genai_prices import calc_price
@@ -397,7 +397,8 @@ def _outputs(output_type: Any) -> list[Any]:
 			return clean(ctx, adapter.validate_json(text))
 		except ValidationError as e:
 			# A bare no can be a Literal or StrEnum choice. Trying it for every schema would coerce it to False for bool.
-			if get_origin(output_type) is Literal or (isinstance(output_type, type) and issubclass(output_type, str)):
+			base = get_args(output_type)[0] if get_origin(output_type) is Annotated else output_type
+			if get_origin(base) is Literal or (isinstance(base, type) and base is not str and issubclass(base, str)):
 				with suppress(ValidationError):
 					return clean(ctx, adapter.validate_python(text))
 			ctx.deps.rec.retry('text_schema')
