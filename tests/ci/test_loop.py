@@ -1148,13 +1148,26 @@ async def test_a_custom_tool_returning_an_object_pydantic_cannot_serialize_does_
 
 
 @pytest.mark.parametrize('secrets', [None, {'pin': '123'}])
-async def test_custom_tool_binary_values_reach_the_next_turn(tmp_path, secrets):
+@pytest.mark.parametrize('result_kind', ['dict', 'dataclass', 'model'])
+async def test_custom_tool_binary_values_reach_the_next_turn(tmp_path, secrets, result_kind):
 	"""A non-UTF-8 digest was accepted by Pydantic AI but broke redaction or the next request's context estimate."""
+	from dataclasses import dataclass
+
 	from pydantic_ai import BinaryContent, ToolReturn
 
 	from browser_use import Tools
 	from browser_use.agent.judge import trace
 
+	@dataclass
+	class Download:
+		digest: bytes
+		pin: bytes
+
+	class DownloadModel(BaseModel):
+		digest: bytes
+		pin: bytes
+
+	container = {'dict': dict, 'dataclass': Download, 'model': DownloadModel}[result_kind]
 	tools = Tools()
 	image = BinaryContent(b'\xff\xd8', media_type='image/jpeg')
 
@@ -1162,7 +1175,7 @@ async def test_custom_tool_binary_values_reach_the_next_turn(tmp_path, secrets):
 	def inspect_download(preview: bool) -> object:
 		if preview:
 			return ToolReturn(return_value=[image, b'\xff\xd8'])
-		return {'digest': b'\xff\xd8', 'pin': b'123'}
+		return container(digest=b'\xff\xd8', pin=b'123')
 
 	model, seen = script(
 		('inspect_download', {'preview': False}),

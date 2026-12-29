@@ -18,13 +18,13 @@ import time
 import uuid
 from collections.abc import AsyncGenerator, AsyncIterable, Awaitable, Callable, Sequence
 from contextlib import AsyncExitStack
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, fields, is_dataclass, replace
 from datetime import date
 from typing import Annotated, Any, cast
 
 import httpx2
 from genai_prices import calc_price
-from pydantic import Field, TypeAdapter, ValidationError
+from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 from pydantic_ai import Agent, BinaryContent, ModelRetry, RunContext, TextOutput, Tool, ToolOutput
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.direct import model_request
@@ -789,11 +789,25 @@ class Recording(AbstractCapability[Session]):
 		raise error
 
 
+def _binary_fields(value: Any) -> Any:
+	"""Keep bytes intact when a model's own UTF-8 serializer overrides bytes_mode."""
+	try:
+		return tool_return_ta.dump_python(value, by_alias=True, fallback=str)
+	except TypeError:  # a set of frozen records would become a set of unhashable dictionaries
+		return str(value)
+
+
 def _redactable(value: Any) -> Any:
 	"""Keep UTF-8 bytes readable for secret matching even when a sibling value needs base64."""
 	try:
 		return value if isinstance(value, str) else to_jsonable_python(value, fallback=str)
 	except UnicodeDecodeError:
+		# Unpack dataclasses and models without encoding readable fields alongside binary ones.
+		if is_dataclass(value) and not isinstance(value, type):
+			# Walk one level at a time: an item in a set can become an unhashable dict.
+			value = {f.name: getattr(value, f.name) for f in fields(value)}
+		elif isinstance(value, BaseModel):
+			value = _binary_fields(value)
 		if isinstance(value, dict):
 			# Let Pydantic serialize keys (e.g. tuples) in their dictionary context.
 			value = {(_redactable(k) if isinstance(k, bytes) else k): _redactable(v) for k, v in value.items()}
@@ -810,6 +824,8 @@ def _sendable(result: Any) -> Any:
 	except (PydanticSerializationError, ValueError):  # ValueError: a value that contains itself (a parent link)
 		try:
 			return to_jsonable_python(result, fallback=str, bytes_mode='base64')
+		except UnicodeDecodeError:
+			return _binary_fields(result)
 		except ValueError:
 			return str(result)
 	return result
