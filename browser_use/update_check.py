@@ -2,6 +2,8 @@
 retrying an error a later release fixed (1.0.2's no-display remote-debugging-setup, fixed in 1.0.3): it never learned
 to upgrade. Only the CLI uses it, never the Agent."""
 
+from __future__ import annotations
+
 import json
 import os
 import re
@@ -9,6 +11,10 @@ import sys
 import threading
 import time
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+	from packaging.version import Version
 
 PYPI_JSON = 'https://pypi.org/pypi/browser-use/json'
 CACHE_SECONDS = 24 * 3600
@@ -70,13 +76,14 @@ def upgrade_command() -> str:
 	return f'{python} -m pip install -U browser-use'
 
 
-def _key(v: str) -> tuple[int, ...] | None:
-	"""1.0.3rc1 < 1.0.3 < 1.0.10; None for 'unknown'."""
-	m = re.match(r'(\d+)\.(\d+)(?:\.(\d+))?(?:(a|b|rc)(\d+))?', v)
-	if not m:
+def _key(v: str) -> Version | None:
+	"""Compare complete PEP 440 versions, including development and post releases."""
+	from packaging.version import InvalidVersion, Version
+
+	try:
+		return Version(v)
+	except InvalidVersion:
 		return None
-	major, minor, patch, pre, n = m.groups()
-	return (int(major), int(minor), int(patch or 0), {'a': 0, 'b': 1, 'rc': 2}.get(pre or '', 3), int(n or 0))
 
 
 def _latest() -> str | None:
