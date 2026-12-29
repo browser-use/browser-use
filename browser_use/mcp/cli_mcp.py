@@ -736,8 +736,9 @@ class CLIMCPServer:
 		await asyncio.to_thread(lambda: [c.done.wait(max(0.0, deadline - time.monotonic())) for c in waited])
 		blocks, failed = [], False
 		if cell is not None:
+			done = cell.done.is_set()  # before reading output: a cell finishing mid-read must stay in _running
 			blocks.append(_clipped(cell.new_output()) or '(no output)')
-			if cell.done.is_set():
+			if done:
 				self._running.remove(cell)
 				failed = cell.failed
 			else:
