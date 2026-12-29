@@ -73,6 +73,10 @@ CAPTCHA_PROMPT = (
 	'or click the challenge. Take over only after the solver failed or found no captcha.'
 )
 NO_CAPTCHA_PROMPT = 'Its automatic captcha solver is off: handle captchas yourself.'  # Browser(captcha_solver=False)
+NO_DOWNLOADS_PROMPT = (
+	'Downloads are disabled (Browser(accept_downloads=False)): the browser will not save files a page tries to '
+	'download, so do not click download links expecting a file.'
+)
 SEARCH_PROMPT = (  # Agent(web_search=...): Browser Use Pi's SEARCH_PROMPT for the Python search()
 	'Web search: search engines in the browser take many steps and trigger anti-bot checks. Prefer search(query, '
 	"num_results=None, category=None) -> {'query', 'count', 'results'} (synchronous, no browser). Describe the page you "

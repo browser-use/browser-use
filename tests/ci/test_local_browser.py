@@ -931,6 +931,57 @@ def test_the_prompt_says_where_downloads_land_and_never_to_move_them(tmp_path):
 		assert 'never call Browser.setDownloadBehavior' in text and (LOCAL_PROMPT in text) == local
 
 
+def test_accept_downloads_false_only_for_a_launched_chrome_and_sends_deny(tmp_path):
+	"""#6065: accept_downloads=False was read by nothing in 0.x (files still saved), then removed in 1.0, so a local
+	browser could not refuse downloads at all. It is kept for a Chrome Browser launches, like captcha_solver for
+	cloud: False elsewhere raises instead of silently downloading, and the CDP behavior sent is 'deny'."""
+	for kwargs in ({}, {'kind': 'chrome'}, {'cdp_url': 'ws://127.0.0.1:9222/devtools/browser/x'}):
+		with pytest.raises(ValueError, match='accept_downloads'):
+			Browser(**kwargs, accept_downloads=False)
+	with pytest.raises(TypeError, match='accept_downloads must be True or False'):
+		Browser('chromium', accept_downloads='no')
+	browser = Browser('chromium', accept_downloads=False)
+	calls = []
+	browser._downloads_session = 'browser-session'
+	browser._cdp = lambda: lambda method, session=None, **params: calls.append((method, session, params))  # type: ignore[method-assign]
+	browser._send_downloads(tmp_path / 'downloads')
+	assert calls == [('Browser.setDownloadBehavior', 'browser-session', {'behavior': 'deny', 'eventsEnabled': True})]
+	assert not (tmp_path / 'downloads').exists()  # nothing will land there; do not create it
+
+
+def test_the_prompt_says_downloads_are_disabled_when_they_are(tmp_path):
+	"""#6065: with accept_downloads=False the LOCAL_PROMPT line ('files land in downloads/') would send the model
+	clicking download links for files that never arrive."""
+	from browser_use.agent.prompt import LOCAL_PROMPT, NO_DOWNLOADS_PROMPT
+
+	agent = Agent('t', 'test', browser=Browser('chromium', accept_downloads=False), workspace=tmp_path)
+	agent._build()
+	text = '\n'.join(i.instruction for i in agent._agent._instructions if isinstance(i.instruction, str))
+	assert NO_DOWNLOADS_PROMPT in text and LOCAL_PROMPT not in text
+
+
+async def test_accept_downloads_false_saves_no_file(chrome_binary, tmp_path):
+	"""#6065 end to end: a download click in a launched Chrome with accept_downloads=False saves nothing, where
+	the same click lands in workspace/downloads by default (test_downloads_land_in_the_workspace_after_a_reattach)."""
+	link = 'data:text/html,<a id=a href="data:text/plain,hello" download="refused.txt">x</a>'
+	browser = Browser('chromium', headless=True, executable_path=chrome_binary, accept_downloads=False)
+	browser._downloads_dir = tmp_path / 'downloads'  # what Agent.run sets
+	await browser.start()
+	try:
+		target = browser_mod._daemon_cdp(browser.name, 'Target.createTarget', url=link)['targetId']
+		session = browser_mod._daemon_cdp(browser.name, 'Target.attachToTarget', targetId=target, flatten=True)['sessionId']
+		browser_mod._daemon_cdp(browser.name, 'Page.enable', session_id=session)
+		await asyncio.sleep(1)
+		browser_mod._daemon_cdp(
+			browser.name, 'Runtime.evaluate', expression='document.getElementById("a").click()', session_id=session
+		)
+		await asyncio.sleep(2)
+		assert not list((tmp_path / 'downloads').glob('*')) if (tmp_path / 'downloads').exists() else True
+	finally:
+		await browser.stop()
+	assert not (tmp_path / 'downloads').exists() or not list((tmp_path / 'downloads').iterdir())
+
+
 async def test_downloads_land_in_the_workspace_after_a_reattach(chrome_binary, tmp_path):
 	"""C12: Chrome drops Browser.setDownloadBehavior when the connection that set it closes. It was sent once per run,
 	so after a mid-run daemon reattach downloads went to the user's real ~/Downloads."""

@@ -88,7 +88,7 @@ REMOVED = {  # 0.x BrowserSession/BrowserProfile options -> the 1.0 alternative 
 		_IN_TASK,
 	),
 	**dict.fromkeys(
-		('downloads_path', 'accept_downloads', 'auto_download_pdfs'),
+		('downloads_path', 'auto_download_pdfs'),
 		'downloads land in agent.workspace/downloads (cloud: copied there when the browser stops).',
 	),
 	'permissions': 'say it in the task: the agent can send Browser.grantPermissions.',
@@ -608,6 +608,7 @@ class Browser:
 		cloud_timeout: int | None = None,
 		live_view: bool | None = None,
 		captcha_solver: bool = True,
+		accept_downloads: bool = True,
 		allowed_domains: list[str] | None = None,
 		prohibited_domains: list[str] | None = None,
 		block_ip_addresses: bool = False,
@@ -642,6 +643,8 @@ class Browser:
 			raise ValueError(f'cloud_timeout must be whole minutes from 1 to 240, not {cloud_timeout!r}')
 		if not isinstance(captcha_solver, bool):
 			raise TypeError(f'captcha_solver must be True or False, not {captcha_solver!r}')
+		if not isinstance(accept_downloads, bool):
+			raise TypeError(f'accept_downloads must be True or False, not {accept_downloads!r}')
 		if os.environ.get('BROWSER_USE_ALLOWED_DOMAINS', '').strip():  # silently ignored, the browser went anywhere
 			raise RuntimeError(
 				removed(
@@ -664,6 +667,7 @@ class Browser:
 			('cloud_timeout', cloud_timeout is not None, self.kind == 'cloud'),
 			('live_view', live_view, self.kind == 'cloud'),
 			('captcha_solver', captcha_solver is False, self.kind == 'cloud'),
+			('accept_downloads', accept_downloads is False, launches),
 		):
 			if value and not ok:
 				fix = {
@@ -674,6 +678,8 @@ class Browser:
 					'cloud_timeout': 'the timeout is for Browser() (a cloud browser)',
 					'live_view': 'live view is for Browser() (a cloud browser)',
 					'captcha_solver': 'only Browser() (a cloud browser) has a captcha solver to turn off',
+					'accept_downloads': "only a Chrome Browser launches (Browser('chromium') or Browser('chrome', profile=...)) "
+					'can refuse downloads; a cloud browser, your open Chrome and cdp_url keep their own download behavior',
 				}.get(option, "Browser('chromium', ...) launches a local browser with it")
 				raise ValueError(f'{where} does not take {option}=: {fix}')
 		if user_data_dir and _local.is_default_user_data_dir(user_data_dir):
@@ -688,6 +694,7 @@ class Browser:
 		self.chrome_profile, self.headless, self.user_data_dir = profile, headless, user_data_dir
 		self.executable_path = executable_path
 		self.keep_alive, self.live_view, self.captcha_solver = keep_alive, live_view, captcha_solver
+		self.accept_downloads = accept_downloads
 		proxy = cloud_proxy_country_code.lower() if cloud_proxy_country_code else None  # the API takes 'de', rejects 'DE'
 		self.profile, self.proxy, self.timeout = cloud_profile_id, proxy, cloud_timeout or 60
 		self._local: _local.LocalBrowser | None = None  # the Chrome this Browser launched, while it runs
@@ -771,7 +778,9 @@ class Browser:
 				logger.warning(f'The cloud browser {(self.id or "")[:8]} ended since the last run; starting a new one')
 				await self._stop()  # every later start() raised until the caller ran browser.stop()
 				return await self._start_locked()
-		if self._local is not None and self._downloads_dir:  # Chrome forgets it when the connection that set it closes
+		if self._local is not None and (self._downloads_dir or not self.accept_downloads):
+			# Chrome forgets it when the connection that set it closes; a refusal is sent even without an Agent
+			# workspace (no _downloads_dir), so Browser('chromium', accept_downloads=False) alone refuses downloads
 			await asyncio.to_thread(self._send_downloads, self._downloads_dir)
 		return self._env
 
@@ -793,12 +802,18 @@ class Browser:
 		except Exception as e:  # - a stray blank tab is harmless
 			logger.debug('Could not close the launch tab: %s', e)
 
-	def _send_downloads(self, downloads: Path) -> None:
+	def _send_downloads(self, downloads: Path | None) -> None:
 		"""Downloads of a Chrome this Browser launched land in downloads (workspace/downloads), not the real ~/Downloads.
 		Saved as <guid> and renamed once finished (utils.name_download): with 'allow' a repeated name overwrote the
-		earlier file. The REPL worker renames what finishes during a run, _finish_downloads what finishes after it."""
-		downloads.mkdir(parents=True, exist_ok=True)
-		cdp, params = self._cdp(), {'behavior': 'allowAndName', 'downloadPath': str(downloads), 'eventsEnabled': True}
+		earlier file. The REPL worker renames what finishes during a run, _finish_downloads what finishes after it.
+		accept_downloads=False sends 'deny' instead (#6065: the 0.x option was read by nothing, so files still saved)."""
+		if self.accept_downloads:
+			assert downloads is not None  # only called with a dir then (see _start_locked)
+			downloads.mkdir(parents=True, exist_ok=True)
+			params = {'behavior': 'allowAndName', 'downloadPath': str(downloads), 'eventsEnabled': True}
+		else:
+			params = {'behavior': 'deny', 'eventsEnabled': True}
+		cdp = self._cdp()
 		try:
 			# On a browser session: the daemon sends other calls on its tab's session, and Chrome then reports
 			# Browser.download* only for that tab, so a download in the agent's second new_tab() stayed 'inProgress'
@@ -809,8 +824,10 @@ class Browser:
 					return
 			self._downloads_session = cdp('Target.attachToBrowserTarget')['sessionId']
 			cdp('Browser.setDownloadBehavior', self._downloads_session, **params)
-		except Exception as e:  # - downloads then go where Chrome puts them
-			logger.warning('Could not send downloads to %s: %s', downloads, e)
+		except Exception as e:
+			if not self.accept_downloads:  # fail closed: silently allowing is the bug accept_downloads=False names
+				raise RuntimeError(f'Could not refuse downloads (accept_downloads=False): {e}') from e
+			logger.warning('Could not send downloads to %s: %s', downloads, e)  # downloads then go where Chrome puts them
 
 	async def reattach(self) -> dict[str, str]:
 		"""For the REPL, after a cell lost the daemon: start it again on the same browser (start()). Raises when this
