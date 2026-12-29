@@ -289,9 +289,10 @@ class Agent:
 			logger.warning('DEFAULT_LLM is set but browser-use 1.0 does not read it: this run uses bu-4.0. Pass llm=... instead.')
 		if reasoning not in REASONING:  # a typo would start (and bill) a browser, then 400 on the first model request
 			raise ValueError(f"reasoning must be 'low', 'medium', 'high' or None, not {reasoning!r}")
-		if browser and browser_session:
+		if browser is not None and browser_session is not None:
 			raise ValueError('Pass browser=... or browser_session=..., not both')
-		browser = browser or browser_session or Browser()
+		if browser is None:
+			browser = browser_session if browser_session is not None else Browser()
 		if not isinstance(browser, Browser):
 			raise TypeError(f'browser must be browser_use.Browser, not {type(browser).__name__}. See MIGRATING.md.')
 		tools = tools or controller

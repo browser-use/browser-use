@@ -392,6 +392,20 @@ def test_browser_session_alias_and_controller_alias():
 	assert Controller is Tools
 
 
+def test_falsy_browser_does_not_fall_back_to_cloud():
+	class IdleBrowser(Browser):
+		def __bool__(self):
+			return False
+
+	local = IdleBrowser(local=True)
+	for option in ('browser', 'browser_session'):
+		with pytest.raises(TypeError, match=r'browser must be browser_use\.Browser'):
+			Agent('t', script()[0], **{option: False})
+		assert Agent('t', script()[0], **{option: local}).browser is local
+	with pytest.raises(ValueError, match='not both'):
+		Agent('t', script()[0], browser=local, browser_session=Browser(local=True))
+
+
 def result(status='completed', output='done', error=None):
 	return AgentHistoryList(status, str(output), output, 3, 1.5, {}, None, None, error, [])
 
