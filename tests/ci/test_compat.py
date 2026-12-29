@@ -1113,10 +1113,10 @@ def test_cost_is_the_price_of_the_model_that_answered(monkeypatch):
 	assert usage_and_cost([unknown], 'google-gla:gemini-2.5-pro')[1] is None
 
 	# Pricing providers may match prefixes themselves. Only the base model has a known price here.
-	def base_price(usage, *, model_ref, provider_id):
+	def base_price(usage, *, model_ref, provider_id, price_context):
 		if model_ref != 'gemini-2.5-pro':
 			raise LookupError(model_ref)
-		return calc_price(usage, model_ref=model_ref, provider_id=provider_id)
+		return calc_price(usage, model_ref=model_ref, provider_id=provider_id, price_context=price_context)
 
 	monkeypatch.setattr('browser_use.agent.loop.calc_price', base_price)
 	for suffix in ('-spark', '-2025-02-30', '-20250101-preview', 'plus'):

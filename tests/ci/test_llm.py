@@ -945,6 +945,27 @@ def test_gateway_cost_is_the_charge_or_none_never_a_retail_estimate():
 	assert usage_and_cost([reply(None)], 'openai:gpt-4.1')[1]  # non-gateway: still priced
 
 
+@pytest.mark.parametrize('tier', ['priority', 'flex', None])
+async def test_cost_uses_the_service_tier_returned_by_the_model(responses_server, tmp_path, tier):
+	from genai_prices import Usage, calc_price
+	from pydantic_ai.providers.openai import OpenAIProvider
+
+	url, requests, replies = responses_server
+	replies.append({'service_tier': tier, 'output': [call('finish', {'result': 'ok'}, 1)]})
+	model = OpenAIResponsesModel('gpt-6-luna', provider=OpenAIProvider(base_url=url, api_key='fake-test-key'))
+	agent = build_agent(model, model_settings={'service_tier': 'auto'})
+	result = await run(agent, 'task', Session(repl=Repl(tmp_path)), 'openai:gpt-6-luna')
+	assert result.status == 'completed', result.error
+	assert requests[0][1]['service_tier'] == 'auto'
+	expected = calc_price(
+		Usage(input_tokens=10, output_tokens=2),
+		model.model_name,
+		provider_id='openai',
+		price_context={'service_tier': tier} if tier else None,
+	)
+	assert result.cost_usd == pytest.approx(float(expected.total_price))
+
+
 def test_official_openai_uses_responses_with_compaction():
 	model, settings = resolve_model(ChatOpenAI('gpt-6-luna', api_key='sk-test'))
 	assert isinstance(model, OpenAIResponsesModel) and settings == {}

@@ -1547,7 +1547,9 @@ def usage_and_cost(messages: list[ModelMessage], model_ref: str) -> tuple[dict[s
 			names = [served] if served and not _is_snapshot(served, model_ref) else [served, model_ref]
 			for name in dict.fromkeys(filter(None, names)):
 				try:
-					cost += float(calc_price(u, model_ref=name, provider_id=provider).total_price)  # cache writes too
+					# The tier served (e.g. priority or flex) can differ from the one requested.
+					price = calc_price(u, model_ref=name, provider_id=provider, price_context=m.provider_details)
+					cost += float(price.total_price)
 					break
 				except Exception:  # - unknown price: try the next name
 					continue
