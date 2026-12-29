@@ -34,9 +34,16 @@ class FakeRepl:
 		return {'output': f'ran {code} {"." * self.pad}', 'error': None, 'images': images}
 
 
-def scripted(big: set[int], steps: int = 5, fail: bool = False, code=lambda i: f'step{i} hunter2-secret', anthropic=False):
+def scripted(
+	big: set[int],
+	steps: int = 5,
+	fail: bool = False,
+	code=lambda i: f'step{i} hunter2-secret',
+	anthropic=False,
+	summary='SUMMARY',
+):
 	"""Agent requests call python `steps` times, then finish. Requests in `big` report 5000 input tokens, others 100.
-	The summarizer (a request without tools) answers SUMMARY or raises; fn.settings has its model settings.
+	The summarizer (a request without tools) returns the given summary or raises; fn.settings has its model settings.
 	anthropic: responses shaped like Claude's (reasoning with a signature, cache usage, a response id)."""
 	agent_requests, summarizer_requests = [], []
 
@@ -46,7 +53,7 @@ def scripted(big: set[int], steps: int = 5, fail: bool = False, code=lambda i: f
 			fn.settings.append(info.model_settings)
 			if fail:
 				raise RuntimeError('summarizer down')
-			return ModelResponse(parts=[TextPart('SUMMARY')], usage=RequestUsage(input_tokens=7, output_tokens=3))
+			return ModelResponse(parts=[TextPart(summary)], usage=RequestUsage(input_tokens=7, output_tokens=3))
 		agent_requests.append(messages)
 		i = len(agent_requests)
 		call = ToolCallPart('python', {'code': code(i)}, tool_call_id=f'c{i}')
@@ -100,6 +107,19 @@ async def test_compacts_past_the_threshold_keeping_tool_pairs_and_user_messages(
 	# the transcript stays whole; the summarizer's request is counted in usage
 	assert result.steps == 6 and result.usage['requests'] == 7
 	assert result.usage['input'] == 5 * 100 + 5000 + 7 and result.usage['output'] == 6 + 3
+
+
+async def test_non_ascii_task_and_summary_fit_in_the_checkpoint(tmp_path):
+	task = '核对商品价格及库存。' * 60
+	summary = '已核对商品 "A"。\n下一步：检查库存。'
+	fn, requests, summaries = scripted(big={3}, steps=3, summary=summary)
+	agent = build_agent(FunctionModel(fn), compact_at_tokens=4700)
+	result = await run(agent, task, Session(repl=FakeRepl(tmp_path)), 'function:x')
+	assert result.status == 'completed' and len(summaries) == 1
+	text = checkpoint_text(requests[3])
+	assert text is not None
+	assert json.dumps([task], ensure_ascii=False) in text
+	assert json.dumps(summary, ensure_ascii=False) in text
 
 
 async def test_compacts_past_bu_pi_character_budget_without_a_token_trigger(tmp_path):
@@ -218,7 +238,7 @@ async def test_archive_is_written_redacted_and_without_images(tmp_path):
 	fn, agent_requests, _ = scripted(big={3})
 	await go(tmp_path, fn, compact_at_tokens=4700)
 	(archive,) = (tmp_path / '.browser-use' / 'context').glob('*.json')
-	assert json.dumps(str(archive)) in checkpoint_text(agent_requests[3])
+	assert json.dumps(str(archive), ensure_ascii=False) in checkpoint_text(agent_requests[3])
 	raw = archive.read_text()
 	data = json.loads(raw)
 	assert data['summary'] == 'SUMMARY' and data['covered_messages'] == 3
