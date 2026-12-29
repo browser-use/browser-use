@@ -52,7 +52,7 @@ def open_local(url):
         try:
             subprocess.Popen(c, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             return
-        except FileNotFoundError:
+        except OSError:
             continue
 
 def call(method, path, body=None):
@@ -62,11 +62,8 @@ def call(method, path, body=None):
         method=method,
         headers={"X-Browser-Use-API-Key": KEY, "Content-Type": "application/json"},
     )
-    try:
-        with urllib.request.urlopen(req) as r:
-            return json.load(r)
-    except urllib.error.HTTPError as e:
-        raise SystemExit(f"v2 API {e.code}: {e.read().decode()[:300]}")
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return json.load(r)
 
 # 1-5 score schema (structuredOutput must be a *stringified* JSON schema)
 SCORE_SCHEMA = json.dumps({
@@ -80,7 +77,16 @@ SCORE_SCHEMA = json.dumps({
     "required": ["score", "verdict"],
 })
 
-created = call("POST", "/tasks", {
+# Single task
+def single_call(method, path, body=None):
+    try:
+        return call(method, path, body)
+    except urllib.error.HTTPError as exc:
+        raise SystemExit(f"v2 API {method} {path}: HTTP {exc.code}") from None
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f"v2 API {method} {path}: {type(exc).__name__}") from None
+
+created = single_call("POST", "/tasks", {
     "task": "QA TASK HERE — e.g. 'Add an item to the cart, go to checkout, and report whether "
             "it completes. Score 1-5 (5=flawless, 1=broken) with what worked and any issues.'",
     "startUrl": "https://PUBLIC-URL-UNDER-TEST",          # tunnel localhost first; pass the public URL
@@ -100,7 +106,7 @@ print("watch:", watch_url, flush=True)
 open_local(watch_url)                                     # pop it open in the user's local Chrome to watch
 
 while True:                                               # poll to a terminal state
-    t = call("GET", "/tasks/" + tid)
+    t = single_call("GET", "/tasks/" + tid)
     if t["status"] in ("finished", "failed", "stopped"):
         break
     time.sleep(5)
@@ -164,9 +170,9 @@ Cost: $X.XX (Browser Use v2 agent, <n> steps)
 
 ## Fan out: many flows in parallel
 
-The whole point of v2 subagents is parallel coverage. To test several flows at once, **create all
-the tasks first** (each `POST /tasks` returns immediately with an `id`), then **poll them all** —
-they run concurrently in Browser Use cloud:
+Keep the imports, key, helpers and schema above. Replace the single-task code starting at
+`# Single task` with this block. Set `URL` to the public target and choose a positive
+`CAP` within your account limit. Other sessions may already occupy slots.
 
 ```python
 flows = [
@@ -174,31 +180,77 @@ flows = [
     {"task": "Test checkout: …", "startUrl": URL, "judgeGroundTruth": "Order confirmation shown."},
     {"task": "Test search + filters: …", "startUrl": URL, "judgeGroundTruth": "Filtered results update."},
 ]
-ids = []
-for f in flows:
-    c = call("POST", "/tasks", {**f, "judge": True, "structuredOutput": SCORE_SCHEMA, "maxSteps": 50})
-    open_local(f"https://cloud.browser-use.com/thread/{c['sessionId']}")  # one Chrome tab per flow, to watch
-    ids.append((f["task"][:40], c["id"]))
+CAP = 3  # example local concurrency budget
+pending, running, results, errors = list(flows), {}, {}, []
+poll_failures, poll_errors = {}, {}
+idle_retries = 0
+while pending or running:
+    # An unreachable job may still occupy a session.
+    if len(poll_errors) >= CAP:
+        errors.extend((f["task"], "reconcile sessions first") for f in pending)
+        break
+    while pending and len(running) + len(poll_errors) < CAP:
+        flow = pending[0]
+        label = flow["task"]
+        try:
+            c = call("POST", "/tasks", {**flow, "judge": True, "structuredOutput": SCORE_SCHEMA, "maxSteps": 50})
+        except (OSError, ValueError) as exc:
+            if isinstance(exc, urllib.error.HTTPError) and exc.code == 429:
+                if running:
+                    break  # poll before retrying the same flow
+                if idle_retries < 12:
+                    idle_retries += 1
+                    break
+                errors.extend((f["task"], "no slot available") for f in pending)
+                pending.clear()
+                break
+            # A lost response can hide a successful create. Never blindly repeat it.
+            errors.append((label, getattr(exc, "code", "creation unconfirmed")))
+            pending.pop(0)
+            continue
+        idle_retries = 0
+        pending.pop(0)
+        tid = c["id"]
+        running[tid] = label
+        watch = f"https://cloud.browser-use.com/thread/{c['sessionId']}"
+        print("created task", tid, "session", c["sessionId"], watch, flush=True)
+        open_local(watch)
 
-results = {}
-while len(results) < len(ids):
-    for label, tid in ids:
-        if tid in results: continue
-        t = call("GET", "/tasks/" + tid)
-        if t["status"] in ("finished", "failed", "stopped"):
-            self_score = (json.loads(t["output"]).get("score") if t.get("output") else None)
-            passed = t.get("judgeVerdict") is True          # JUDGE is authoritative, not the self-score
-            results[tid] = {"label": label, "passed": passed, "self_score": self_score,
-                            "score": (self_score if passed else min(self_score or 2, 2)),  # judge=False caps it
-                            "cost": t.get("cost")}
-    time.sleep(5)
-# Per flow: PASS only if judgeVerdict is True. A flow where the agent self-scored high but
-# judgeVerdict is False is a *caught failure* — flag it and score it low.
-# Overall = the weakest flow (min of the judge-corrected scores) — never average a failed flow up.
+    for tid in list(running):
+        try:
+            t = call("GET", "/tasks/" + tid)
+            if not isinstance(t, dict) or not isinstance(t.get("status"), str):
+                raise ValueError("invalid task response")
+        except (OSError, ValueError) as exc:
+            poll_failures[tid] = poll_failures.get(tid, 0) + 1
+            if poll_failures[tid] >= 3:
+                poll_errors[tid] = {"label": running.pop(tid), "status": "poll_failed",
+                                    "reason": getattr(exc, "code", type(exc).__name__)}
+                print("poll_failed: reconcile task", tid, flush=True)
+            continue
+        if t["status"] not in ("finished", "failed", "stopped"):
+            continue
+        try:
+            self_score = json.loads(t.get("output") or "{}").get("score")
+        except (ValueError, TypeError, AttributeError):
+            self_score = None
+        passed = t.get("judgeVerdict") is True
+        results[tid] = {"label": running.pop(tid), "passed": passed, "self_score": self_score,
+                        "score": self_score if passed else min(self_score or 2, 2), "cost": t.get("cost")}
+    if pending or running:
+        time.sleep(5)
+
+print(json.dumps({"results": results, "errors": errors, "poll_errors": poll_errors}, indent=2))
+if poll_errors:
+    raise SystemExit(1)
 ```
 
-Watch the **concurrent-session cap** (Free = 3): creating more than the cap at once yields `429` —
-batch the creates to stay under it.
+Report creation errors separately as untested flows. Check unconfirmed creates in the dashboard
+before resubmitting. After three failed polls per task, the script reserves its slot, drains
+the remaining active tasks and exits nonzero. A `poll_failed` task may still be running.
+Use the IDs in `poll_errors` to reconcile those tasks before
+closing a shared tunnel. Score completed flows by the weakest judge-corrected score and flag
+incomplete coverage.
 
 ## Gotchas
 
@@ -207,7 +259,7 @@ batch the creates to stay under it.
   pass the public `startUrl`; for a free-ngrok host, tell the agent in the `task` to click through
   any "You are about to visit" interstitial.
 - **`429 TooManyConcurrentActiveSessionsError`** — the account hit its concurrent-session cap
-  (Free = 3); wait or stop other sessions.
+  or another rate limit. Wait for capacity.
 - **`maxSteps` is a safety ceiling, not a cost lever** — the agent stops when the task is complete, so the cap doesn't drive cost (this run capped at 15 but used 5 steps). Keep ~50 for headroom; raise for long flows.
-- **Teardown is a no-op for the v2 path on a public URL** — the one-off session auto-closes and there's no tunnel to kill. (Only the Claude/localhost path needs teardown.)
+- **Teardown is a no-op for the v2 path on a public URL** — the one-off session auto-closes and there's no tunnel to kill. For localhost the owner closes the tunnel after all tasks finish.
 - **Verify the key resolves before the billable create** — the snippet's `assert KEY` does this; if it's missing, resolve it per `methodology.md` step 0 *before* calling `POST /tasks`.

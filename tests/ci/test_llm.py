@@ -311,6 +311,53 @@ async def test_responses_requests_stream_so_the_gateway_never_cuts_a_long_turn(r
 			assert result.cost_usd == pytest.approx(2 * 0.0002)
 
 
+@pytest.mark.parametrize('settings, expected, attempts', [({}, 'completed', 4), ({'max_retries': 0}, 'error', 1)])
+async def test_responses_rate_limit_before_stream_opens(responses_server, tmp_path, monkeypatch, settings, expected, attempts):
+	import asyncio
+
+	import anyio
+
+	async def skip_delay(seconds):
+		pass
+
+	monkeypatch.setattr(anyio, 'sleep', skip_delay)
+	monkeypatch.setattr(asyncio, 'sleep', skip_delay)
+	url, requests, replies = responses_server
+	replies.extend((429, {'error': {'code': 'rate_limit_exceeded', 'message': 'busy'}}) for _ in range(3))
+	model, defaults = resolve_model(ChatBrowserUse('bu-smart', api_key='fake-test-key', base_url=url))
+	agent = build_agent(model, model_settings={**defaults, **settings})
+	result = await run(agent, 'task', Session(repl=Repl(tmp_path)), 'browser-use:bu-smart')
+	assert (result.status, len(requests)) == (expected, attempts), result.error
+	assert all(body['stream'] for _, body in requests)
+
+
+@pytest.mark.parametrize('failure', ['cut', 'unreadable'])
+async def test_responses_earlier_failure_counts_toward_rate_limit_budget(responses_server, tmp_path, monkeypatch, failure):
+	import asyncio
+
+	import anyio
+	from test_compaction import FakeRepl
+
+	async def skip_delay(seconds):
+		pass
+
+	monkeypatch.setattr(anyio, 'sleep', skip_delay)
+	monkeypatch.setattr(asyncio, 'sleep', skip_delay)
+	url, requests, replies = responses_server
+	if failure == 'unreadable':
+		replies.append([sealed('unreadable_1'), reasoning(1), call('python', {'code': 'print(1)'}, 1)])
+	else:
+		replies.append({'status': 'cut'})
+	replies.extend((429, {'error': {'code': 'rate_limit_exceeded', 'message': 'busy'}}) for _ in range(12))
+	model, settings = resolve_model(ChatBrowserUse(api_key='fake-test-key', base_url=url))
+	agent = build_agent(model, model_settings=settings, compact_at_tokens=10)
+	result = await run(agent, 'task', Session(repl=FakeRepl(tmp_path)), model.model_name)
+	assert result.status == 'error' and 'ModelRateLimitError' in result.error
+	burst = requests[1:] if failure == 'unreadable' else requests
+	assert len(burst) == 11
+	assert sum('cmp_unreadable_1' in json.dumps(body['input']) for _, body in burst) == int(failure == 'unreadable')
+
+
 @pytest.mark.parametrize('code', ['server_error', 'overloaded', 'request_timeout'])
 async def test_a_responses_failure_inside_http_200_is_retried_once(responses_server, tmp_path, code):
 	"""C5 stopgap: a Responses failure the gateway reports inside HTTP 200 (status=failed: server_error, overloaded,
