@@ -55,16 +55,56 @@ async def test_initial_active_tab(chrome, daemon, monkeypatch, endpoint):
 			ws.send(json.dumps({'id': 1, 'method': method, 'params': params}))
 			return json.loads(ws.recv(timeout=5))['result']
 
-		a = call('Target.createTarget', url='about:blank')['targetId']
-		b = call('Target.createTarget', url='about:blank')['targetId']
-		before = {t['targetId'] for t in call('Target.getTargets')['targetInfos']}
-		call('Target.activateTarget', targetId=a)
-		current = 'print(current_tab()["targetId"])'
-		assert await run(current) == a
-		call('Target.activateTarget', targetId=b)
-		assert await run(current) == a
-		assert await run(f'switch_tab("{b}"); {current}') == b
-		assert {t['targetId'] for t in call('Target.getTargets')['targetInfos']} == before
+		created = []
+		try:
+			for _ in range(2):
+				created.append(call('Target.createTarget', url='about:blank')['targetId'])
+			a, b = created
+			before = {t['targetId'] for t in call('Target.getTargets')['targetInfos']}
+			call('Target.activateTarget', targetId=a)
+			current = 'print(current_tab()["targetId"])'
+			assert await run(current) == a
+			call('Target.activateTarget', targetId=b)
+			assert await run(current) == a
+			assert await run(f'switch_tab("{b}"); {current}') == b
+			assert {t['targetId'] for t in call('Target.getTargets')['targetInfos']} == before
+		finally:
+			for target in created:
+				call('Target.closeTarget', targetId=target)
+
+
+@pytest.mark.chrome
+def test_active_tab_reselected_after_daemon_restart(chrome, daemon, monkeypatch):
+	from browser_use.mcp import initial_tab
+
+	server = _active_server(chrome, daemon, monkeypatch, 'ws')
+	select = Mock(wraps=initial_tab.select_active_tab)
+	monkeypatch.setattr(initial_tab, 'select_active_tab', select)
+	server._attach()
+	server._attach()
+	select.assert_called_once_with(chrome['ws'])
+
+	admin.restart_daemon(daemon['BU_NAME'], require_clean=True)
+	server._attach()
+	assert select.call_count == 2
+
+
+def test_active_tab_retries_if_daemon_changes_during_selection(monkeypatch):
+	from browser_use.mcp import initial_tab
+
+	server = _active_server({'ws': 'ws://localhost'}, {'BU_NAME': 'test'}, monkeypatch, 'ws')
+	monkeypatch.setattr(cli_mcp.harness_cloud, 'ensure_daemon', Mock())
+	monkeypatch.setattr(cli_mcp.ipc, 'identify', Mock(side_effect=[None, 1, 2, 2, 2, 2]))
+	select = Mock()
+	monkeypatch.setattr(initial_tab, 'select_active_tab', select)
+	with pytest.raises(RuntimeError, match='Cannot identify'):
+		server._attach()
+	select.assert_not_called()
+	with pytest.raises(RuntimeError, match='changed during tab selection'):
+		server._attach()
+	server._attach()
+	server._attach()
+	assert select.call_count == 2
 
 
 @pytest.mark.chrome
@@ -98,6 +138,7 @@ def test_failed_selection_retries_without_switching(monkeypatch, states):
 	monkeypatch.setenv('BROWSER_USE_INITIAL_TAB', 'active')
 	monkeypatch.setenv('BU_CDP_URL', 'http://localhost:9222')
 	monkeypatch.setattr(cli_mcp.harness_cloud, 'ensure_daemon', Mock())
+	monkeypatch.setattr(cli_mcp.ipc, 'identify', lambda name: 123)
 	server = cli_mcp.CLIMCPServer()
 	tabs = [{'targetId': str(i), 'owner': None} for i in range(2)]
 	count = len(states) if isinstance(states, list) else 2
