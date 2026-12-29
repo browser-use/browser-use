@@ -307,6 +307,8 @@ explicitly. Leave the option unset for the usual browser-harness behavior.
 If selection fails, MCP stops before running your code.
 
 - If no tab or several tabs qualify, focus one tab and retry.
+- If the CDP endpoint is missing tabs listed by the daemon, retry if a tab just closed.
+  If the endpoint now serves a different browser, restart MCP with a new `BU_NAME`.
 - If a page cannot be inspected, retry or unset `BROWSER_USE_INITIAL_TAB`.
 - If another agent owns a tab, use a dedicated browser.
 
