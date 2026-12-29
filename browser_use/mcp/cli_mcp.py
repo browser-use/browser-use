@@ -503,6 +503,8 @@ class CLIMCPServer:
 		# allowed_domains / prohibited_domains (cli._mcp_browser_options); --cli-mcp: the user's Chrome, or a Chromium
 		# of its own where none can be used (_no_chrome_here)
 		self._own_browser = own_browser
+		self._active_mode = os.environ.get('BROWSER_USE_INITIAL_TAB') == 'active'
+		self._selected_daemon_pid: int | None = None
 		self._browser = Browser('chromium', **browser_options) if own_browser else None
 		self._fallback: str | None = None  # why --cli-mcp runs its own Chromium instead of the user's Chrome
 		self._own_started = False  # the own Chromium started once: later failures are its own, not "no browser"
@@ -821,6 +823,24 @@ class CLIMCPServer:
 		use and starts its daemon again if that died."""
 		if self._cloud_started:
 			return harness_cloud.ensure_daemon()
+		if self._active_mode:
+			with self._attach_lock:
+				endpoint = os.environ.get('BU_CDP_WS') or os.environ.get('BU_CDP_URL')
+				if self._own_browser or not endpoint:
+					raise RuntimeError('BROWSER_USE_INITIAL_TAB=active requires --cli-mcp with BU_CDP_WS or BU_CDP_URL.')
+				harness_cloud.ensure_daemon()
+				# A restarted daemon has its own current tab, even under the same BU_NAME.
+				pid = ipc.identify(self._base)
+				if pid is None:
+					raise RuntimeError('Cannot identify the browser daemon. Retry the call.')
+				if pid != self._selected_daemon_pid:
+					from browser_use.mcp.initial_tab import select_active_tab
+
+					select_active_tab(endpoint)
+					if ipc.identify(self._base) != pid:
+						raise RuntimeError('The browser daemon changed during tab selection. Retry the call.')
+					self._selected_daemon_pid = pid
+				return
 		if self._user_chrome_back():
 			if not self._own_pages():  # nothing the agent works on in the temp browser: leave it now
 				return self._leave_own()

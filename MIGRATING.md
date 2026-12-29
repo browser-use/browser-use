@@ -298,6 +298,21 @@ Spans carry prompts and cell output; pass `InstrumentationSettings(include_conte
 
 ## CLI and MCP
 
+To start on the active tab of an existing browser, run `browser-use --cli-mcp` with
+`BROWSER_USE_INITIAL_TAB=active` and `BU_CDP_URL` or `BU_CDP_WS`. This gives MCP access to the selected page
+with its existing login. Use a dedicated browser that allows a second CDP connection for focus detection.
+On first attach and after a daemon restart, MCP selects the unique focused, visible tab or, if none has
+focus, the only visible tab. Later focus changes do not redirect calls. Use `switch_tab()` to change tabs
+explicitly. Leave the option unset for the usual browser-harness behavior.
+
+If selection fails, MCP stops before running your code.
+
+- If no tab or several tabs qualify, focus one tab and retry.
+- If the CDP endpoint is missing tabs listed by the daemon, retry if a tab just closed.
+  If the endpoint now serves a different browser, restart MCP with a new `BU_NAME`.
+- If a page cannot be inspected, retry or unset `BROWSER_USE_INITIAL_TAB`.
+- If another agent owns a tab, use a dedicated browser.
+
 The `browser-use` CLI (Python piped to browser-harness), `browser-use skill install` and `browser-use --cli-mcp` work
 as before. New: `browser-use login` / `logout` (same as `browser-use auth login` / `logout`), and a `browser_login`
 MCP tool that opens the browser to approve and stores the same key. Over SSH or on Linux without a display,
