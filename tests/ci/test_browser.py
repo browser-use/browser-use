@@ -1614,3 +1614,92 @@ def test_json_page_copies_skip_taken_numbers_and_keep_numbering_per_name():
 	for name in ('a.csv', 'a (2).csv', 'a.csv', 'a.csv', 'a (2).csv', 'a.csv'):
 		records.append({'name': name, 'url': 'https://example.org/page' if len(records) >= 4 else 'https://example.org/file'})
 	assert browser_mod.json_page_copies(records) == {'a (3).csv', 'a (2) (1).csv', 'a (4).csv'}
+
+
+@pytest.mark.parametrize('phase', ['before_stop', 'during_stop', 'after_stop'])
+async def test_cancelled_stop_does_not_leak_download_state(cloud, monkeypatch, tmp_path, phase):
+	"""A cancel at any stop phase must not carry old file filters into a fresh session."""
+	import asyncio
+	import threading
+
+	browser = Browser()
+	await browser.start()
+	browser._download_records = [{'guid': 'old-guid', 'name': 'old.json'}]
+	browser.json_page_copies = {'old.json'}
+	browser._fetched = {'/dl/report.csv'}
+	entered, release = threading.Event(), threading.Event()
+	real_cloud = browser_mod._cloud
+	passes = 0
+
+	def fake_cloud(path, method='GET', body=None):
+		if phase == 'during_stop' and method == 'PATCH' and path == '/browsers/b1':
+			entered.set()
+			release.wait(5)
+		return real_cloud(path, method, body)
+
+	async def fetch(*args, **kwargs):
+		nonlocal passes
+		passes += 1
+		if (phase, passes) in (('before_stop', 1), ('after_stop', 2)):
+			entered.set()
+			await asyncio.Event().wait()
+
+	monkeypatch.setattr(browser_mod, '_cloud', fake_cloud)
+	monkeypatch.setattr(browser, '_fetch_downloads', fetch)
+	task = asyncio.create_task(browser.stop(downloads_dir=tmp_path))
+	try:
+		assert await asyncio.to_thread(entered.wait, 5)
+		task.cancel()
+		with pytest.raises(asyncio.CancelledError):
+			await task
+	finally:
+		release.set()
+	await browser.start()
+	assert browser.id == 'b2'
+	assert not browser._download_records and not browser.json_page_copies and not browser._fetched
+	assert stops(cloud) == ['/browsers/b1']
+	# Both paths belonged to session 1's exclusion filters. Session 2 uses
+	# the same names for real files, and neither may be dropped.
+	with_downloads(
+		monkeypatch,
+		[{'path': '/dl/old.json', 'url': 'new-json'}, {'path': '/dl/report.csv', 'url': 'new-csv'}],
+	)
+
+	def copy(url, dest, name, deadline):
+		path = dest / name
+		path.write_text(url, encoding='utf-8')
+		return path
+
+	monkeypatch.setattr(browser_mod, '_download', copy)
+	files = await browser.download_files(tmp_path, browser._fetched)
+	assert {p.name: p.read_text(encoding='utf-8') for p in files} == {'old.json': 'new-json', 'report.csv': 'new-csv'}
+	await browser.stop()
+	assert stops(cloud) == ['/browsers/b1', '/browsers/b2']
+
+
+async def test_failed_stop_retains_download_state_until_success(cloud, monkeypatch):
+	"""Do not reset a still-owned cloud session when the stop API fails."""
+	browser = Browser()
+	await browser.start()
+	browser._download_records = [{'guid': 'old-guid', 'name': 'old.json'}]
+	browser.json_page_copies = {'old.json'}
+	browser._fetched = {'/dl/report.csv'}
+	real_cloud = browser_mod._cloud
+	fail = True
+
+	def flaky(path, method='GET', body=None):
+		if method == 'PATCH' and fail:
+			raise RuntimeError('HTTP 502')
+		return real_cloud(path, method, body)
+
+	monkeypatch.setattr(browser_mod, '_cloud', flaky)
+	monkeypatch.setattr(browser_mod.time, 'sleep', lambda _: None)
+	await browser.stop()
+	assert browser.id == 'b1' and browser in browser_mod._LIVE
+	assert browser._download_records and browser.json_page_copies and browser._fetched
+	fail = False
+	await browser.start()  # retries the old stop successfully before creating the new browser
+	assert browser.id == 'b2'
+	assert not browser._download_records and not browser.json_page_copies and not browser._fetched
+	await browser.stop()
+	assert stops(cloud) == ['/browsers/b1', '/browsers/b2']
