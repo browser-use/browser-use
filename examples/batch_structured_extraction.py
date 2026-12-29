@@ -29,6 +29,11 @@ class PageData(BaseModel):
 
 
 Extractor = Callable[[str], Awaitable[PageData]]
+CLEANUP_GRACE = 30.0
+
+
+class BatchAbort(RuntimeError):
+	"""Stop the whole batch when persistence or browser cleanup is uncertain."""
 
 
 def read_urls(path: Path) -> list[str]:
@@ -75,7 +80,7 @@ class Checkpoint:
 				'urls': urls,
 				'schema': PageData.model_json_schema(),
 				'model': model,
-				'timeout': timeout,
+				'timeout': float(timeout),
 				'local': local,
 				'output': str(output.resolve()),
 			},
@@ -96,7 +101,7 @@ class Checkpoint:
 					raise ValueError('CSV exists without a matching checkpoint; choose new paths')
 				self.db.execute('INSERT INTO manifest VALUES (?)', (manifest,))
 				self.db.executemany('INSERT INTO records VALUES (?, NULL)', [(url,) for url in urls])
-			elif saved[0] != manifest:
+			elif json.loads(saved[0]) != json.loads(manifest):
 				raise ValueError('Checkpoint does not match the URL list, schema, model, timeout, browser mode or output')
 			self.db.commit()
 		except BaseException:
@@ -136,12 +141,40 @@ class Checkpoint:
 		self.db.close()
 
 
+async def cancel_attempt(task: asyncio.Task[PageData]) -> None:
+	"""Allow cooperative cleanup, without starting another extraction during shutdown."""
+	task.cancel()
+	try:
+		async with asyncio.timeout(CLEANUP_GRACE):
+			(result,) = await asyncio.gather(task, return_exceptions=True)
+	except TimeoutError as exc:
+		raise BatchAbort('Extraction cleanup exceeded its grace period; batch stopped') from exc
+	if isinstance(result, BaseException) and not isinstance(result, asyncio.CancelledError):
+		raise BatchAbort('Extraction cleanup failed; batch stopped') from result
+
+
+async def timed_extract(url: str, extract: Extractor, timeout: float) -> PageData:
+	async def attempt() -> PageData:
+		return await extract(url)
+
+	task = asyncio.create_task(attempt())
+	try:
+		done, _ = await asyncio.wait({task}, timeout=timeout)
+	except asyncio.CancelledError:
+		await cancel_attempt(task)
+		raise
+	if task not in done:
+		await cancel_attempt(task)
+		raise TimeoutError('Extraction attempt timed out')
+	return task.result()
+
+
 async def retry_extract(url: str, extract: Extractor, retries: int, timeout: float, backoff: float) -> PageData:
 	for attempt in range(retries + 1):
 		try:
-			async with asyncio.timeout(timeout):
-				data = await extract(url)
-			return PageData.model_validate(data)
+			return PageData.model_validate(await timed_extract(url, extract, timeout))
+		except BatchAbort:
+			raise
 		except Exception:
 			if attempt == retries:
 				raise
@@ -174,6 +207,8 @@ async def run_batch(
 			for url in pending:
 				try:
 					data = await retry_extract(url, extract, retries, timeout, backoff)
+				except BatchAbort:
+					raise
 				except Exception as exc:
 					# Do not log raw model errors or extracted text, which can contain secrets.
 					print(f'Extraction failed ({type(exc).__name__}); URL remains pending.')
@@ -182,9 +217,19 @@ async def run_batch(
 				checkpoint.save(url, data)
 
 		# Fixed workers rather than one task per URL.
-		async with asyncio.TaskGroup() as group:
-			for _ in range(concurrency):
-				group.create_task(worker())
+		try:
+			async with asyncio.TaskGroup() as group:
+				for _ in range(concurrency):
+					group.create_task(worker())
+		except ExceptionGroup as errors:
+			# TaskGroup groups failures from workers. Keep unexpected programming errors visible.
+			known, unexpected = errors.split((BatchAbort, OSError, sqlite3.Error, ValueError))
+			if unexpected is not None or known is None:
+				raise
+			first = known.exceptions[0]
+			while isinstance(first, BaseExceptionGroup):
+				first = first.exceptions[0]
+			raise BatchAbort(f'Batch stopped: {first}') from errors
 		return len(checkpoint.pending())
 	finally:
 		checkpoint.close()
@@ -213,7 +258,11 @@ async def extract_page(url: str, model: str | None, local: bool) -> PageData:
 			raise RuntimeError('Agent did not complete the extraction')
 		return PageData.model_validate(result.structured_output)
 	finally:
-		await agent.close()
+		try:
+			async with asyncio.timeout(CLEANUP_GRACE):
+				await agent.close()
+		except (Exception, asyncio.CancelledError) as exc:
+			raise BatchAbort('Browser cleanup did not complete; batch stopped') from exc
 
 
 def main() -> int:
@@ -223,7 +272,9 @@ def main() -> int:
 	parser.add_argument('--state', type=Path, default=Path('extraction.sqlite3'))
 	parser.add_argument('--concurrency', type=int, default=3)
 	parser.add_argument('--retries', type=int, default=2, help='Additional attempts per URL')
-	parser.add_argument('--timeout', type=float, default=180, help='Seconds per attempt')
+	parser.add_argument(
+		'--timeout', type=float, default=180, help='Seconds per attempt, plus up to 30 seconds for cooperative cleanup'
+	)
 	parser.add_argument('--model', default=None, help='Browser-use model name; omit for default')
 	parser.add_argument('--local', action='store_true', help='Use fresh local Chromium browsers')
 	args = parser.parse_args()
@@ -244,7 +295,7 @@ def main() -> int:
 				local=args.local,
 			)
 		)
-	except (ValueError, OSError, sqlite3.Error) as exc:
+	except (BatchAbort, ValueError, OSError, sqlite3.Error) as exc:
 		parser.error(str(exc))
 	print(f'{len(urls) - failed}/{len(urls)} URLs extracted; {failed} pending.')
 	return 1 if failed else 0

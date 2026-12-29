@@ -140,7 +140,7 @@ def test_url_input_and_schema(tmp_path):
 		with pytest.raises(ValueError, match='Line 1'):
 			read_urls(path)
 	with pytest.raises(ValidationError):
-		PageData(title='x', url='overwrite')
+		PageData.model_validate({'title': 'x', 'url': 'overwrite'})
 	with pytest.raises(ValidationError):
 		PageData(title='')
 
@@ -313,3 +313,159 @@ async def test_seeded_batch_recovery(tmp_path):
 		assert await run_batch(urls, state, output, flaky, concurrency=limit, retries=1, backoff=0) == 0
 		assert [entry['url'] for entry in rows(output)] == urls
 		assert all(calls[url] == before[url] + (failure[url] == 2) for url in urls)
+
+
+def test_manifest_numeric_timeout_equivalence(tmp_path):
+	state, output = tmp_path / 'state.db', tmp_path / 'out.csv'
+	checkpoint = Checkpoint(state, output, URLS, None, 180, False)
+	checkpoint.save(URLS[0], PageData(title='saved'))
+	# Old checkpoints may have serialized integer timeouts instead of floats.
+	with checkpoint.db:
+		checkpoint.db.execute("UPDATE manifest SET value=replace(value, '180.0', '180')")
+	checkpoint.close()
+	reopened = Checkpoint(state, output, URLS, None, 180.0, False)
+	try:
+		assert reopened.pending() == URLS[1:]
+	finally:
+		reopened.close()
+	with pytest.raises(ValueError, match='does not match'):
+		Checkpoint(state, output, URLS, None, 181.0, False)
+
+
+@pytest.mark.asyncio
+async def test_timeout_waits_for_cleanup_before_retry(tmp_path):
+	calls = 0
+	cleaned = asyncio.Event()
+
+	async def slow_then_success(url):
+		nonlocal calls
+		calls += 1
+		if calls == 1:
+			try:
+				await asyncio.Event().wait()
+			finally:
+				await asyncio.sleep(0.01)
+				cleaned.set()
+		assert cleaned.is_set()
+		return await extract(url)
+
+	assert (
+		await run_batch(
+			URLS[:1], tmp_path / 'state.db', tmp_path / 'out.csv', slow_then_success, timeout=0.02, retries=1, backoff=0
+		)
+		== 0
+	)
+	assert calls == 2
+
+
+@pytest.mark.asyncio
+async def test_cleanup_timeout_aborts_without_retry(tmp_path, monkeypatch):
+	from examples import batch_structured_extraction as batch
+
+	monkeypatch.setattr(batch, 'CLEANUP_GRACE', 0.02)
+	calls = 0
+
+	async def slow_cleanup(url) -> PageData:
+		nonlocal calls
+		calls += 1
+		try:
+			await asyncio.Event().wait()
+		finally:
+			await asyncio.Event().wait()
+		raise AssertionError('unreachable')
+
+	state, output = tmp_path / 'state.db', tmp_path / 'out.csv'
+	with pytest.raises(batch.BatchAbort, match='cleanup exceeded'):
+		await asyncio.wait_for(run_batch(URLS, state, output, slow_cleanup, concurrency=1, timeout=0.02, backoff=0), 2)
+	assert calls == 1
+	assert rows(output) == []
+	assert await run_batch(URLS, state, output, extract, timeout=0.02) == 0
+
+
+@pytest.mark.asyncio
+async def test_cleanup_exception_aborts_without_retry(tmp_path, monkeypatch):
+	from examples import batch_structured_extraction as batch
+
+	calls = 0
+
+	async def broken_cleanup(url):
+		nonlocal calls
+		calls += 1
+		try:
+			await asyncio.Event().wait()
+		finally:
+			raise OSError('cleanup failed')
+
+	with pytest.raises(batch.BatchAbort, match='cleanup failed'):
+		await run_batch(URLS, tmp_path / 'state.db', tmp_path / 'out.csv', broken_cleanup, concurrency=1, timeout=0.02, backoff=0)
+	assert calls == 1
+
+
+def test_cli_persistence_failure_is_concise_and_resumable(tmp_path, monkeypatch, capsys):
+	import os
+	import sys
+
+	from examples import batch_structured_extraction as batch
+
+	urls, output, state = tmp_path / 'urls.txt', tmp_path / 'out.csv', tmp_path / 'state.db'
+	urls.write_text(URLS[0], encoding='utf-8')
+	monkeypatch.setattr(sys, 'argv', ['batch', str(urls), '--state', str(state), '--output', str(output)])
+
+	async def fake_page(url, model, local):
+		return await extract(url)
+
+	monkeypatch.setattr(batch, 'extract_page', fake_page)
+	original_replace = os.replace
+	calls = 0
+
+	def fail_after_initial_export(src, dst):
+		nonlocal calls
+		calls += 1
+		if calls == 2:
+			raise PermissionError('locked CSV')
+		return original_replace(src, dst)
+
+	with monkeypatch.context() as m:
+		m.setattr(os, 'replace', fail_after_initial_export)
+		with pytest.raises(SystemExit) as exc:
+			batch.main()
+	assert exc.value.code == 2
+	err = capsys.readouterr().err
+	assert 'locked CSV' in err
+	assert 'ExceptionGroup' not in err
+	assert rows(output) == []
+	assert batch.main() == 0
+	assert rows(output)[0]['title'] == 'a'
+
+
+@pytest.mark.asyncio
+async def test_browser_close_failure_is_fatal(tmp_path, monkeypatch):
+	import browser_use
+	from examples import batch_structured_extraction as batch
+
+	calls = 0
+
+	class FakeAgent:
+		def __init__(self, *args, **kwargs):
+			pass
+
+		async def run(self, max_steps):
+			nonlocal calls
+			calls += 1
+			raise RuntimeError('extraction failed')
+
+		async def close(self):
+			raise OSError('cannot close')
+
+	monkeypatch.setattr(browser_use, 'Browser', lambda *args, **kwargs: object())
+	monkeypatch.setattr(browser_use, 'Agent', FakeAgent)
+	with pytest.raises(batch.BatchAbort, match='Browser cleanup did not complete'):
+		await run_batch(
+			URLS,
+			tmp_path / 'state.db',
+			tmp_path / 'out.csv',
+			lambda url: batch.extract_page(url, None, True),
+			concurrency=1,
+			backoff=0,
+		)
+	assert calls == 1
