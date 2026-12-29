@@ -19,7 +19,7 @@ import re
 import sys
 import threading
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
@@ -52,6 +52,28 @@ def norm(s: Any) -> str:
 def fold(s: str) -> str:
 	"""For matching only, never printed: every whitespace run one space, lowercased, as VISIBLE_JS folds the page text."""
 	return re.sub(r'[\s﻿]+', ' ', s).lower()
+
+
+def _visible_matcher(visible: str | None) -> Callable[[str], bool]:
+	"""AX nodes usually follow page order. Try nearby text first, keeping exact substring semantics on a miss."""
+	cursor = 0
+
+	def matches(text: str) -> bool:
+		nonlocal cursor
+		if visible is None:
+			return True
+		pos = visible.find(text, cursor, cursor + len(text) + 256)
+		if pos < 0:
+			# A reversed run, a duplicate, or an overlapping match.
+			pos = visible.rfind(text, max(0, cursor - len(text) - 256), cursor)
+		if pos < 0:
+			pos = visible.find(text)
+		if pos < 0:
+			return False
+		cursor = pos + len(text)
+		return True
+
+	return matches
 
 
 def clip(s: str, n: int) -> str:
@@ -98,7 +120,7 @@ Ultrafast: the global `bu` in the python REPL. Each model call costs ~1 s, so ch
 - Act: bu.click(1400); bu.type(812, 'Zurich'); bu.type(830, 'Oct 14', enter=True). type replaces the field's text. bu.type(id, 'Canada') also picks a native select option; never click a select.
   Each action prints one line: navigated to <url> / page changed / no change. Autocomplete: type, look, then click the suggestion.
 - Raw: upload to a file line with cdp('DOM.setFileInputFiles', backendNodeId=id, files=[os.path.abspath('cv.txt')]); keys cdp('Input.dispatchKeyEvent', type='keyDown', key='Escape', code='Escape', windowsVirtualKeyCode=27) then the same with type='keyUp'; drag with Input.dispatchMouseEvent mousePressed, mouseMoved, mouseReleased.
-- If a helper fails once, do it raw. Read data with js(...), but confirm an outcome with bu.state() (visible text only), not innerText. Never add blind sleeps (time.sleep, wait()): actions and bu.state() wait for the page; for a specific condition use wait_for_element(selector).
+- Use raw CDP if a helper malfunctions. Never retry a covered or disabled target raw. Resolve the overlay or unmet requirement first. Read data with js(...), but confirm an outcome with bu.state() (visible text only), not innerText. Never add blind sleeps (time.sleep, wait()): actions and bu.state() wait for the page; for a specific condition use wait_for_element(selector).
 - alert/confirm/prompt/beforeunload dialogs are accepted automatically; their text is printed as [dialog ...].
 """
 
@@ -282,6 +304,7 @@ class AxHelpers:
 
 		self.cdp, self.log, self._ipc, self._on_event = pi_cdp, log, helpers._send, on_event
 		self.inflight: dict[str, dict[str, float]] = {}
+		self._worker_scripts: OrderedDict[tuple[str, str], None] = OrderedDict()
 		self.last_net: dict[str, float] = {}
 		# The net error of each session's last failed document load (a 401 Basic Auth challenge, DNS, TLS): Chrome then
 		# shows chrome-error://chromewebdata/, often with an empty accessibility tree that says nothing about why.
@@ -336,6 +359,9 @@ class AxHelpers:
 			return
 		if method == 'Target.detachedFromTarget':
 			gone = params.get('sessionId')
+			for key in list(self._worker_scripts):
+				if key[0] == gone:
+					del self._worker_scripts[key]
 			self.inflight.pop(gone, None)
 			self.last_net.pop(gone, None)
 			self.nav_errors.pop(gone, None)
@@ -348,11 +374,26 @@ class AxHelpers:
 			elif method == 'Network.loadingFailed' and params.get('errorText'):
 				self.nav_errors[session] = str(params['errorText'])
 		m = self.inflight.setdefault(session, {})
+		request_id = params.get('requestId')
+		key = (session, request_id)
 		if method == 'Network.requestWillBeSent':
-			if params.get('type', '') not in ('WebSocket', 'EventSource', 'Media', 'Ping', 'Manifest'):
-				m[params.get('requestId')] = now()
+			self._worker_scripts.pop(key, None)  # redirects can reuse a request ID
+			kind = params.get('type', '')
+			if kind == 'Script' and params.get('loaderId') == '' and request_id:
+				# Worker scripts normally finish on another target. A connection failure before attachment
+				# can still arrive here, so remember only the most recent starts.
+				m.pop(request_id, None)
+				self._worker_scripts[key] = None
+				if len(self._worker_scripts) > EVENT_BUFFER:
+					self._worker_scripts.popitem(last=False)
+				return
+			if kind not in ('WebSocket', 'EventSource', 'Media', 'Ping', 'Manifest'):
+				m[request_id] = now()
 		elif method in ('Network.loadingFinished', 'Network.loadingFailed'):
-			m.pop(params.get('requestId'), None)
+			if key in self._worker_scripts:
+				del self._worker_scripts[key]
+				return
+			m.pop(request_id, None)
 		else:
 			return
 		self.last_net[session] = now()
@@ -507,6 +548,7 @@ class AxHelpers:
 			files = files_job.result() if files_job else []
 		except Exception:
 			files = []
+		is_visible = _visible_matcher(visible)
 		previous = self.last
 		self.last = {}
 		lines: list[str] = []
@@ -534,7 +576,7 @@ class AxHelpers:
 					return
 				if role == 'StaticText':
 					t = fold(name)
-					if t and t not in inside and (visible is None or t in visible):
+					if t and t not in inside and is_visible(t):
 						text.append(name)
 					return
 				if role == 'heading' and name:
