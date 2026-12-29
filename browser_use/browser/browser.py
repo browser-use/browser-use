@@ -934,9 +934,13 @@ class Browser:
 	async def _stopped(self) -> None:
 		"""Wait for a stop thread a cancelled stop() left running, so a new start never overlaps it."""
 		if self._stopping is not None:
+			stopped = False
 			with contextlib.suppress(Exception):
-				await asyncio.shield(self._stopping)
+				stopped = await asyncio.shield(self._stopping)
 			self._stopping = None
+			if stopped:
+				self.id = None
+				self._download_records, self.json_page_copies, self._fetched = [], set(), set()
 
 	async def _start(self) -> dict[str, str]:
 		require_harness_dirs()
