@@ -364,6 +364,23 @@ def test_a_bare_ipv6_pattern_is_not_read_as_host_and_port():
 	assert ok('http://[2001:db8::1]/', ['2001:db8::1']) and not ok('http://[2001:db8::2]/', ['2001:db8::1'])
 
 
+@pytest.mark.parametrize(
+	('pattern', 'ip'),
+	[
+		('127.1', '127.0.0.1'),
+		('1.2', '1.0.0.2'),
+		('0x7f.1', '127.0.0.1'),
+	],
+)
+def test_shorthand_ipv4_pattern_does_not_allow_www_prefix(pattern, ip):
+	indexed = DomainRules((pattern,), (), False)
+	scan = DomainRules((pattern, 'unrelated.test/path'), (), False)
+	assert indexed._bare_hosts() is not None and scan._bare_hosts() is None
+	for rules in (indexed, scan):
+		assert rules.blocked(f'http://{ip}/') is None
+		assert rules.blocked(f'http://www.{ip}/') is not None
+
+
 def test_scheme_patterns_compare_hosts_not_string_prefixes():
 	"""0.x matched 'https://example.com' as a string prefix: https://example.com.evil.com and
 	https://example.com@evil.com passed."""
