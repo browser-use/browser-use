@@ -1406,17 +1406,30 @@ class Browser:
 		skip: remote paths to leave out; each copied path is added to it. A file that fails to copy is logged and
 		left out of skip, so a later call retries it. A name already in dest gets a ' (1)' suffix, never overwritten.
 		Names in json_page_copies (a JSON page the browser displayed, which the cloud also saves) are left out.
-		deadline: time.monotonic() value at which transfers stop (default: DOWNLOADS_TIMEOUT_S from now)."""
+		deadline: time.monotonic() value at which new listing and transfer work stops; listing waits are bounded
+		by it and _download checks it while transferring (default: DOWNLOADS_TIMEOUT_S from now)."""
 		browser_id = browser_id or self.id
 		if not browser_id:
 			return []
 		deadline = time.monotonic() + DOWNLOADS_TIMEOUT_S if deadline is None else deadline
 		dest, cursor, skip = Path(dest), None, set() if skip is None else skip
 		out = [] if out is None else out
-		while True:
+		while (left := deadline - time.monotonic()) > 0:
 			q = f'/browsers/{browser_id}/downloads?includeUrls=true&limit=100' + (f'&cursor={cursor}' if cursor else '')
-			page = await asyncio.to_thread(_cloud, q)
+			# Only the read-only listing wait is cancelled here. _download manages
+			# its own deadline and file cleanup; do not abandon a writing thread.
+			listing = asyncio.timeout(left)
+			try:
+				async with listing:
+					page = await asyncio.to_thread(_cloud, q)
+			except TimeoutError:
+				if not listing.expired():
+					raise
+				logger.warning('Could not list cloud browser downloads: download deadline passed')
+				return out
 			for f in page.get('files', []):
+				if time.monotonic() >= deadline:
+					return out
 				if f['path'] in skip or Path(f['path']).name in self.json_page_copies:
 					skip.add(f['path'])  # listed, so stop() stops waiting for it
 					continue
@@ -1432,6 +1445,7 @@ class Browser:
 			cursor = page.get('nextCursor')
 			if not page.get('hasMore') or not cursor:
 				return out
+		return out
 
 
 if not TYPE_CHECKING:  # pyright would accept any name imported from here
