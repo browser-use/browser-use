@@ -47,6 +47,11 @@ PAGES = {
 <script>document.getElementById('host').attachShadow({mode: 'open'}).innerHTML = '<button>Shadow button</button>'</script>
 <iframe src="/inner" style="border:0;padding:10px"></iframe>
 <label class=up>Upload CV<input type=file name=cv style="display:none"></label>""",
+	'/status': """<title>Order</title><div id=ready></div><div id=hidden style="opacity:0"></div>
+<script>
+document.getElementById('ready').attachShadow({mode:'open'}).innerHTML = 'Order ready<span> at counter 7</span>';
+document.getElementById('hidden').attachShadow({mode:'open'}).textContent = 'Payment failed';
+</script>""",
 	# Brooklinen: the search field says aria-disabled but takes focus and typing.
 	'/aria': """<title>Aria</title><form action="/next"><input aria-label="Search" name=q aria-disabled=true></form>""",
 	'/hidden': '<title>Hidden</title><main aria-hidden=true><button>Behind popup</button></main>',
@@ -240,6 +245,13 @@ async def test_state_shadow_dom_iframe_and_hidden_file_input(repl, site):
 	assert err is None, err
 	assert re.search(r'\[ok\] click \[\d+\] button "Inner button" -> page changed', out), out
 	assert 'button "Inner done"' in out
+
+
+async def test_state_text_directly_inside_a_shadow_root(repl, site):
+	out, err = await cell(repl, f"new_tab('{site}/status'); bu.state()")
+	assert err is None, err
+	assert 'Order ready' in out and 'at counter 7' in out, out
+	assert 'Payment failed' not in out
 
 
 async def test_a_change_inside_a_same_origin_iframe_is_reported(repl, site):

@@ -205,7 +205,8 @@ VISIBLE_JS = r"""() => {
         if (n.contentDocument) roots.push(n.contentDocument); // same-origin iframe
         continue;
       }
-      let e = n.parentElement;
+      // Text directly under a ShadowRoot has no parentElement. Check visibility on its host.
+      let e = n.parentElement ?? n.parentNode?.host;
       if (!e || !n.textContent?.trim()) continue;
       // display:contents has no box, so checkVisibility is false; its text shows through the nearest boxed ancestor.
       while (e.parentElement && getComputedStyle(e).display === 'contents') e = e.parentElement;
