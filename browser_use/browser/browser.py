@@ -35,7 +35,14 @@ import webbrowser
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
-from browser_use.auth import browser_use_api_key, cloud_error_text, harness_dir_setting, record_auth_event
+from browser_use.auth import (
+	browser_use_api_key,
+	cloud_error_body,
+	cloud_error_detail,
+	cloud_error_text,
+	harness_dir_setting,
+	record_auth_event,
+)
 from browser_use.browser import local as _local
 from browser_use.config import load_env
 from browser_use.domains import DomainRules, Guard, disallowed_tabs, sweep
@@ -243,11 +250,7 @@ def _cloud(path: str, method: str = 'GET', body: dict | None = None, key: str | 
 		with urlopen_keyed(req, 60) as r:
 			return json.loads(r.read() or b'{}')
 	except urllib.error.HTTPError as e:
-		detail = e.read().decode(errors='replace')
-		try:  # {"detail": "..."}: the message itself, without JSON quoting and \u0026 escapes
-			detail = str(json.loads(detail)['detail'])
-		except (ValueError, TypeError, KeyError):
-			pass
+		detail = cloud_error_detail(cloud_error_body(e))
 		raise RuntimeError(f'Browser Use Cloud {method} {path} failed: {cloud_error_text(e.code, detail)}') from None
 
 

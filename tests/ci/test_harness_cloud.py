@@ -185,6 +185,28 @@ def test_old_mcp_config_domain_limits_carry_over_and_a_proxy_refuses_to_start(tm
 	assert 'browser-use --mcp with a proxy' in capsys.readouterr().err
 
 
+def test_a_refused_cloud_start_shows_the_servers_reason_not_its_json():
+	"""(issue #6135) a 403 from the browser start endpoint went into the one error line as its raw body, so the sentence
+	that said why sat inside braces and request ids; the CLI's own cloud calls already unwrapped {"detail": ...}."""
+	import http.client
+	import io
+
+	from browser_use.auth import cloud_error_body, cloud_error_detail
+
+	body = b'{"detail":"No active subscription","requestId":"r-1"}'
+	assert cloud_error_detail(body) == 'No active subscription'
+	assert cloud_error_detail(b'<html>gateway timeout</html>') == '<html>gateway timeout</html>'
+	assert cloud_error_detail(b'') == ''
+
+	def error_with(reader):
+		e = urllib.error.HTTPError('https://api.browser-use.com/api/v4/browsers', 403, 'Forbidden', {}, io.BytesIO(b''))
+		e.read = reader
+		return e
+
+	assert cloud_error_body(error_with(lambda: body)) == body
+	assert cloud_error_body(error_with(lambda: (_ for _ in ()).throw(http.client.IncompleteRead(body)))) == b''
+
+
 def test_mcp_never_stops_or_drives_a_cloud_browser_another_server_started(fake_cloud, monkeypatch):
 	"""C22: two MCP servers both following the guide's start_remote_daemon("work"): B's start failed with "stop it
 	first", B's stop_remote_daemon("work") ended A's browser, and A then drove B's new one (its cookies)."""

@@ -1,10 +1,13 @@
 """The Browser Use API key: BROWSER_USE_API_KEY, else the key `browser-use login` stored (browser-harness's store)."""
 
+import http.client
+import json
 import os
 import re
 import signal
 import sys
 import threading
+import urllib.error
 import urllib.parse
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -242,6 +245,29 @@ def _stored_api_key(what: str, gate: str | None) -> str:
 	# Scopes are the server's to judge: a key it rejects (an older login's v3 browser-only key) gets a 403 that the
 	# cloud and gateway errors turn into "run `browser-use login` again".
 	return _available_key(str(record['api_key']), STORED, what, gate)
+
+
+def cloud_error_detail(body: bytes | str) -> str:
+	"""The server's own message from an error response body: the 'detail' of a JSON body, else the body as it came (an
+	HTML page is cut by cloud_error_text). A 403 from the browser start endpoint was shown as its raw JSON, so the one
+	line that said why was buried in request ids and braces."""
+	text = body.decode('utf-8', 'replace') if isinstance(body, bytes) else body
+	try:
+		parsed = json.loads(text)
+	except ValueError:  # - not JSON: an HTML page or an empty body
+		return text
+	if isinstance(parsed, dict) and isinstance(parsed.get('detail'), str):
+		return parsed['detail']
+	return text
+
+
+def cloud_error_body(e: urllib.error.HTTPError) -> bytes:
+	"""The error response's body; b'' when it broke off (a reset, IncompleteRead) or a handler already read it, so the
+	status alone is the answer instead of an exception raised inside the except block."""
+	try:
+		return e.read()
+	except (OSError, http.client.HTTPException):
+		return b''
 
 
 def cloud_error_text(status: int, detail: str) -> str:
