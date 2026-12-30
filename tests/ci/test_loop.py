@@ -1,11 +1,13 @@
 """The agent loop end-to-end against a real isolated headless Chrome, scripted model (no provider calls)."""
 
+import enum
 import json
 from pathlib import Path
+from typing import Annotated, Literal
 
 import pytest
 from conftest import script
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from test_compaction import FakeRepl
@@ -1081,17 +1083,35 @@ async def test_a_secret_the_model_quoted_is_redacted_where_browser_use_quotes_it
 	assert secret not in str(result.messages) and '<secret:pw>' in str(result.messages), result.messages
 
 
-@pytest.mark.parametrize('schema', ['literal', 'enum'])
-async def test_finish_from_repl_delivers_a_plain_string_for_a_string_schema(tmp_path, schema):
+class _Answer(enum.StrEnum):
+	yes = 'yes'
+	no = 'no'
+
+
+@pytest.mark.parametrize(
+	'schema, replies, expected',
+	[
+		(Literal['yes', 'no'], ('maybe', 'no'), 'no'),
+		(_Answer, ('maybe', 'no'), _Answer.no),
+		(Annotated[Literal['yes', 'no'], Field(description='Answer')], ('maybe', 'no'), 'no'),
+		(Annotated[_Answer, Field(strict=True)], ('maybe', 'no'), _Answer.no),
+		(bool, ('no', 'true'), True),
+	],
+)
+async def test_final_text_can_deliver_an_unquoted_string_choice(tmp_path, schema, replies, expected):
+	"""An invalid choice gets one retry. A bare no is a valid string choice but not a JSON boolean."""
+	model, seen = script(*replies)
+	session = Session(repl=FakeRepl(tmp_path), max_steps=1)
+	result = await run(build_agent(model, output_type=schema), 'task', session, 'function:x')
+	assert (result.status, result.output, len(seen)) == ('completed', expected, 2)
+	assert type(result.output) is type(expected)
+
+
+@pytest.mark.parametrize('output_type', [Literal['yes', 'no'], _Answer])
+async def test_finish_from_repl_delivers_a_plain_string_for_a_string_schema(tmp_path, output_type):
 	"""finish_from_repl(expression='answer') with answer = 'no' and output_model_schema=Literal['yes', 'no'] (or a
 	StrEnum): the REPL hands a str back as is, and it was parsed as JSON text: 'Invalid JSON', one model turn lost on
 	every such delivery (live: gpt-6-luna on bu-fast, 2/2 runs)."""
-	import enum
-	from typing import Literal
-
-	class Answer(enum.StrEnum):
-		yes = 'yes'
-		no = 'no'
 
 	class Repl(FakeRepl):
 		async def call(self, op, code, timeout):
@@ -1102,7 +1122,6 @@ async def test_finish_from_repl_delivers_a_plain_string_for_a_string_schema(tmp_
 			)
 
 	model, seen = script(('finish_from_repl', {'expression': 'answer', 'success': True}))
-	output_type = Literal['yes', 'no'] if schema == 'literal' else Answer
 	result = await run(build_agent(model, output_type=output_type), 'task', Session(repl=Repl(tmp_path)), 'function:x')
 	assert (result.status, result.output, len(seen)) == ('completed', 'no', 1)
 
