@@ -43,6 +43,12 @@ PAGES = {
   <div role=dialog aria-label="Cookie banner" style="position:absolute;inset:0;background:white">We use cookies</div></div>
 <button style="display:none">Gone</button>
 <p id=out></p>""",
+	'/uploads': """<title>Uploads</title>
+<input type=file name=cv hidden>
+<input type=file aria-label="Photo">
+<input type=file name=letter hidden>
+<input type=file id=other hidden>
+<iframe src="/inner"></iframe>""",
 	'/frames': """<title>Frames</title><div id=host></div>
 <script>document.getElementById('host').attachShadow({mode: 'open'}).innerHTML = '<button>Shadow button</button>'</script>
 <iframe src="/inner" style="border:0;padding:10px"></iframe>
@@ -226,6 +232,40 @@ async def test_state_marks_new_ids_and_truncates(repl, site):
 	assert cut and re.fullmatch(r'\.\.\. \d+ lines cut here \(bu\.state\(max=30000\) or js\(\.\.\.\)\)', cut[0])
 	assert lines[-2].endswith('button "Item number 59"')  # the last fifth is kept
 	assert 260 <= len('\n'.join(lines[1:-1])) <= 400
+
+
+def test_file_inputs_discard_partial_results_on_navigation():
+	from concurrent.futures import ThreadPoolExecutor
+
+	from browser_use.ax import AxHelpers
+
+	bu = object.__new__(AxHelpers)
+	second_read = threading.Event()
+
+	def cdp(method, **params):
+		if method == 'DOM.getDocument':
+			return {'root': {'nodeId': 1}}
+		if method == 'DOM.querySelectorAll':
+			return {'nodeIds': [2, 3]}
+		if params['nodeId'] == 2:
+			if not second_read.wait(5):
+				pytest.fail('The second read never started')
+			raise RuntimeError('No node with given id found')
+		second_read.set()
+		return {'node': {'backendNodeId': 3}}
+
+	bu.cdp = cdp
+	with ThreadPoolExecutor(2) as bu._pool:
+		assert bu._file_inputs() == []
+
+
+async def test_file_inputs_keep_document_order_alongside_frames(repl, site):
+	out, err = await cell(repl, f"new_tab('{site}/uploads'); bu.state()")
+	assert err is None, err
+	files = re.findall(r'\[(\d+)\] file "([^"]+)" \(hidden\)', out)
+	assert [name for _, name in files] == ['cv', 'letter', 'other'], out
+	assert len({node for node, _ in files}) == 3
+	assert out.count('"Photo"') == 1 and 'button "Inner button"' in out, out
 
 
 async def test_state_shadow_dom_iframe_and_hidden_file_input(repl, site):
