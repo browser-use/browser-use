@@ -192,10 +192,26 @@ def _mcp_browser_options() -> dict[str, Any]:
 	from browser_use.exceptions import removed
 
 	path = _0x_config_path()
-	try:
-		profiles = list((json.loads(path.read_text(encoding='utf-8')).get('browser_profile') or {}).values())
-	except (OSError, ValueError, AttributeError):  # no config, or one 0.x itself replaced with a fresh default
+	if not path.is_file():  # no 0.x config: there are no limits to carry over
 		profiles = []
+	else:
+		refuse = f'browser-use --mcp will not start a browser without the domain limits {path} sets'
+		try:
+			data = json.loads(path.read_text(encoding='utf-8'))
+		except OSError as e:  # an unreadable config: its limits are unknown, not absent
+			raise ValueError(f'{path} cannot be read ({e.strerror or e}): {refuse}. Fix the file or remove it.') from None
+		except ValueError:  # invalid JSON, or a half-written file: 0.x ran unrestricted on one it replaced with a default
+			raise ValueError(
+				f'{path} is not valid JSON, so the domain limits it sets are lost: {refuse}. Fix it or remove it.'
+			) from None
+		groups = data.get('browser_profile') if isinstance(data, dict) else None
+		if groups is None:  # a config without profiles: 0.x itself allowed anything
+			groups = {}
+		if not isinstance(groups, dict):  # browser_profile as a list of profile names: nothing to read
+			raise ValueError(f'{path}: browser_profile must be an object of profiles: {refuse}. Fix it or remove it.')
+		profiles = list(groups.values())
+		if any(not isinstance(p, dict) for p in profiles):  # a profile as a string: its limits cannot be read
+			raise ValueError(f'{path}: every browser_profile entry must be an object: {refuse}. Fix it or remove it.')
 	profile = next((p for p in profiles if isinstance(p, dict) and p.get('default')), profiles[0] if profiles else {})
 	profile = profile if isinstance(profile, dict) else {}
 	options = {k: profile[k] for k in ('allowed_domains', 'prohibited_domains') if profile.get(k)}
