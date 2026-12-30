@@ -197,6 +197,8 @@ VISIBLE_JS = r"""() => {
   const out = [];
   const shown = new Map();
   const roots = [document];
+  // A ShadowRoot isn't an element. Continue the visibility check at its host.
+  const parentOf = n => n.parentElement ?? n.parentNode?.host;
   for (let i = 0; i < roots.length; i++) {
     const walk = document.createTreeWalker(roots[i], NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT);
     for (let n = walk.nextNode(); n; n = walk.nextNode()) {
@@ -205,11 +207,11 @@ VISIBLE_JS = r"""() => {
         if (n.contentDocument) roots.push(n.contentDocument); // same-origin iframe
         continue;
       }
-      // Text directly under a ShadowRoot has no parentElement. Check visibility on its host.
-      let e = n.parentElement ?? n.parentNode?.host;
-      if (!e || !n.textContent?.trim()) continue;
+      if (!n.textContent?.trim()) continue;
+      let e = parentOf(n);
       // display:contents has no box, so checkVisibility is false; its text shows through the nearest boxed ancestor.
-      while (e.parentElement && getComputedStyle(e).display === 'contents') e = e.parentElement;
+      while (e && getComputedStyle(e).display === 'contents') e = parentOf(e);
+      if (!e) continue;
       if (!shown.has(e)) shown.set(e, e.checkVisibility({checkOpacity: true, checkVisibilityCSS: true}));
       if (shown.get(e)) out.push(n.textContent);
     }

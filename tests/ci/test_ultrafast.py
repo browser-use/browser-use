@@ -49,7 +49,8 @@ PAGES = {
 <label class=up>Upload CV<input type=file name=cv style="display:none"></label>""",
 	'/status': """<title>Order</title><div id=ready></div><div id=hidden style="opacity:0"></div>
 <script>
-document.getElementById('ready').attachShadow({mode:'open'}).innerHTML = 'Order ready<span> at counter 7</span>';
+document.getElementById('ready').attachShadow({mode:'open'}).innerHTML =
+  'Order ready<span style="display:contents"> for pickup</span><span> at counter 7</span>';
 document.getElementById('hidden').attachShadow({mode:'open'}).textContent = 'Payment failed';
 </script>""",
 	# Brooklinen: the search field says aria-disabled but takes focus and typing.
@@ -250,7 +251,7 @@ async def test_state_shadow_dom_iframe_and_hidden_file_input(repl, site):
 async def test_state_text_directly_inside_a_shadow_root(repl, site):
 	out, err = await cell(repl, f"new_tab('{site}/status'); bu.state()")
 	assert err is None, err
-	assert 'Order ready' in out and 'at counter 7' in out, out
+	assert 'Order ready' in out and 'for pickup' in out and 'at counter 7' in out, out
 	assert 'Payment failed' not in out
 
 
