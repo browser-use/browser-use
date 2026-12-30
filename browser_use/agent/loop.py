@@ -400,7 +400,7 @@ def _outputs(output_type: Any) -> list[Any]:
 			base = get_args(output_type)[0] if get_origin(output_type) is Annotated else output_type
 			if get_origin(base) is Literal or (isinstance(base, type) and base is not str and issubclass(base, str)):
 				with suppress(ValidationError):
-					return clean(ctx, adapter.validate_python(text))
+					return clean(ctx, adapter.validate_json(json.dumps(text)))
 			ctx.deps.rec.retry('text_schema')
 			raise ModelRetry(f'Deliver with finish or finish_from_repl; text does not match the result schema: {str(e)[:2000]}')
 
