@@ -82,7 +82,11 @@ def as_browser_use_skill(text: str) -> str:
 	lines = []
 	saw_name = False
 	saw_description = False
+	replacing_field = False
 	for line in frontmatter.splitlines():
+		if replacing_field and (not line.strip() or line.startswith((' ', '\t'))):
+			continue
+		replacing_field = line.startswith(('name:', 'description:'))
 		if line.startswith('name:'):
 			lines.append('name: browser-use')
 			saw_name = True
