@@ -710,7 +710,22 @@ class AxHelpers:
 	def _file_inputs(self) -> list[dict]:
 		root = self.cdp('DOM.getDocument', depth=0)['root']
 		ids = self.cdp('DOM.querySelectorAll', nodeId=root['nodeId'], selector='input[type=file]')['nodeIds']
-		return [self.cdp('DOM.describeNode', nodeId=i)['node'] for i in ids]
+		if len(ids) < 2:
+			return [self.cdp('DOM.describeNode', nodeId=i)['node'] for i in ids]
+
+		# Navigation invalidates the whole set. Stop queued reads and drain in-flight ones before returning.
+		failed = threading.Event()
+
+		def describe(node_id: int) -> dict:
+			if not failed.is_set():
+				try:
+					return self.cdp('DOM.describeNode', nodeId=node_id)['node']
+				except Exception:
+					failed.set()
+			return {}
+
+		nodes = list(self._pool.map(describe, ids))
+		return [] if failed.is_set() else nodes
 
 	def _on_node(self, id: int, fn: str, argument: Any = None) -> Any:
 		obj = self.cdp('DOM.resolveNode', backendNodeId=id)['object']
