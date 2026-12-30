@@ -235,7 +235,7 @@ POINT_JS = r"""function(editableCover) {
     px += fr.x + f.clientLeft + parseFloat(cs.paddingLeft);
     py += fr.y + f.clientTop + parseFloat(cs.paddingTop);
   }
-  return {x: px, y: py, covered};
+  return {x: px, y: py, covered, hidden: document.hidden};
 }"""
 
 CENTER_JS = "function(){const e=this.nodeType===1?this:this.parentElement;e.scrollIntoView({block:'center',inline:'center',behavior:'instant'});}"
@@ -854,7 +854,13 @@ class AxHelpers:
 	def hover(self, id: int) -> Printed:
 		def body() -> str:
 			p = self._point(id)
-			self.cdp('Input.dispatchMouseEvent', type='mouseMoved', x=p['x'], y=p['y'])
+			if p['hidden']:
+				self.cdp('Emulation.setFocusEmulationEnabled', enabled=True)
+			try:
+				self.cdp('Input.dispatchMouseEvent', type='mouseMoved', x=p['x'], y=p['y'])
+			finally:
+				if p['hidden']:
+					self.cdp('Emulation.setFocusEmulationEnabled', enabled=False)
 			return ''
 
 		return self._act('hover', id, body)
