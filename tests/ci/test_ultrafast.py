@@ -18,6 +18,10 @@ from browser_use.llm import GATEWAY_URL
 from browser_use.repl import Repl
 
 PAGES = {
+	'/toggles': """<button aria-pressed="true">Bold</button>
+<button aria-pressed="false">Italic</button>
+<button aria-pressed="mixed">Underline</button>
+<button>Save</button>""",
 	'/form': """<title>Demo</title><h1>Book a trip</h1><p>Pick a city and a date.</p>
 <label for=city>City</label><input id=city value="Bern">
 <label><input type=checkbox checked> Flexible</label>
@@ -210,6 +214,16 @@ Pick a city and a date.
 	# Pi: console.log(await bu.state()) prints an empty line, not the state again.
 	out, err = await cell(repl, "print(bu.state()); print('x', bu.state(), 'y')")
 	assert err is None and out.count('[state]') == 2 and '[/state]\n\n[state]' in out and out.endswith('[/state]\nx  y\n'), out
+
+
+async def test_state_toggle_buttons(repl, site):
+	out, err = await cell(repl, f"new_tab('{site}/toggles'); bu.state()")
+	assert err is None, err
+	lines = ids(out).splitlines()
+	assert '[N] button "Bold" pressed' in lines
+	assert '[N] button "Italic" unpressed' in lines
+	assert '[N] button "Underline" pressed=mixed' in lines
+	assert '[N] button "Save"' in lines
 
 
 async def test_state_marks_new_ids_and_truncates(repl, site):
