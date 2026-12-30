@@ -1058,14 +1058,12 @@ class Compaction(AbstractCapability[Session]):
 	def _due(self, s: Session, request_context: ModelRequestContext) -> bool:
 		messages, window = request_context.messages, request_context.model.context_window
 		params = request_context.model_request_parameters
-		system = sum(len(p.content) for p in params.instruction_parts or [])
-		tools = len(
-			_js(
-				[
-					{'name': t.name, 'description': t.description, 'parameters': t.parameters_json_schema}
-					for t in [*params.function_tools, *params.output_tools]
-				]
-			)
+		system = sum(_js_length(p.content) for p in params.instruction_parts or [])
+		tools = _json_length(
+			[
+				{'name': t.name, 'description': t.description, 'parameters': t.parameters_json_schema}
+				for t in [*params.function_tools, *params.output_tools]
+			]
 		)
 		tokens = _tokens(s, messages, system + tools)
 		if self.token_threshold is not None:
@@ -1192,9 +1190,27 @@ def _js(value: Any) -> str:  # as JSON.stringify: no spaces, a CJK character cou
 	return json.dumps(value, ensure_ascii=False, separators=(',', ':'), default=str)
 
 
+def _js_length(text: str, *, serialized: bool = False) -> int:
+	"""JavaScript String.length counts UTF-16 code units: one for 好, two for 👍."""
+	if text.isascii():
+		return len(text)
+	try:
+		return len(text.encode('utf-16-le')) // 2
+	except UnicodeEncodeError:
+		units = text.encode('utf-16-le', 'surrogatepass')
+		if serialized:
+			# JSON.stringify escapes only lone surrogates. Combine valid pairs before escaping the rest.
+			units = units.decode('utf-16-le', 'surrogatepass').encode('utf-16-le', 'backslashreplace')
+		return len(units) // 2
+
+
+def _json_length(value: Any) -> int:
+	return _js_length(_js(value), serialized=True)
+
+
 def _chars(messages: list[ModelMessage]) -> int:
 	"""bu-pi contextChars: the length of JSON.stringify of the messages."""
-	return len(_js(_pi(messages)))
+	return _json_length(_pi(messages))
 
 
 def _estimate(messages: list[ModelMessage]) -> int:
@@ -1203,14 +1219,14 @@ def _estimate(messages: list[ModelMessage]) -> int:
 	for m in _pi(messages):
 		content = m['content']
 		if isinstance(content, str):
-			n = len(content)
+			n = _js_length(content)
 		else:
 			n = 0
 			for b in content:
 				if b['type'] == 'toolCall':
-					n += len(b['name']) + len(_js(b['arguments']))
+					n += _js_length(b['name']) + _json_length(b['arguments'])
 				else:
-					n += 4800 if b['type'] == 'image' else len(b.get('text') or b.get('thinking') or '')
+					n += 4800 if b['type'] == 'image' else _js_length(b.get('text') or b.get('thinking') or '')
 		total += -(-n // 4)
 	return total
 

@@ -109,6 +109,23 @@ async def test_compacts_past_bu_pi_character_budget_without_a_token_trigger(tmp_
 	assert [checkpoint_text(r) is not None for r in agent_requests] == [False] * 3 + [True] * 3
 
 
+@pytest.mark.parametrize('symbol, compacted', [('好', False), ('👍', True)])
+async def test_compaction_counts_tool_output_in_javascript_string_units(tmp_path, symbol, compacted):
+	"""Three tool results with 6k reactions each use 18k or 36k JS string units. Only the latter crosses
+	the 36k character threshold with the system prompt and message metadata included."""
+
+	class Reactions(FakeRepl):
+		async def call(self, op, code, timeout):
+			return {'output': symbol * 6000, 'error': None, 'images': []}
+
+	fn, requests, summaries = scripted(big=set(), steps=3)
+	agent = build_agent(FunctionModel(fn, profile={'context_window': None}), max_context_chars=48_000)
+	result = await run(agent, 'Read the reactions', Session(repl=Reactions(tmp_path)), 'function:x')
+	assert result.output == 'done', result.error
+	assert (checkpoint_text(requests[3]) is not None) == compacted
+	assert len(summaries) == int(compacted)
+
+
 @pytest.mark.parametrize('kw', [{'window': 1_000_000}, {'max_context_chars': 1_000_000}])
 async def test_character_budget_is_bu_pi_default_or_the_agent_setting(tmp_path, kw):
 	"""matrix 1107: a fixed 240k budget compacted at 180k characters, 3-6x earlier than bu-pi (4 per token of the window,
@@ -117,6 +134,47 @@ async def test_character_budget_is_bu_pi_default_or_the_agent_setting(tmp_path, 
 	result = await go(tmp_path, fn, pad=70_000, **kw)
 	assert result.status == 'completed' and result.output == 'done', result.error
 	assert not summarizer_requests and not any(map(checkpoint_text, agent_requests))
+
+
+def test_token_threshold_counts_tool_descriptions_in_utf16(tmp_path):
+	from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
+	from pydantic_ai.tools import ToolDefinition
+
+	from browser_use.agent.loop import Compaction
+
+	tool = ToolDefinition(name='read', description='👍' * 1000)
+	request = ModelRequestContext(
+		model=FunctionModel(scripted(big=set())[0]),
+		messages=[],
+		model_settings=None,
+		model_request_parameters=ModelRequestParameters(function_tools=[tool]),
+	)
+	# The description alone contributes 500 estimated tokens. The schema adds fewer than 100.
+	session = Session(repl=FakeRepl(tmp_path))
+	assert Compaction(token_threshold=500)._due(session, request)
+	assert not Compaction(token_threshold=600)._due(session, request)
+
+
+def test_estimate_counts_utf16_units_before_rounding_each_message():
+	from browser_use.agent.loop import _estimate
+
+	assert _estimate([ModelRequest(parts=[UserPromptPart('👍' * 4)])]) == 2
+	assert _estimate([ModelRequest(parts=[ToolReturnPart('read', '👍' * 6000)])]) == 3000
+	assert _estimate([ModelResponse(parts=[ThinkingPart('👍' * 4), TextPart('👍' * 4)])]) == 4
+	# Eight units for the name and sixteen for {"x":"👍👍👍👍"}.
+	assert _estimate([ModelResponse(parts=[ToolCallPart('👍' * 4, {'x': '👍' * 4})])]) == 6
+
+
+def test_only_serialized_content_escapes_lone_surrogates():
+	from browser_use.agent.loop import _chars, _estimate
+
+	def prompt(text):
+		return [ModelRequest(parts=[UserPromptPart(text)])]
+
+	# JSON.stringify escapes each lone surrogate as six characters but leaves valid pairs intact.
+	assert _chars(prompt('\ud800x\udfff')) == _chars(prompt('a' * 13))
+	assert _chars(prompt('\ud83d\udc4d')) == _chars(prompt('👍'))
+	assert _estimate(prompt('\ud800x\udfff')) == 1
 
 
 def test_size_is_bu_pi_context_chars_of_its_messages():
