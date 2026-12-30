@@ -82,6 +82,10 @@ NOTHING_RUNNING = 'Nothing is running: every earlier browser_exec has ended and 
 BUSY = (
 	f'Not run: an earlier browser_exec or browser_screenshot call still held the browser after {CALL_SECONDS:.0f} s. Call again.'
 )
+SCREENSHOT_TIMEOUT = (
+	'Screenshot still running after {seconds:.0f} s, so this reply comes before the MCP client gives up on the call. '
+	'The page or browser may be unresponsive; call browser_screenshot again.'
+)
 NO_CLOUD_WITH_DOMAINS = (
 	"{name}() is off: this server's allowed_domains / prohibited_domains hold only on its own Chromium, and a cloud "
 	'browser would open any site'
@@ -641,13 +645,7 @@ class CLIMCPServer:
 						content=[types.TextContent(type='text', text="Error: 'max_dim' must be a positive integer")],
 						is_error=True,
 					)
-				try:
-					png = await self._locked(self._screenshot, bool(arguments.get('full', False)), max_dim)
-				except Exception as e:  # a tool result the model reads, never a JSON-RPC error
-					_error_class(e)
-					return types.CallToolResult(content=[types.TextContent(type='text', text=self._error(e))], is_error=True)
-				content: list[types.ContentBlock] = [types.ImageContent(type='image', data=png, mime_type='image/png')]
-				return types.CallToolResult(content=content)
+				return await self._screenshot_call(bool(arguments.get('full', False)), max_dim)
 			if name == 'browser_login':
 				text, call['login_state'] = await asyncio.to_thread(self._sign_in, bool(arguments.get('force', False)))
 				failed = call['login_state'] in ('failed', 'start_failed')  # ok=True always made a failed login invisible
@@ -772,6 +770,31 @@ class CLIMCPServer:
 			_, cell.failed = self._execute(code, buffer=cell.buffer)
 		finally:
 			cell.done.set()
+
+	async def _screenshot_call(self, full: bool, max_dim: int | None) -> types.CallToolResult:
+		"""browser_screenshot: reply within CALL_SECONDS whether the capture finished or the lock was held."""
+		started = time.monotonic()
+		deadline = started + CALL_SECONDS
+		try:
+			async with asyncio.timeout(max(0.0, deadline - time.monotonic())):
+				await self._exec_lock.acquire()
+		except TimeoutError:
+			_count('busy')
+			return types.CallToolResult(content=[types.TextContent(type='text', text=BUSY)], is_error=True)
+		try:
+			async with asyncio.timeout(max(0.0, deadline - time.monotonic())):
+				png = await asyncio.to_thread(self._screenshot, full, max_dim)
+		except TimeoutError:
+			_count('still_running')
+			text = SCREENSHOT_TIMEOUT.format(seconds=time.monotonic() - started)
+			return types.CallToolResult(content=[types.TextContent(type='text', text=text)], is_error=True)
+		except Exception as e:  # a tool result the model reads, never a JSON-RPC error
+			_error_class(e)
+			return types.CallToolResult(content=[types.TextContent(type='text', text=self._error(e))], is_error=True)
+		finally:
+			self._exec_lock.release()
+		content: list[types.ContentBlock] = [types.ImageContent(type='image', data=png, mime_type='image/png')]
+		return types.CallToolResult(content=content)
 
 	async def _locked(self, fn: Any, *args: Any) -> Any:
 		"""fn(*args) in a thread, one at a time. A call the client cancels (its timeout) lets go of the lock at once: its
