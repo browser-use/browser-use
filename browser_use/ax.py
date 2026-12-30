@@ -604,10 +604,12 @@ class AxHelpers:
 					lines.pop()  # its label, printed as its name
 				value = norm(val(n.get('value')))
 				checked, expanded = prop(n, 'checked'), prop(n, 'expanded')
+				pressed = prop(n, 'pressed')
 				states = [
 					s
 					for s in [
 						'' if checked is None else 'unchecked' if checked == 'false' else 'checked',
+						{'true': 'pressed', 'false': 'unpressed', 'mixed': 'pressed=mixed'}.get(pressed, ''),
 						'' if expanded is None else 'expanded' if expanded else 'collapsed',
 						'selected' if prop(n, 'selected') else '',
 						# Chrome flags aria-disabled too, but only native disabled stops input: those are never focusable.
