@@ -47,10 +47,12 @@ PAGES = {
 <script>document.getElementById('host').attachShadow({mode: 'open'}).innerHTML = '<button>Shadow button</button>'</script>
 <iframe src="/inner" style="border:0;padding:10px"></iframe>
 <label class=up>Upload CV<input type=file name=cv style="display:none"></label>""",
+	# The opacity-zero copy is in the AX tree. A second hidden copy must not pass the visible-text filter for it.
 	'/status': """<title>Order</title><div id=ready></div><div id=hidden style="opacity:0"></div>
 <script>
 document.getElementById('ready').attachShadow({mode:'open'}).innerHTML =
-  'Order ready<span style="display:contents"> for pickup</span><span> at counter 7</span>';
+  'Order ready<span style="display:contents"> for pickup</span><span> at counter 7</span>' +
+  '<span style="display:contents;visibility:hidden">Payment failed</span>';
 document.getElementById('hidden').attachShadow({mode:'open'}).textContent = 'Payment failed';
 </script>""",
 	# Brooklinen: the search field says aria-disabled but takes focus and typing.

@@ -209,8 +209,12 @@ VISIBLE_JS = r"""() => {
       }
       if (!n.textContent?.trim()) continue;
       let e = parentOf(n);
-      // display:contents has no box, so checkVisibility is false; its text shows through the nearest boxed ancestor.
-      while (e && getComputedStyle(e).display === 'contents') e = parentOf(e);
+      // display:contents has no box. Check its text's visibility before climbing to a boxed ancestor.
+      while (e) {
+        const style = getComputedStyle(e);
+        if (style.display !== 'contents') break;
+        e = style.visibility === 'visible' ? parentOf(e) : null;
+      }
       if (!e) continue;
       if (!shown.has(e)) shown.set(e, e.checkVisibility({checkOpacity: true, checkVisibilityCSS: true}));
       if (shown.get(e)) out.push(n.textContent);
