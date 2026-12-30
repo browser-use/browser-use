@@ -1607,3 +1607,10 @@ async def test_a_cdp_url_nothing_answers_on_names_the_cdp_url(url, tmp_path):
 	assert result.status == 'error', result
 	assert 'cdp_url' in (result.error or '') and f'127.0.0.1:{port}' in result.error, result.error
 	assert 'start_remote_daemon' not in result.error and 's3cret' not in result.error, result.error
+
+
+def test_json_page_copies_skip_taken_numbers_and_keep_numbering_per_name():
+	records = [{'json_page': 'https://example.org/page'}]
+	for name in ('a.csv', 'a (2).csv', 'a.csv', 'a.csv', 'a (2).csv', 'a.csv'):
+		records.append({'name': name, 'url': 'https://example.org/page' if len(records) >= 4 else 'https://example.org/file'})
+	assert browser_mod.json_page_copies(records) == {'a (3).csv', 'a (2) (1).csv', 'a (4).csv'}
