@@ -516,6 +516,39 @@ def network_tracker():
 	return bu
 
 
+@pytest.mark.parametrize(
+	('dom_age', 'network_age', 'cap', 'why', 'elapsed'),
+	[
+		(73, 100, 10, 'quiet', 7),
+		(100, 73, 10, 'quiet', 7),
+		(100, 20, 50, 'cap', 50),
+	],
+)
+def test_settle_uses_remaining_quiet_window(network_tracker, monkeypatch, dom_age, network_age, cap, why, elapsed):
+	from types import SimpleNamespace
+
+	from browser_use import ax
+
+	clock = 1000
+
+	def sleep(seconds):
+		nonlocal clock
+		clock += seconds * 1000
+
+	monkeypatch.setattr(ax, 'now', lambda: clock)
+	monkeypatch.setattr(ax, 'time', SimpleNamespace(sleep=sleep))
+	bu = network_tracker
+	bu._lock = threading.Lock()
+	bu._track_network = lambda: 'tab'
+	bu._pump = lambda: None
+	bu.last_net['tab'] = clock - network_age
+	bu._probe = lambda: {'idle': dom_age + clock - 1000, 'ready': 'complete', 'title': 'New' if clock >= 1007 else 'Old'}
+	result = bu.settle(cap_ms=cap, since=900)
+	assert (result['why'], result['ms']) == (why, elapsed)
+	if why == 'quiet':
+		assert result['probe']['title'] == 'New'
+
+
 @pytest.mark.parametrize('completion', ['Network.loadingFinished', 'Network.loadingFailed'])
 def test_worker_requests_do_not_hold_settle_open(network_tracker, completion):
 	bu = network_tracker
