@@ -28,6 +28,10 @@ PAGES = {
 <div style="opacity:0">Secret success</div>
 <a href="/next">Next page</a>""",
 	'/next': '<title>Next</title><p>Second page</p>',
+	'/menu': """<title>Menu</title><style>nav:not(:hover) #sub {display:none}</style>
+<nav onmousedown="document.title += ' down'" onclick="document.title += ' click'">
+<button onmouseenter="if (event.isTrusted && !document.hidden) document.getElementById('sub').hidden = false">Configuration</button>
+<button id=sub hidden onclick="this.textContent = 'Opened'">Integrations</button></nav>""",
 	'/locked': """<title>Locked</title><select id=a disabled><option>A<option>B</select>
 <fieldset disabled><input id=b type=date></fieldset><div inert><select id=c><option>A<option>B</select></div>
 <select id=d style="display:none"><option>A<option>B</select><span aria-disabled=true><input id=e type=time></span>""",
@@ -303,6 +307,18 @@ async def test_click_and_type_by_id(repl, site):
 	assert f'[state] Next | {site}/next?q=Bern' in out and 'Second page' in out
 
 
+async def test_hover_reveals_submenu_without_pressing(repl, site):
+	out, err = await cell(repl, f"new_tab('{site}/menu'); bu.state()" + IDOF)
+	assert err is None and 'Integrations' not in out, (out, err)
+	out, err = await cell(
+		repl, "hidden = js('document.hidden'); bu.hover(idof('Configuration')); assert js('document.hidden') == hidden"
+	)
+	assert err is None and '[ok] hover' in out, (out, err)
+	assert '[state] Menu |' in out and 'button "Integrations"' in out, out
+	out, err = await cell(repl, "bu.click(idof('Integrations'))")
+	assert err is None and '[state] Menu down click |' in out and 'button "Opened"' in out, (out, err)
+
+
 async def test_type_select_date_and_clear(repl, site):
 	await cell(repl, f"new_tab('{site}/form'); s = bu.state()" + IDOF)
 	out, err = await cell(
@@ -357,6 +373,8 @@ async def test_aria_disabled_field_is_typable_and_empty_state_says_why(repl, sit
 
 async def test_no_change_and_failures(repl, site):
 	await cell(repl, f"new_tab('{site}/act'); s = bu.state()" + IDOF)
+	out, err = await cell(repl, "bu.hover(idof('Under'))")
+	assert re.search(r'hover \[\d+\] button "Under" failed: Target covered by \[\d+\] dialog "Cookie banner"', err), err
 	out, err = await cell(repl, "bu.click(idof('Under'))")
 	assert re.search(
 		r'RuntimeError: click \[\d+\] button "Under" failed: Target covered by \[\d+\] dialog '

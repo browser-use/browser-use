@@ -1,4 +1,4 @@
-"""Ultrafast mode: Browser Use Pi's src/ax.ts in Python (bu.state(), bu.click(id), bu.type(id, text)).
+"""Ultrafast mode: Browser Use Pi's src/ax.ts in Python (bu.state(), bu.click(id), bu.type(id, text)) plus bu.hover(id).
 
 Same names, defaults, waits and printed text as Pi. Differences forced by Python + browser-harness:
 synchronous helpers (no await), keyword options (enter=True, max=30000), and CDP events read from the
@@ -118,6 +118,7 @@ Ultrafast: the global `bu` in the python REPL. Each model call costs ~1 s, so ch
 - Look: goto_url(url); bu.state() prints the page in order and returns that text: [id] role "name" = value plus states, ## headings and visible text; * marks ids new since the last look. After a python call whose bu actions reached the page, the state is printed automatically.
   Ids are Chrome backendNodeIds: they work in bu.* and in every CDP DOM command.
 - Act: bu.click(1400); bu.type(812, 'Zurich'); bu.type(830, 'Oct 14', enter=True). type replaces the field's text. bu.type(id, 'Canada') also picks a native select option; never click a select.
+  Use bu.hover(id) to reveal a submenu or tooltip without clicking.
   Each action prints one line: navigated to <url> / page changed / no change. Autocomplete: type, look, then click the suggestion.
 - Raw: upload to a file line with cdp('DOM.setFileInputFiles', backendNodeId=id, files=[os.path.abspath('cv.txt')]); keys cdp('Input.dispatchKeyEvent', type='keyDown', key='Escape', code='Escape', windowsVirtualKeyCode=27) then the same with type='keyUp'; drag with Input.dispatchMouseEvent mousePressed, mouseMoved, mouseReleased.
 - Use raw CDP if a helper malfunctions. Never retry a covered or disabled target raw. Resolve the overlay or unmet requirement first. Read data with js(...), but confirm an outcome with bu.state() (visible text only), not innerText. Never add blind sleeps (time.sleep, wait()): actions and bu.state() wait for the page; for a specific condition use wait_for_element(selector).
@@ -234,7 +235,7 @@ POINT_JS = r"""function(editableCover) {
     px += fr.x + f.clientLeft + parseFloat(cs.paddingLeft);
     py += fr.y + f.clientTop + parseFloat(cs.paddingTop);
   }
-  return {x: px, y: py, covered};
+  return {x: px, y: py, covered, hidden: document.hidden};
 }"""
 
 CENTER_JS = "function(){const e=this.nodeType===1?this:this.parentElement;e.scrollIntoView({block:'center',inline:'center',behavior:'instant'});}"
@@ -849,6 +850,20 @@ class AxHelpers:
 			return ''
 
 		return self._act('click', id, body)
+
+	def hover(self, id: int) -> Printed:
+		def body() -> str:
+			p = self._point(id)
+			if p['hidden']:
+				self.cdp('Emulation.setFocusEmulationEnabled', enabled=True)
+			try:
+				self.cdp('Input.dispatchMouseEvent', type='mouseMoved', x=p['x'], y=p['y'])
+			finally:
+				if p['hidden']:
+					self.cdp('Emulation.setFocusEmulationEnabled', enabled=False)
+			return ''
+
+		return self._act('hover', id, body)
 
 	def type(self, id: int, text: str, enter: bool = False) -> Printed:
 		if not isinstance(text, str):
