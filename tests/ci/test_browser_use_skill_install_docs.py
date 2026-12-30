@@ -479,3 +479,16 @@ def test_skill_has_one_feedback_section_also_when_the_harness_skill_has_its_own(
 	skill = as_browser_use_skill(harness)
 	assert skill.count('\n## Feedback\n') == 1 and 'uvx it' not in skill and 'browser-use feedback --category' in skill
 	assert skill.index('## Feedback') < skill.index('## Gotchas')
+
+
+@pytest.mark.parametrize('style', ['>', '|-'])
+def test_browser_use_skill_replaces_the_whole_multiline_description(style):
+	import yaml
+
+	from browser_use.skills.browser_use import SKILL_DESCRIPTION, as_browser_use_skill
+
+	harness = f'---\nname: browser-harness\ndescription: {style}\n  First line\n  second line\nmetadata:\n  version: 1\n---\n# Browser Harness\n'
+	skill = as_browser_use_skill(harness)
+	metadata = yaml.safe_load(skill.split('---\n', 2)[1])
+	assert metadata['description'] == SKILL_DESCRIPTION
+	assert metadata['metadata'] == {'version': 1}
