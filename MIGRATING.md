@@ -17,7 +17,7 @@ Need 0.x? Pin it: `pip install 'browser-use<1'`.
 |---|---|---|
 | Model (`llm=None`) | required | `bu-4.0` (BU 4.0, high reasoning, $1.80/$9.00 per 1M input/output tokens) on the Browser Use gateway; also `bu-4.0-mini` and `bu-4.0-pro`. `bu-fast` (`gpt-6-luna`, medium reasoning, $0.12/$0.60) and `bu-ultrafast` (the same model at low reasoning on the priority tier) still work |
 | Browser (`Browser()`) | local Chromium | Browser Use Cloud browser (`Browser('chromium')` / `local=True` for a local one) |
-| Key | per provider | one Browser Use key: `browser-use login` (stored in `~/.config/browser-harness/auth.json`, shared with the CLI, the MCP server and browser-harness) or `BROWSER_USE_API_KEY` (wins when set). A `.env` in the working directory is read on import, as in 0.x |
+| Key | per provider | one Browser Use key: `browser-use login` (stored in `~/.config/browser-harness/auth.json`, shared with the CLI, the MCP server and browser-harness) or `BROWSER_USE_API_KEY` (wins when set). A `.env` in the working directory is read on import, as in 0.x. With no key, a run at an interactive terminal (not CI, a notebook or piped input) signs in once and goes on: on a desktop it opens the login, over SSH or on Linux without a desktop it prints a link and a code (not in a container unless `BROWSER_USE_AUTO_LOGIN=true`). Ctrl-C raises `MissingAPIKeyError` as before; `BROWSER_USE_AUTO_LOGIN=false` turns it off |
 | Python | >= 3.11 | >= 3.11 |
 | Tasks with localhost / private IPs | worked | a cloud browser cannot reach them: one warning, use `Browser('chromium')` |
 | Cloud proxy | the API's default, `us` | `us` (`cloud_proxy_country_code=None` turns it off) |
@@ -44,7 +44,7 @@ it is not a 1.0 option (`Agent(max_steps=...)` points to `agent.run(max_steps=..
 | `use_judge`, `ground_truth` | kept as `judge` and `judge_context` (below) |
 | everything else 0.x took | removed: [Removed in 1.0](#removed-in-10) |
 | new: `judge`, `judge_context` | `judge=True` (the default): after each run that took a step, one request to the agent's own model, at low effort, judges the trace (120k characters of text, secrets redacted) against the task; with vision on (`use_vision=False` sends text only) it also sends the last 4 distinct images of the run, the final page included, as they are (not redacted). A model that rejects images is asked once more with the text alone. `result.judgement` holds `success`, `failure_reason`, `description`, `prompt_injection_detected`, `bot_block_or_captcha_detected` and `gotchas` (short, general lessons about the sites for the next agent, also on a success: what the agent had to retry or work around); its tokens and cost are added to `result.usage` and `result.cost_usd`. A judge that fails logs a warning and leaves `result.judgement` `None`. `judge_context` is your criteria or expected answer, which the judge puts first. With usage stats on, `agent_event` carries the judgement, each text scrubbed as error messages are. `judge=False` sends no judge request |
-| new: `reasoning`, `mode`, `workspace`, `web_search`, `max_context_chars`, `highlight_actions` | `reasoning='medium'` (OpenAI reasoning models, the gateway, Anthropic, Google; on the gateway a bu-* alias's own effort, a listed OpenAI model 'medium'; OpenAI-compatible chat backends ignore it with a warning: use `ChatOpenAI(..., reasoning_effort=...)`); `mode='ultrafast'` (the default on `bu-fast` and `bu-ultrafast`; `mode='default'` opts out); `workspace` holds the agent's files (default: a new temp dir `browser-use-*`, kept after the run: it holds page text, screenshots and cell output, so delete it when done, or pass your own `workspace=`); `web_search=True` gives the agent `search()` (Browser Use web search on the gateway host, `POST /api/v4/search`, with the gateway model's key or the Browser Use key; billed per search; each charge the response reports (`browser_use.charge_usd`) is added to `result.cost_usd`, a response without one adds nothing, and an unknown model cost stays `None`) off by default; `True` raises without a Browser Use key or with `allowed_domains`. Off, the system prompt is unchanged; `max_context_chars`: past 75% of this many characters of conversation the agent compacts its history into a summary checkpoint (default 4 per token of the model's context window, as Browser Use Pi, or 240k when pydantic-ai does not know the window; unused where the provider compacts server-side: OpenAI Responses, the gateway); `highlight_actions=False` turns off the orange corner brackets around what the agent clicks or types into (on by default) |
+| new: `reasoning`, `mode`, `workspace`, `web_search`, `max_context_chars`, `highlight_actions` | `reasoning='medium'` (OpenAI reasoning models, the gateway, Anthropic, Google; on the gateway a bu-* alias's own effort, a listed OpenAI model 'medium'; OpenAI-compatible chat backends ignore it with a warning: use `ChatOpenAI(..., reasoning_effort=...)`); `mode='ultrafast'` (the default on `bu-fast` and `bu-ultrafast`; `mode='default'` opts out); `workspace` holds the agent's files (default: a new temp dir `browser-use-*`, kept after the run: it holds page text, screenshots and cell output, so delete it when done, or pass your own `workspace=`); `web_search=True` gives the agent `search()` (Browser Use web search on the gateway host, `POST /api/v4/search`, with the gateway model's key or the Browser Use key; billed per search; each charge the response reports (`browser_use.charge_usd`) is added to `result.cost_usd`, a response without one adds nothing, and an unknown model cost stays `None`) off by default; `True` raises without a Browser Use key or with `allowed_domains`. Off, the system prompt is unchanged; `max_context_chars`: past 75% of this many characters of conversation the agent compacts its history into a summary checkpoint (default 4 per token of the model's context window, as Browser Use Pi, or 240k when pydantic-ai does not know the window; unused where the provider compacts server-side: OpenAI Responses, the gateway); `highlight_actions=False` turns off the orange box around what the agent clicks or types into (on by default; Chrome's DevTools overlay, nothing is written into the page) |
 
 ## Agent methods
 
@@ -102,7 +102,7 @@ Every other 0.x `BrowserProfile` / `BrowserSession` option raises `TypeError` na
 | `proxy` (`server`, `bypass`, `username`, `password`) | cloud: `cloud_proxy_country_code`. Local: not yet |
 | `storage_state`, `cookie_whitelist_domains` | cloud: `cloud_profile_id` keeps logins. Local: `Browser('chrome')` / `Browser('chrome', profile=...)` have yours; `Browser('chromium', user_data_dir=...)` keeps its own |
 | recording: `record_video_dir`, `record_video_size`, `record_video_framerate`, `record_har_path`, `record_har_content`, `record_har_mode`, `record_har_omit_content`, `record_har_url_filter`, `traces_dir` | removed. `result.messages` is the transcript; `live_view=True` shows a cloud browser live |
-| `highlight_elements`, `interaction_highlight_color`, `interaction_highlight_duration` | removed: actions are highlighted by default (orange corner brackets for 1 s, never in the agent's screenshots); `Agent(highlight_actions=False)` turns it off |
+| `highlight_elements`, `interaction_highlight_color`, `interaction_highlight_duration` | removed: actions are highlighted by default (an orange DevTools-overlay box for 1 s, never in the page's DOM nor in the agent's screenshots); `Agent(highlight_actions=False)` turns it off |
 | 0.x engine tuning: `dom_highlight_elements`, `filter_highlight_ids`, `paint_order_filtering`, `cross_origin_iframes`, `max_iframes`, `max_iframe_depth`, `minimum_wait_page_load_time`, `wait_for_network_idle_page_load_time`, `wait_between_actions`, `deterministic_rendering`, `demo_mode`; 0.1/0.6 `maximum_wait_page_load_time`, `viewport_expansion`, `include_dynamic_attributes`, `cached_state`, `default_timeout`, `default_navigation_timeout`, `slow_mo`, `strict_selectors` | removed: they tuned the 0.x DOM engine. Delete them |
 | 0.6 `handle_sigint`, `handle_sigterm`, `handle_sighup`; `stealth`; `cookies_file`; `context` | removed: a browser 1.0 started is stopped when the process exits; cloud browsers run with stealth settings (`Browser()`); `cookies_file` as `storage_state`; `context`: pass options to `Browser(...)` |
 | `allowed_domains`, `prohibited_domains`, `block_ip_addresses` | kept, in every mode, with the 0.x patterns: see [Domain restrictions](#domain-restrictions) |
@@ -187,9 +187,10 @@ raises while it is set.
 |---|---|
 | `'example.com'` | example.com and www.example.com (www only for a one-dot domain), http and https, any port. In `prohibited_domains` also every subdomain (new: 0.x let `en.example.com` through) |
 | `'mail.example.com'` | exactly that host |
+| `'example.com/docs'` | path prefix on a host without a scheme. A trailing slash alone matches every path. Use `*` for a path glob |
 | `'*.example.com'` | example.com and every subdomain, http and https |
 | `'https://example.com'` | that scheme and host on the default port (in `prohibited_domains`: on every port); a path in the pattern is a path prefix |
-| `'https://*.example.com'`, `'http*://example.com/*'`, `'brave://*'` | globs on scheme, host and path |
+| `'https://*.example.com'`, `'http*://example.com/*'`, `'brave://*'` | globs on scheme, host and path. A partial host glob like `app*.example.com` matches within one label. `https://*.example.com` requires one or more subdomain labels |
 | `'localhost:8080'` | that host and port (new: 0.x never matched a port) |
 
 As in 0.x: `about:blank`, the new tab page, `data:` and `blob:` URLs are always allowed; URLs without a host
@@ -299,18 +300,26 @@ Spans carry prompts and cell output; pass `InstrumentationSettings(include_conte
 
 The `browser-use` CLI (Python piped to browser-harness), `browser-use skill install` and `browser-use --cli-mcp` work
 as before. New: `browser-use login` / `logout` (same as `browser-use auth login` / `logout`), and a `browser_login`
-MCP tool that opens the browser to approve and stores the same key. The old `browser-use --mcp` server (tools like
-`browser_navigate`, `browser_click`) ran the removed engine: `--mcp` now prints a deprecation notice and serves the
-`--cli-mcp` tools (`browser_exec`, `browser_screenshot`). Calls to the old tool names return the removed error with the
-`browser_exec` alternative; switch those clients to `--cli-mcp`. Locally `--mcp` still runs its own Chromium on a temp
-profile, as 0.x did, while `--cli-mcp` drives your own Chrome (or Brave, Arc, Edge) with your logins. Where that cannot
+MCP tool that opens the browser to approve and stores the same key. Over SSH or on Linux without a display,
+`browser-use login` signs in with a device code (the browser that approves cannot reach this machine's loopback
+callback); with `--json` its output then has `verification_uri` and `user_code`, not `auth_url` and `callback` (pass
+`--device-code` to always get that form, `--no-open` to keep the link form). The old `browser-use --mcp` server (tools like
+`browser_navigate`, `browser_click`) ran the removed engine: `--mcp` now serves the exec tools (`browser_exec`,
+`browser_screenshot`, `browser_login`, `browser_feedback`) and is the same server as `--cli-mcp`, which stays as an alias.
+Calls to the old tool names return the removed error with the `browser_exec` alternative. On a machine with a 0.x setup
+(its `config.json`, or `BROWSER_USE_ALLOWED_DOMAINS` / `BROWSER_USE_PROXY_*`) `--mcp` prints a notice and still runs
+its own Chromium on a temp profile, as 0.x did, with that config's domain limits; without one, and always with
+`--cli-mcp`, it drives your own Chrome (or Brave, Arc, Edge) with your logins. Where that cannot
 work (Linux with no display, or no Chromium-family browser installed) `--cli-mcp` 1.0.1 also runs its own Chromium for
 the rest of that server process. Both install Playwright's Chromium in the first `browser_exec` call when none is there
 and the machine has no display (as root on Linux also its system libraries, with `apt-get install libatomic1`). The first
 `browser_exec` result that attaches a local browser names it in a second text block, after the code's output (a
 cloud browser's `start_remote_daemon()` result names it itself). `http_get()` in the CLI and
 `--cli-mcp` is plain HTTP from this machine, as in the Agent: it no longer goes through the fetch-use proxy when
-`BROWSER_USE_API_KEY` is set (URLs and headers stay local; localhost and intranet URLs work). `--mcp` (and `python -m browser_use.mcp`)
+`BROWSER_USE_API_KEY` is set (URLs and headers stay local; localhost and intranet URLs work). On a cloud browser,
+`solve_captcha()` waits for its captcha solver, and CLI output and `browser_exec` results end with
+`[Captcha solver ...]` lines (in `browser_exec`: their own text block) while a solve runs and once when one finishes;
+this needs browser-harness 0.1.14. `--mcp` on a 0.x setup (and `python -m browser_use.mcp`)
 keeps the `allowed_domains` / `prohibited_domains` of the default `browser_profile` in the 0.x `config.json` and
 `BROWSER_USE_ALLOWED_DOMAINS` (with either set, `start_remote_daemon()` is off: a cloud browser would open any site); a configured proxy (`proxy`, `BROWSER_USE_PROXY_*`) exits 2 instead of being dropped. `browser-use init` templates were removed.
 
@@ -367,7 +376,8 @@ longer word or number; `Agent` warns about such values):
   (without ports, query strings or path tokens such as a reset or invite link's), error messages (only the class of an
   error the model's own code raised: its message quotes the page) and the final result, also with emails, API keys, bearer
   tokens, `password=...` values and runs of 6+ digits (phone, card, account numbers, one-time codes) replaced. Never
-  the task text, typed text, code or secrets. `ANONYMIZED_TELEMETRY=false` turns it off
+  the task text, typed text, code or secrets. Provider-masked key fragments (`sk-...***...eeb`, `Incorrect API key
+  provided: ...`) are replaced too. `ANONYMIZED_TELEMETRY=false` turns it off
 - `result.messages`: the model's text, thinking and tool-call arguments, and the retry messages that quote them back (a follow-up task continues the unredacted
   transcript, since providers reject edited signed thinking; screenshots in it stay unredacted)
 

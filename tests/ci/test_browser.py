@@ -305,6 +305,27 @@ def test_preflight_fails_only_on_a_bad_key_or_model_and_only_asks_google_itself(
 	assert 'openai rejected the API key (401)' in error and 'sk-quoted-XYZ' not in error, error
 
 
+def test_chat_google_sets_browser_use_user_agent(monkeypatch):
+	from browser_use import ChatGoogle
+	from browser_use.llm import provider_preflight
+
+	model = ChatGoogle('gemini-2.5-flash', api_key='test-key').pydantic_model()
+	extra_headers = (model.settings or {}).get('extra_headers', {})
+	assert 'user-agent' in extra_headers
+	assert 'browser-use/' in extra_headers['user-agent']
+	assert 'pydantic-ai/' in extra_headers['user-agent']
+
+	captured: list[dict[str, str]] = []
+
+	def urlopen(request, timeout=None):
+		captured.append({k.lower(): v for k, v in request.header_items()})
+		raise OSError('stop')
+
+	monkeypatch.setattr('browser_use.llm.urlopen_keyed', urlopen)
+	assert provider_preflight(model) is None
+	assert captured and captured[0]['user-agent'].startswith('browser-use/')
+
+
 def test_google_preflight_asks_the_api_version_the_model_runs_on(monkeypatch):
 	"""rr-legacy 1: the 0.x quickstart's ChatGoogle('gemini-flash-latest') passed the preflight (it asked v1beta, where
 	the model exists), a cloud browser started and was billed, then the first request 404'd on v1, where the client
@@ -1586,3 +1607,10 @@ async def test_a_cdp_url_nothing_answers_on_names_the_cdp_url(url, tmp_path):
 	assert result.status == 'error', result
 	assert 'cdp_url' in (result.error or '') and f'127.0.0.1:{port}' in result.error, result.error
 	assert 'start_remote_daemon' not in result.error and 's3cret' not in result.error, result.error
+
+
+def test_json_page_copies_skip_taken_numbers_and_keep_numbering_per_name():
+	records = [{'json_page': 'https://example.org/page'}]
+	for name in ('a.csv', 'a (2).csv', 'a.csv', 'a.csv', 'a (2).csv', 'a.csv'):
+		records.append({'name': name, 'url': 'https://example.org/page' if len(records) >= 4 else 'https://example.org/file'})
+	assert browser_mod.json_page_copies(records) == {'a (3).csv', 'a (2) (1).csv', 'a (4).csv'}
