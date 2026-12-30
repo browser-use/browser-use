@@ -478,7 +478,27 @@ def _http_get(url, headers, timeout, urlopen):
 		return data
 
 
-def _add_image(data: bytes, media_type: str = 'image/png') -> bool:
+def _changed_box(img, since: str | Path) -> tuple[int, int, int, int] | None:
+	from PIL import Image, ImageChops
+
+	full = (0, 0, *img.size)
+	if img.mode != 'RGB' or img.width * img.height > 2 * MAX_IMAGE_SIDE**2:
+		return full
+	try:
+		path = Path(since)
+		if path.parent != STATE / 'screenshots' or not re.fullmatch(r'[0-9]{4,}\.jpg', path.name):
+			return full
+		if path.is_symlink() or not path.is_file():
+			return full
+		with Image.open(path, formats=['JPEG']) as previous:
+			if previous.size != img.size or previous.mode != img.mode:
+				return full
+			return ImageChops.difference(previous, img).getbbox()
+	except (OSError, TypeError, ValueError, Image.DecompressionBombError):
+		return full
+
+
+def _add_image(data: bytes, media_type: str = 'image/png', *, since: str | Path | None = None) -> bool:
 	if len(images) >= MAX_IMAGES_PER_CELL:
 		print(f'[image dropped: {MAX_IMAGES_PER_CELL} per call max]')
 		return False
@@ -492,6 +512,14 @@ def _add_image(data: bytes, media_type: str = 'image/png') -> bool:
 		return False
 	# the decoded format, not the file name; MPO is a camera JPEG with an extra frame
 	media_type = 'image/jpeg' if img.format == 'MPO' else img.get_format_mimetype() or media_type
+	if since is not None:
+		box = _changed_box(img, since)
+		if box is None:
+			print(f'[screenshot unchanged, full={img.width}x{img.height}]')
+			return False
+		if box != (0, 0, *img.size):
+			print(f'[screenshot crop origin={box[:2]}, size={box[2] - box[0]}x{box[3] - box[1]}, full={img.width}x{img.height}]')
+			img = img.crop(box)
 	if img.format not in ('PNG', 'JPEG', 'MPO', 'WEBP') or img.mode in ('P', 'PA'):
 		# xAI 400s GIF and palette PNGs ("not a valid JPG, PNG, WebP"; grok bub2-008 showed an EPC graph): plain PNG
 		if img.mode not in ('1', 'L', 'LA', 'I', 'I;16', 'RGB', 'RGBA'):
@@ -740,12 +768,12 @@ def _install(ns: dict, secrets: list) -> tuple[ax.AxHelpers | None, Captcha, Cal
 				with contextlib.suppress(OSError), open(tabs_file, 'a') as f:
 					f.write(f'{tab}\n')
 			return result
+		since = params.pop('_since', None)
 		with highlight.hidden() if highlight else contextlib.nullcontext():  # the model never sees a highlight
 			result = capture(raw_cdp, helpers.current_tab, session_id, activate=cloud, frozen=frozen, **params)
-		# Every screenshot the agent takes is shown to the model as a native image.
 		if isinstance(result, dict) and result.get('data'):
 			fmt = params.get('format', 'png')
-			_add_image(base64.b64decode(result['data']), f'image/{"jpeg" if fmt == "jpeg" else fmt}')
+			_add_image(base64.b64decode(result['data']), f'image/{"jpeg" if fmt == "jpeg" else fmt}', since=since)
 		return result
 
 	def plain(method, session_id=None, **params):
@@ -794,13 +822,20 @@ def _install(ns: dict, secrets: list) -> tuple[ax.AxHelpers | None, Captcha, Cal
 
 	shots = STATE / 'screenshots'
 
-	def screenshot(full=False):
-		"""Capture the current tab (JPEG q70, like bu-pi) and show it to the model. Returns the file path."""
+	def screenshot(full=False, *, since: str | Path | None = None):
+		"""Save the full JPEG and return its path. Pass a previous path as since to show just the changed area."""
 		shots.mkdir(parents=True, exist_ok=True)
-		r = cdp('Page.captureScreenshot', format='jpeg', quality=70, captureBeyondViewport=full)
-		path = shots / f'{len(list(shots.iterdir())):04d}.jpg'
-		path.write_bytes(base64.b64decode(r['data']))
-		return str(path)
+		r = cdp('Page.captureScreenshot', format='jpeg', quality=70, captureBeyondViewport=full, _since=since)
+		index = len(list(shots.iterdir()))
+		data = base64.b64decode(r['data'])
+		while True:
+			path = shots / f'{index:04d}.jpg'
+			try:
+				with path.open('xb') as f:
+					f.write(data)
+				return str(path)
+			except FileExistsError:
+				index += 1
 
 	def show_image(path):
 		"""Show an image file (png/jpeg/webp/gif) to the model."""

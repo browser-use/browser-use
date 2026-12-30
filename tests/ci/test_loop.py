@@ -833,6 +833,42 @@ async def test_screenshot_is_jpeg(daemon, tmp_path):
 	assert any(getattr(c, 'media_type', '') == 'image/jpeg' for c in out)
 
 
+async def test_screenshot_since_sends_only_the_changed_area(daemon, tmp_path):
+	import base64
+	import io
+
+	from PIL import Image, ImageChops
+
+	repl = Repl(tmp_path, daemon)
+	try:
+		page = 'data:text/html,<div style="position:absolute;left:64px;top:48px;width:32px;height:32px"></div>'
+		first = await repl.call('exec', f'new_tab({page!r}); wait_for_load(); a = screenshot(); a', 30)
+		code = """js("document.querySelector('div').style.background='black'"); b = screenshot(since=a); b"""
+		changed = await repl.call('exec', code, 30)
+		archived = Path(first['output'].strip().splitlines()[-1]).rename(tmp_path / 'archived.jpg')
+		same = await repl.call('exec', 'c = screenshot(since=b); c', 30)
+		other = Path(first['output'].strip().splitlines()[-1]).with_name('9999.jpg')
+		Image.new('RGB', (5, 5)).save(other)
+		fallback = await repl.call('exec', f'd = screenshot(since={str(other)!r})', 30)
+	finally:
+		await repl.close()
+	for r in (first, changed, same, fallback):
+		assert r['error'] is None, r['error']
+	paths = [Path(r['output'].strip().splitlines()[-1]) for r in (first, changed, same)]
+	assert len(set(paths)) == 3 and paths[1].read_bytes() == paths[2].read_bytes()
+	with Image.open(archived) as before, Image.open(paths[1]) as after:
+		assert before.size == after.size and after.format == 'JPEG'
+		box = ImageChops.difference(before, after).getbbox()
+		assert box and box[0] > 0 and box[1] > 0
+		assert f'origin=({box[0]}, {box[1]})' in changed['output']
+		assert f'full={after.width}x{after.height}' in changed['output']
+		[crop] = changed['images']
+		with Image.open(io.BytesIO(base64.b64decode(crop['data']))) as image:
+			assert image.size == after.crop(box).size and image.tobytes() == after.crop(box).tobytes()
+	assert not same['images'] and 'unchanged' in same['output']
+	assert base64.b64decode(fallback['images'][0]['data']) == paths[2].read_bytes()
+
+
 async def test_screenshot_of_a_hidden_tab_succeeds(daemon, tmp_path):
 	"""new_tab()/switch_tab() never activate a tab, and Linux headless sometimes renders no frames for a hidden one
 	(CI hung 60s on it). screenshot() and raw cdp('Page.captureScreenshot') of a hidden tab both return an image:
