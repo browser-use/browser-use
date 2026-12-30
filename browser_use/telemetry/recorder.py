@@ -25,7 +25,7 @@ DELIVER = frozenset({'finish', 'finish_from_repl'})
 WAITS = frozenset({'wait', 'wait_for_load', 'wait_for_network_idle', 'wait_for_element', 'solve_captcha', 'bu.settle'})
 INTERACT = frozenset(
 	{'click_at_xy', 'type_text', 'fill_input', 'press_key', 'dispatch_key', 'scroll', 'upload_file', 'type_secret'}
-	| {'bu.click', 'bu.type'}
+	| {'bu.click', 'bu.hover', 'bu.type'}
 )
 FILES = frozenset({'downloads', 'checkpoint', 'show_image'})
 RESTARTS = frozenset({'CellTimeout', 'WorkerExited'})
