@@ -185,6 +185,28 @@ def test_old_mcp_config_domain_limits_carry_over_and_a_proxy_refuses_to_start(tm
 	assert 'browser-use --mcp with a proxy' in capsys.readouterr().err
 
 
+def test_a_corrupt_0x_config_stops_the_old_mcp_server_instead_of_going_unrestricted(tmp_path, monkeypatch, capsys):
+	"""(issue #6218) config.json kept allowed_domains for an MCP client, but a file that did not parse was read as no
+	config at all: the browser started with no domain limits, the opposite of what the file said."""
+	from browser_use import cli
+
+	runs = []
+	monkeypatch.setattr(cli, '_run_mcp_stdio_server', lambda module, **kwargs: runs.append(kwargs))
+	monkeypatch.delenv('BROWSER_USE_CONFIG_PATH', raising=False)  # a path wins over the dir: it would point elsewhere
+	monkeypatch.setenv('BROWSER_USE_CONFIG_DIR', str(tmp_path))
+	(tmp_path / 'config.json').write_text('{"browser_profile": {"p1": {"allowed_domains": ["example.com"]}', encoding='utf-8')
+	assert cli._run_mcp_server() == 2
+	assert runs == []  # - no browser, no restriction lost
+	err = capsys.readouterr().err
+	assert 'is not valid JSON' in err and 'domain limits' in err
+
+	# a profile entry that is not an object has no allowed_domains to read either: it must refuse, not fall back to {}
+	(tmp_path / 'config.json').write_text('{"browser_profile": {"p1": "work"}}', encoding='utf-8')
+	assert cli._run_mcp_server() == 2
+	assert runs == []
+	assert 'every browser_profile entry must be an object' in capsys.readouterr().err
+
+
 def test_mcp_never_stops_or_drives_a_cloud_browser_another_server_started(fake_cloud, monkeypatch):
 	"""C22: two MCP servers both following the guide's start_remote_daemon("work"): B's start failed with "stop it
 	first", B's stop_remote_daemon("work") ended A's browser, and A then drove B's new one (its cookies)."""
