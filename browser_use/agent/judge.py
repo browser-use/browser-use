@@ -87,20 +87,36 @@ class Judgement(BaseModel):
 		return gotchas[:MAX_GOTCHAS]
 
 
-def _cut(value: Any, limit: int = MAX_PART_CHARS) -> Any:
+def _cut(value: Any, limit: int = MAX_PART_CHARS, *, tool_output: bool = False) -> Any:
 	if isinstance(value, str):
-		return value if len(value) <= limit else f'{value[:limit]}... [{len(value)} chars]'
+		if len(value) <= limit:
+			return value
+		if tool_output:
+			# A long cell can start with a success toast and end with a read-back or an error contradicting it.
+			marker = f'\n[... {len(value)} chars total ...]\n'
+			tail = limit // 5
+			head = limit - tail - len(marker)
+			if head > 0:
+				return value[:head] + marker + value[-tail:]
+		return f'{value[:limit]}... [{len(value)} chars]'
 	if isinstance(value, list):
-		return [_cut(v, limit) for v in value]
+		return [_cut(v, limit, tool_output=tool_output) for v in value]
 	if isinstance(value, dict):
-		return {k: _cut(v, limit) for k, v in value.items()}
+		return {k: _cut(v, limit, tool_output=tool_output) for k, v in value.items()}
 	return value
 
 
 def trace(messages: list[ModelMessage]) -> str:
 	"""The transcript as text (images and reasoning left out), each part cut to MAX_PART_CHARS and the whole to
 	MAX_TRACE_CHARS: the start (the task) and the end (the delivery) are kept."""
-	text = '\n'.join(json.dumps(m, ensure_ascii=False) for m in _cut(_plain(messages)))
+	plain = _plain(messages)
+	for message in plain:
+		for part in message['parts']:
+			# Only the message part defines the role. Arguments can themselves contain a 'part_kind' field.
+			is_result = part['part_kind'] == 'tool-return'
+			for key, value in part.items():
+				part[key] = _cut(value, tool_output=is_result and key == 'content')
+	text = '\n'.join(json.dumps(m, ensure_ascii=False) for m in plain)
 	if len(text) <= MAX_TRACE_CHARS:
 		return text
 	head = MAX_TRACE_CHARS // 5

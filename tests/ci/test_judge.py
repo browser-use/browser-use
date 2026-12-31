@@ -94,6 +94,37 @@ async def test_the_judge_request_is_bounded(fake_browser, tmp_path):
 	assert len(str(seen[1][-1].parts[-1].content)) < MAX_TRACE_CHARS + 2 * MAX_TASK_CHARS + 2 * MAX_PART_CHARS + 1000
 
 
+def test_trace_preserves_the_tail_of_nested_tool_results_but_not_arguments():
+	from pydantic_ai.messages import ModelRequest, ModelResponse, ToolCallPart, ToolReturnPart
+
+	from browser_use.agent.judge import MAX_PART_CHARS, trace
+
+	text = 'Saved' + 'x' * MAX_PART_CHARS + 'Reloaded: Before'
+	payload = {'rows': [{'text': text}]}
+	call = ToolCallPart('save', payload)
+	response = ToolReturnPart('save', payload, tool_call_id=call.tool_call_id)
+	lines = trace([ModelResponse(parts=[call]), ModelRequest(parts=[response])]).splitlines()
+	args, result = (json.loads(line)['parts'][0] for line in lines)
+	assert 'Reloaded:' not in args['args']['rows'][0]['text']
+	output = result['content']['rows'][0]['text']
+	assert output.startswith('Saved') and output.endswith('Reloaded: Before')
+	assert len(output) <= MAX_PART_CHARS
+
+
+@pytest.mark.parametrize('nested', [False, True])
+def test_tool_arguments_that_look_like_return_parts_keep_the_argument_cut(nested):
+	from pydantic_ai.messages import ModelResponse, ToolCallPart
+
+	from browser_use.agent.judge import MAX_PART_CHARS, trace
+
+	text = 'x' * MAX_PART_CHARS + 'end of argument'
+	record = {'part_kind': 'tool-return', 'content': text}
+	args = {'rows': [record]} if nested else record
+	message = ModelResponse(parts=[ToolCallPart('save', args)])
+	cut = json.loads(trace([message]))['parts'][0]['args']
+	assert (cut['rows'][0] if nested else cut)['content'] == f'{text[:MAX_PART_CHARS]}... [{len(text)} chars]'
+
+
 async def test_a_responses_model_is_judged_streamed_at_low_effort(monkeypatch):
 	"""A gateway bu-* alias has no effort in the loop's settings (its own applies): the judge asks for low."""
 	from types import SimpleNamespace
@@ -364,3 +395,74 @@ def test_a_hidden_tab_is_not_captured(monkeypatch):
 	monkeypatch.setattr(browser_module, '_daemon_request', daemon)
 	assert Browser(local=True)._screenshot(10) is None
 	assert asked == ['Runtime.evaluate']  # never activated, never captured
+
+
+@pytest.mark.parametrize('persist', [False, True], ids=['silent-no-op', 'saved'])
+async def test_separate_judge_sees_the_reload_after_a_long_save_result(chrome, tmp_path, persist):
+	"""#6031 case 4. The POST and the toast agree either way. Only the final read-back distinguishes the two."""
+	import threading
+	from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+	from browser_use.agent.judge import MAX_PART_CHARS
+
+	stored, posts = 'Before', []
+
+	class Profile(BaseHTTPRequestHandler):
+		def do_GET(self):
+			self.send_response(200)
+			self.send_header('Content-Type', 'text/html')
+			self.send_header('Cache-Control', 'no-store')
+			self.end_headers()
+			self.wfile.write(
+				f"""<input value="{stored}"><output></output>
+				<script>async function save() {{
+					const r = await fetch('/save', {{method:'POST', body:document.querySelector('input').value}});
+					if ((await r.json()).ok) return document.querySelector('output').textContent = 'Saved';
+				}}</script>""".encode()
+			)
+
+		def do_POST(self):
+			nonlocal stored
+			posts.append(self.rfile.read(int(self.headers['Content-Length'])).decode())
+			if persist:
+				stored = posts[-1]
+			self.send_response(200)
+			self.end_headers()
+			self.wfile.write(b'{"ok":true}')
+
+	with ThreadingHTTPServer(('127.0.0.1', 0), Profile) as server:
+		threading.Thread(target=server.serve_forever, daemon=True).start()
+		url = f'http://127.0.0.1:{server.server_port}/profile'
+		code = f"""
+new_tab({url!r})
+wait_for_load()
+print(js("document.querySelector('input').value = 'After'; save()"))
+print('x' * {MAX_PART_CHARS})
+goto_url({url!r})
+wait_for_load()
+print('Reloaded:', js("document.querySelector('input').value"))
+"""
+		# An invalid cached verdict forces the separate judge. Inspect its evidence, independent of its verdict.
+		model, seen = script(('python', {'code': code}), FINISH, 'invalid', 'invalid')
+		try:
+			result = await Agent(
+				'Save the name After', model, browser=Browser(cdp_url=chrome['http']), workspace=tmp_path, use_vision=False
+			).run()
+		finally:
+			server.shutdown()
+
+	assert posts == ['After'] and stored == ('After' if persist else 'Before')
+	assert result.is_successful() is True  # the scripted agent always claims success
+	assert len(seen) == 4
+	question = seen[-1][-1].parts[-1].content
+	assert '<agent_trace>' in question and 'Saved' in question
+	assert f'Reloaded: {stored}' in question
+	# The cut must fit the existing part budget, including its omission marker.
+	trace = question.split('<agent_trace>\n', 1)[1].split('\n</agent_trace>', 1)[0]
+	output = next(
+		p['content'][0]
+		for line in trace.splitlines()
+		for p in json.loads(line)['parts']
+		if p.get('tool_name') == 'python' and p['part_kind'] == 'tool-return'
+	)
+	assert len(output) <= MAX_PART_CHARS
