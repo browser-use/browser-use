@@ -953,6 +953,20 @@ async def test_images_providers_take_are_sent_as_is_and_conversions_fit_the_limi
 	assert logo.convert('L').crop((0, 0, 60, 30)).getextrema()[0] < 100  # the black text stays
 
 
+def test_oversized_screenshots_do_not_take_a_reference_slot(monkeypatch):
+	import io
+
+	from PIL import Image
+
+	from browser_use.repl import worker
+
+	monkeypatch.setattr(worker, 'MAX_IMAGE_SIDE', 64)
+	for height in (128, 129):
+		out = io.BytesIO()
+		Image.new('RGB', (64, height), 'white').save(out, 'JPEG')
+		assert bool(worker._reference_digest(out.getvalue())) == (height == 128)
+
+
 def test_distant_screenshot_changes_fit_together_or_fall_back(monkeypatch):
 	import io
 

@@ -481,6 +481,22 @@ def _http_get(url, headers, timeout, urlopen):
 		return data
 
 
+def _comparable(img) -> bool:
+	return img.mode == 'RGB' and img.width * img.height <= 2 * MAX_IMAGE_SIDE**2
+
+
+def _reference_digest(data: bytes) -> bytes | None:
+	"""Only retain usable baselines. A tall JPEG can be tiny on disk but too large to compare."""
+	from PIL import Image
+
+	if len(data) <= MAX_IMAGE_BYTES:
+		with contextlib.suppress(OSError, ValueError, Image.DecompressionBombError):
+			with Image.open(io.BytesIO(data), formats=['JPEG']) as img:  # header only
+				if _comparable(img):
+					return hashlib.sha256(data).digest()
+	return None
+
+
 def _read_screenshot(path: Path, digest: bytes) -> bytes | None:
 	"""A saved path may since have been moved or overwritten by the cell."""
 	with contextlib.suppress(OSError):
@@ -525,7 +541,7 @@ def _screenshot_crops(img, previous: bytes, limit: int) -> list[tuple[tuple[int,
 	"""None keeps the original JPEG. An empty list means all decoded pixels match."""
 	from PIL import Image, ImageChops
 
-	if img.mode != 'RGB' or img.width * img.height > 2 * MAX_IMAGE_SIDE**2:
+	if not _comparable(img):
 		return None
 	try:
 		with Image.open(io.BytesIO(previous), formats=['JPEG']) as reference:
@@ -913,10 +929,10 @@ def _install(ns: dict, secrets: list) -> tuple[ax.AxHelpers | None, Captcha, Cal
 			try:
 				with path.open('xb') as f:
 					f.write(data)
-				if available and context and len(data) <= MAX_IMAGE_BYTES:
+				if available and context and (digest := _reference_digest(data)):
 					if len(references) >= MAX_SCREENSHOT_REFERENCES:
 						del references[next(iter(references))]
-					references[str(path)] = (key, hashlib.sha256(data).digest())
+					references[str(path)] = (key, digest)
 				return str(path)
 			except FileExistsError:
 				continue
