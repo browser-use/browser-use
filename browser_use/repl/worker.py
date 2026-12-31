@@ -44,7 +44,7 @@ from browser_use.domains import DomainRules
 from browser_use.exceptions import BrowserConnectionLost
 from browser_use.remote_upload import set_files, uploader
 from browser_use.repl.captcha import Captcha, EventPump
-from browser_use.repl.capture import CDP_TIMEOUT_S, SCREENSHOT_TIMEOUT_S, capture
+from browser_use.repl.capture import CDP_TIMEOUT_S, SCREENSHOT_TIMEOUT_S, capture, visibility
 from browser_use.repl.highlight import Highlighter
 from browser_use.repl.network_idle import wait_for_network_idle
 from browser_use.repl.page_info import install as install_page_info
@@ -61,6 +61,8 @@ from browser_use.telemetry.stats import MAX_TYPED, MAX_URLS, error_class, host, 
 from browser_use.utils import TLSHandler, install_tls_opener, name_download
 
 MAX_IMAGES_PER_CELL = 4
+MAX_IMAGE_BYTES = 5_000_000
+MAX_SCREENSHOT_REFERENCES = 16
 MAX_IMAGE_SIDE = 2048  # full-page captures exceeded OpenAI's 30k-patch limit (bub2-002)
 DIALOG_PROBE_S = 2.0  # while the daemon saw a JS dialog open: how long a page call may take before it is blamed
 DIALOG_POLL_S = 0.25  # while a navigation runs: how often to ask whether a beforeunload prompt holds it
@@ -113,6 +115,7 @@ def totp(seed: str, now: float | None = None) -> str:
 
 STATE = Path(os.environ.get('BU_STATE_DIR', '.browser-use'))
 images: list[dict] = []
+screenshot_notes: list[str] = []
 NAVIGATING = ('Page.navigate', 'Target.createTarget')
 STAT_EVENTS = {'BrowserUse.captchaSolverStarted': 'captcha_started'}
 NET_ERROR = re.compile(r'net::(ERR_[A-Z0-9_]{1,40})')  # Page.navigate's errorText: Chrome's net error names
@@ -478,7 +481,91 @@ def _http_get(url, headers, timeout, urlopen):
 		return data
 
 
-def _add_image(data: bytes, media_type: str = 'image/png') -> bool:
+def _comparable(img) -> bool:
+	return img.mode == 'RGB' and img.width * img.height <= 2 * MAX_IMAGE_SIDE**2
+
+
+def _reference_digest(data: bytes) -> bytes | None:
+	"""Only retain usable baselines. A tall JPEG can be tiny on disk but too large to compare."""
+	from PIL import Image
+
+	if len(data) <= MAX_IMAGE_BYTES:
+		with contextlib.suppress(OSError, ValueError, Image.DecompressionBombError):
+			with Image.open(io.BytesIO(data), formats=['JPEG']) as img:  # header only
+				if _comparable(img):
+					return hashlib.sha256(data).digest()
+	return None
+
+
+def _read_screenshot(path: Path, digest: bytes) -> bytes | None:
+	"""A saved path may since have been moved or overwritten by the cell."""
+	with contextlib.suppress(OSError):
+		if path.is_file() and not path.is_symlink():
+			with path.open('rb') as f:
+				data = f.read(MAX_IMAGE_BYTES + 1)
+			if hashlib.sha256(data).digest() == digest:
+				return data
+	return None
+
+
+def _changed_boxes(diff) -> list[tuple[int, int, int, int]]:
+	box = diff.getbbox()
+	if box is None:
+		return []
+	if len(images) + 2 > MAX_IMAGES_PER_CELL or max(box[2] - box[0], box[3] - box[1]) <= 64:
+		return [box]
+
+	# Split only across a completely unchanged strip covering at least half of one axis.
+	gaps = (
+		(m.end() - m.start(), axis, box[axis] + m.end())
+		for axis, occupied in enumerate(diff.getprojection())
+		for m in re.finditer(rb'\x00{64,}', bytes(occupied[box[axis] : box[axis + 2]]))
+		if 2 * (m.end() - m.start()) >= box[axis + 2] - box[axis]
+	)
+	gap = max(gaps, default=None)
+	if gap is None:
+		return [box]
+	width, axis, cut = gap
+	first, second = list(box), list(box)
+	first[axis + 2] = cut - width
+	second[axis] = cut
+	boxes = []
+	for region in (first, second):
+		x, y = region[:2]
+		left, top, right, bottom = diff.crop(tuple(region)).getbbox()
+		boxes.append((x + left, y + top, x + right, y + bottom))
+	return boxes
+
+
+def _screenshot_crops(img, previous: bytes, limit: int) -> list[tuple[tuple[int, int, int, int], bytes]] | None:
+	"""None keeps the original JPEG. An empty list means all decoded pixels match."""
+	from PIL import Image, ImageChops
+
+	if not _comparable(img):
+		return None
+	try:
+		with Image.open(io.BytesIO(previous), formats=['JPEG']) as reference:
+			if reference.size != img.size or reference.mode != img.mode:
+				return None
+			boxes = _changed_boxes(ImageChops.difference(reference, img))
+	except (OSError, ValueError, Image.DecompressionBombError):
+		return None
+	if sum((right - x) * (bottom - y) for x, y, right, bottom in boxes) * 2 >= img.width * img.height:
+		return None
+	crops = []
+	for box in boxes:
+		if max(box[2] - box[0], box[3] - box[1]) > MAX_IMAGE_SIDE:
+			return None
+		out = io.BytesIO()
+		img.crop(box).save(out, 'PNG')
+		limit -= out.tell()
+		if limit <= 0:
+			return None
+		crops.append((box, out.getvalue()))
+	return crops
+
+
+def _add_image(data: bytes, media_type: str = 'image/png', *, previous: bytes | None = None) -> bool:
 	if len(images) >= MAX_IMAGES_PER_CELL:
 		print(f'[image dropped: {MAX_IMAGES_PER_CELL} per call max]')
 		return False
@@ -492,6 +579,22 @@ def _add_image(data: bytes, media_type: str = 'image/png') -> bool:
 		return False
 	# the decoded format, not the file name; MPO is a camera JPEG with an extra frame
 	media_type = 'image/jpeg' if img.format == 'MPO' else img.get_format_mimetype() or media_type
+	if previous is not None:
+		crops = [] if data == previous else _screenshot_crops(img, previous, min(len(data), MAX_IMAGE_BYTES))
+		if crops == []:
+			note = f'[screenshot unchanged, full={img.width}x{img.height}]'
+			if len(screenshot_notes) < MAX_IMAGES_PER_CELL:
+				screenshot_notes.append(note)
+			else:
+				print(note)
+			return False
+		if crops:
+			for box, png in crops:
+				screenshot_notes.append(
+					f'[image {len(images) + 1} crop origin={box[:2]}, size={box[2] - box[0]}x{box[3] - box[1]}, full={img.width}x{img.height}]'
+				)
+				images.append({'data': base64.b64encode(png).decode(), 'media_type': 'image/png'})
+			return True
 	if img.format not in ('PNG', 'JPEG', 'MPO', 'WEBP') or img.mode in ('P', 'PA'):
 		# xAI 400s GIF and palette PNGs ("not a valid JPG, PNG, WebP"; grok bub2-008 showed an EPC graph): plain PNG
 		if img.mode not in ('1', 'L', 'LA', 'I', 'I;16', 'RGB', 'RGBA'):
@@ -500,7 +603,7 @@ def _add_image(data: bytes, media_type: str = 'image/png') -> bool:
 			out = io.BytesIO()
 			img.save(out, 'PNG')
 			data, media_type = out.getvalue(), 'image/png'
-	if len(data) > 5_000_000 or max(img.size) > MAX_IMAGE_SIDE:
+	if len(data) > MAX_IMAGE_BYTES or max(img.size) > MAX_IMAGE_SIDE:
 		if img.mode.startswith('I'):  # 16-bit gray: convert() clips it to white
 			img = img.point(lambda v: v / 256).convert('L')
 		# Opaque full-page captures can shrink directly without full-size RGBA and premultiplied copies.
@@ -742,8 +845,7 @@ def _install(ns: dict, secrets: list) -> tuple[ax.AxHelpers | None, Captcha, Cal
 			return result
 		with highlight.hidden() if highlight else contextlib.nullcontext():  # the model never sees a highlight
 			result = capture(raw_cdp, helpers.current_tab, session_id, activate=cloud, frozen=frozen, **params)
-		# Every screenshot the agent takes is shown to the model as a native image.
-		if isinstance(result, dict) and result.get('data'):
+		if '_context' not in params and isinstance(result, dict) and result.get('data'):
 			fmt = params.get('format', 'png')
 			_add_image(base64.b64decode(result['data']), f'image/{"jpeg" if fmt == "jpeg" else fmt}')
 		return result
@@ -793,14 +895,47 @@ def _install(ns: dict, secrets: list) -> tuple[ax.AxHelpers | None, Captcha, Cal
 	ns['cdp'] = agent_cdp
 
 	shots = STATE / 'screenshots'
+	next_shot = 0
 
-	def screenshot(full=False):
-		"""Capture the current tab (JPEG q70, like bu-pi) and show it to the model. Returns the file path."""
+	# Only compare recent frames this worker could actually show. Keep digests, not images or page URLs.
+	references: dict[str, tuple[tuple, bytes]] = {}
+
+	def screenshot(full=False, *, since: str | Path | None = None):
+		"""Save the JPEG. Pass a recent path as since for changes on this page. show_image(path) restores the full view."""
+		nonlocal next_shot
 		shots.mkdir(parents=True, exist_ok=True)
-		r = cdp('Page.captureScreenshot', format='jpeg', quality=70, captureBeyondViewport=full)
-		path = shots / f'{len(list(shots.iterdir())):04d}.jpg'
-		path.write_bytes(base64.b64decode(r['data']))
-		return str(path)
+		context: list = []
+		tab = AGENT_TAB['id']
+		r = cdp('Page.captureScreenshot', format='jpeg', quality=70, captureBeyondViewport=full, _context=context)
+		data = base64.b64decode(r['data'])
+		key = (tab, full, tuple(context))
+		available = len(images) < MAX_IMAGES_PER_CELL
+		name = str(since) if since is not None else ''
+		ref = references.get(name)
+		previous = None
+		if available and ref and ref[0] == key:
+			after: list = []
+			visibility(raw_cdp, after, timeout=1)
+			if context != after or tab != AGENT_TAB['id']:
+				context.clear()
+			else:
+				previous = _read_screenshot(Path(name), ref[1])
+		_add_image(data, 'image/jpeg', previous=previous)
+		if not next_shot:
+			next_shot = sum(1 for _ in shots.iterdir())
+		while True:
+			path = shots / f'{next_shot:04d}.jpg'
+			next_shot += 1
+			try:
+				with path.open('xb') as f:
+					f.write(data)
+				if available and context and (digest := _reference_digest(data)):
+					if len(references) >= MAX_SCREENSHOT_REFERENCES:
+						del references[next(iter(references))]
+					references[str(path)] = (key, digest)
+				return str(path)
+			except FileExistsError:
+				continue
 
 	def show_image(path):
 		"""Show an image file (png/jpeg/webp/gif) to the model."""
@@ -1334,6 +1469,7 @@ def main() -> None:
 			send({'type': 'result', 'n': msg['n'], 'value': final_screenshot(msg['timeout'])})
 			continue
 		images.clear()
+		screenshot_notes.clear()
 		out_path = cells / f'{msg["n"]:04d}.txt'
 		error = value = error_type = error_message = (
 			None  # stats keeps events bu read between cells (a captcha solve while the model thinks)
@@ -1386,6 +1522,8 @@ def main() -> None:
 		with open(out_path, encoding='utf-8', errors='replace') as f:
 			raw = f.read(MAX_OUTPUT_CHARS + 1)
 		output = clip(raw, out_path)
+		if screenshot_notes:  # a long print can truncate stdout, but a crop must never lose its coordinates
+			output = '\n'.join([*screenshot_notes, output])
 		if hint := _rotate_hint(ns, raw, rotate_hinted):
 			output = f'{output}\n{hint}'.strip()
 		cell_stats = stats.take()
