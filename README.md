@@ -6,27 +6,27 @@
 </picture>
 
 <div align="center">
-<a href="https://cloud.browser-use.com?utm_source=github&utm_medium=readme-badge-downloads"><img src="https://media.browser-use.tools/badges/package" height="48" alt="Browser-Use Package Download Statistics"></a>
+<a href="https://cloud.browser-use.com?utm_source=github&utm_medium=readme-badge-downloads"><img src="https://img.shields.io/badge/Package%20downloads-blue" height="48" alt="Browser-Use Package Download Statistics"></a>
 </div>
 
 ---
 
 <div align="center">
-<a href="#navigate-the-web-like-a-human-does"><img src="https://media.browser-use.tools/badges/demos" alt="Demos"></a>
+<a href="#navigate-the-web-like-a-human-does"><img src="https://img.shields.io/badge/Demos-blue" alt="Demos"></a>
 <img width="16" height="1" alt="">
-<a href="https://docs.browser-use.com"><img src="https://media.browser-use.tools/badges/docs" alt="Docs"></a>
+<a href="https://docs.browser-use.com"><img src="https://img.shields.io/badge/Docs-blue" alt="Docs"></a>
 <img width="16" height="1" alt="">
-<a href="https://browser-use.com/posts"><img src="https://media.browser-use.tools/badges/blog" alt="Blog"></a>
+<a href="https://browser-use.com/posts"><img src="https://img.shields.io/badge/Blog-blue" alt="Blog"></a>
 <img width="16" height="1" alt="">
-<a href="https://browsermerch.com"><img src="https://media.browser-use.tools/badges/merch" alt="Merch"></a>
+<a href="https://browsermerch.com"><img src="https://img.shields.io/badge/Merch-blue" alt="Merch"></a>
 <img width="100" height="1" alt="">
-<a href="https://github.com/browser-use/browser-use"><img src="https://media.browser-use.tools/badges/github" alt="Github Stars"></a>
+<a href="https://github.com/browser-use/browser-use"><img src="https://img.shields.io/badge/GitHub%20Stars-blue" alt="Github Stars"></a>
 <img width="4" height="1" alt="">
-<a href="https://x.com/intent/user?screen_name=browser_use"><img src="https://media.browser-use.tools/badges/twitter" alt="Twitter"></a>
+<a href="https://x.com/intent/user?screen_name=browser_use"><img src="https://img.shields.io/badge/Twitter-blue" alt="Twitter"></a>
 <img width="4" height="1" alt="">
-<a href="https://link.browser-use.com/discord"><img src="https://media.browser-use.tools/badges/discord" alt="Discord"></a>
+<a href="https://link.browser-use.com/discord"><img src="https://img.shields.io/badge/Discord-blue" alt="Discord"></a>
 <img width="4" height="1" alt="">
-<a href="https://cloud.browser-use.com?utm_source=github&utm_medium=readme-badge-cloud"><img src="https://media.browser-use.tools/badges/cloud" height="48" alt="Browser-Use Cloud"></a>
+<a href="https://cloud.browser-use.com?utm_source=github&utm_medium=readme-badge-cloud"><img src="https://img.shields.io/badge/Browser%20Use%20Cloud-blue" height="48" alt="Browser-Use Cloud"></a>
 </div>
 
 <br/>
