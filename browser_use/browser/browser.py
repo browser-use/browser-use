@@ -311,16 +311,22 @@ def json_page_copies(log: Path | list[dict]) -> set[str]:
 	records = log
 	pages = {_no_query(str(r['json_page'])) for r in records if r.get('json_page')}
 	taken: set[str] = set()
+	next_number: dict[str, int] = {}
 	copies: set[str] = set()
 	for r in records:
 		if not r.get('name'):
 			continue
 		name = str(r['name'])
-		listed, stem, suffix = name, Path(name).stem, Path(name).suffix
-		for i in range(1, 10_000):
-			if listed not in taken:
-				break
-			listed = f'{stem} ({i}){suffix}'
+		listed = name
+		if listed in taken:
+			# Names never become free during this pass. Still check for explicitly numbered downloads.
+			path = Path(name)
+			stem, suffix = path.stem, path.suffix
+			for i in range(next_number.get(name, 1), 10_000):
+				listed = f'{stem} ({i}){suffix}'
+				if listed not in taken:
+					next_number[name] = min(i + 1, 9999)
+					break
 		taken.add(listed)
 		url = str(r.get('url') or '')
 		base = re.sub(r'%20\(\d+\)$', '', url.removesuffix('.json'))  # the cloud numbers a repeated copy's URL too
@@ -844,8 +850,8 @@ class Browser:
 				self._agent_tab = _daemon_request(self.name, {'meta': 'current_tab'}, timeout=5)['targetId']
 
 	def _screenshot(self, timeout: float) -> bytes | None:
-		"""The agent's tab as JPEG, taken from this process through our daemon, never through the agent's REPL (its state,
-		notices and stats stay as they are). None when there is no daemon, the capture fails, or the tab is hidden: a
+		"""The agent's tab as JPEG, taken from this process through our daemon: the judge's final page when there is no live
+		REPL worker (Agent._final_screenshot; with one, Repl.screenshot). None when there is no daemon, the capture fails, or the tab is hidden: a
 		hidden tab's capture can hang (Linux headless, cloud), and activating it would switch the user's visible tab."""
 
 		def cdp(method: str, **params) -> dict:
@@ -859,6 +865,8 @@ class Browser:
 				== 'hidden'
 			):
 				return None
+			with contextlib.suppress(Exception):  # an action highlight a killed REPL worker drew has no timer left to hide it
+				cdp('Overlay.hideHighlight')
 			return base64.b64decode(cdp('Page.captureScreenshot', format='jpeg', quality=70)['data'])
 		except Exception:  # - no daemon, a gone browser or tab, a timeout: the judge goes without
 			return None

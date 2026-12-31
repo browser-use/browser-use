@@ -36,6 +36,7 @@ import traceback
 import urllib.parse
 import urllib.request
 from collections import Counter
+from collections.abc import Callable
 from pathlib import Path
 
 from browser_use import ax
@@ -495,18 +496,23 @@ def _add_image(data: bytes, media_type: str = 'image/png') -> bool:
 		# xAI 400s GIF and palette PNGs ("not a valid JPG, PNG, WebP"; grok bub2-008 showed an EPC graph): plain PNG
 		if img.mode not in ('1', 'L', 'LA', 'I', 'I;16', 'RGB', 'RGBA'):
 			img = img.convert('RGBA' if img.has_transparency_data else 'RGB')
-		out = io.BytesIO()
-		img.save(out, 'PNG')
-		data, media_type = out.getvalue(), 'image/png'
+		if max(img.size) <= MAX_IMAGE_SIDE:  # larger images go straight to JPEG below
+			out = io.BytesIO()
+			img.save(out, 'PNG')
+			data, media_type = out.getvalue(), 'image/png'
 	if len(data) > 5_000_000 or max(img.size) > MAX_IMAGE_SIDE:
 		if img.mode.startswith('I'):  # 16-bit gray: convert() clips it to white
 			img = img.point(lambda v: v / 256).convert('L')
-		img = img.convert('RGBA')
+		# Opaque full-page captures can shrink directly without full-size RGBA and premultiplied copies.
+		if img.mode != 'RGB' or img.has_transparency_data:
+			img = img.convert('RGBA')
 		img.thumbnail((MAX_IMAGE_SIDE, MAX_IMAGE_SIDE))
-		flat = Image.new('RGB', img.size, 'white')  # JPEG has no alpha: transparent pixels go white, not the black they hid
-		flat.paste(img, mask=img)
+		if img.mode == 'RGBA':
+			flat = Image.new('RGB', img.size, 'white')  # JPEG has no alpha: transparent pixels go white, not the black they hid
+			flat.paste(img, mask=img)
+			img = flat
 		out = io.BytesIO()
-		flat.save(out, 'JPEG', quality=80)
+		img.save(out, 'JPEG', quality=80)
 		data, media_type = out.getvalue(), 'image/jpeg'
 	images.append({'data': base64.b64encode(data).decode(), 'media_type': media_type})
 	return True
@@ -522,7 +528,7 @@ EDITABLE = """function () {
 }"""
 
 
-def _install(ns: dict, secrets: list) -> tuple[ax.AxHelpers | None, Captcha]:
+def _install(ns: dict, secrets: list) -> tuple[ax.AxHelpers | None, Captcha, Callable[[float], str | None]]:
 	env = dict(os.environ)  # the allowlisted env the parent gave us
 	from browser_harness import helpers  # loads .env files and agent_helpers.py into this process
 
@@ -606,6 +612,22 @@ def _install(ns: dict, secrets: list) -> tuple[ax.AxHelpers | None, Captcha]:
 	highlight = None
 	if os.environ.get('BU_HIGHLIGHT_ACTIONS') == '1':
 		highlight = Highlighter(raw_cdp, attached_session, lambda: pending_dialog('Runtime.callFunctionOn', None))
+
+	def final_screenshot(timeout: float) -> str | None:
+		"""Repl.screenshot(): the agent's tab for the judge as base64 JPEG, under the highlight's hide as every screenshot
+		is. No cell runs: the agent's namespace, stats and notices stay as they are. None when the capture fails or the tab
+		is hidden: a hidden tab's capture can hang (Linux headless, cloud), and activating it would switch the user's
+		visible tab."""
+		try:
+			with highlight.hidden() if highlight else contextlib.nullcontext():
+				r = raw_cdp(
+					'Runtime.evaluate', expression='document.visibilityState', returnByValue=True, _response_timeout=timeout
+				)
+				if r['result'].get('value') == 'hidden':
+					return None
+				return raw_cdp('Page.captureScreenshot', format='jpeg', quality=70, _response_timeout=timeout)['data']
+		except Exception:  # - a gone browser or tab, a timeout: the judge goes without
+			return None
 
 	def dialog_open(dialog: dict) -> RuntimeError:
 		return RuntimeError(
@@ -982,7 +1004,7 @@ def _install(ns: dict, secrets: list) -> tuple[ax.AxHelpers | None, Captcha]:
 		if name not in ('cdp', 'print') and not name.startswith('_') and inspect.isroutine(value):
 			if getattr(value, '__module__', None) in own:
 				ns[name] = _counted(name, value)
-	return bu, captcha
+	return bu, captcha, final_screenshot
 
 
 def _ask_parent(rfile, wfile):
@@ -1286,7 +1308,7 @@ def main() -> None:
 	sys.stderr.reconfigure(encoding='utf-8', line_buffering=True)  # type: ignore[attr-defined]
 	_redact_between_cells(secrets)  # after reconfigure(): it seeks, which a pipe refuses
 	ns: dict = {'__name__': '__main__', '__bu_display': _display}
-	bu, captcha = _install(ns, secrets)
+	bu, captcha, final_screenshot = _install(ns, secrets)
 	ask = _ask_parent(rfile, wfile)
 	if init.get('search'):
 		ns['search'] = _counted('search', _search(ask))
@@ -1308,6 +1330,9 @@ def main() -> None:
 	send({'type': 'ready'})
 	for line in rfile:
 		msg = json.loads(line)
+		if msg['op'] == 'screenshot':  # Repl.screenshot(): the judge's final page, no cell
+			send({'type': 'result', 'n': msg['n'], 'value': final_screenshot(msg['timeout'])})
+			continue
 		images.clear()
 		out_path = cells / f'{msg["n"]:04d}.txt'
 		error = value = error_type = error_message = (

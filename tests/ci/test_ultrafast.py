@@ -183,6 +183,12 @@ def static_instructions(agent):
 	return [i.instruction for i in agent._instructions if isinstance(i.instruction, str)]
 
 
+def test_ultrafast_click_refusals():
+	[prompt] = static_instructions(build_agent(mode='ultrafast'))
+	assert 'Never retry a covered or disabled target raw' in prompt
+	assert 'If a helper fails once, do it raw.' not in prompt
+
+
 def test_default_prompt_unchanged():
 	"""Default mode is the evaluated path: its system prompt must stay byte-identical (sha256 from 0.2.0, plus the
 	finish success line that made success required, minus the finish-whole-job and verify-answer paragraphs bu-pi lacks,
@@ -554,6 +560,21 @@ async def test_state_drops_unreachable_offscreen_controls_and_keeps_reachable_on
 	assert 'button "Fixed under transform"' in out, out
 	assert 'button "Visible action"' in out, out
 
+	# Only outermost unreachable roots are pruned (descendants inside pruned containers are not duplicated).
+	info_out, info_err = await cell(
+		repl,
+		'from browser_use.ax import UNREACHABLE_JS\n'
+		'info = js(f"(() => {{ const r = ({UNREACHABLE_JS})(); '
+		"return {{prune: r.prune.map(e => (e.parentElement?.getAttribute('aria-label') || e.parentElement?.tagName) + '>' + e.tagName), "
+		"skip: (r.skip || []).map(e => e.getAttribute('aria-label'))}}; }})()\")\n"
+		'print(info)',
+	)
+	assert info_err is None, info_err
+	assert (
+		"{'prune': ['BODY>DIV', 'BODY>A', 'BODY>DIV', 'Parked group>BUTTON', 'MAIN>DIV', 'MAIN>DIV'], 'skip': ['Parked group']}"
+		in info_out
+	), info_out
+
 	# Hardcoded DOM lookup against an unreachable control reports why scroll cannot reach it.
 	_, err = await cell(
 		repl,
@@ -588,3 +609,58 @@ async def test_state_drops_unreachable_offscreen_controls_and_keeps_reachable_on
 	out, err = await cell(repl, f"goto_url('{site}/rtl'); bu.state()")
 	assert err is None, err
 	assert 'Skip RTL' not in out and 'button "Visible RTL"' in out, out
+
+
+@pytest.fixture
+def network_tracker():
+	from collections import OrderedDict
+
+	from browser_use.ax import AxHelpers
+
+	bu = object.__new__(AxHelpers)
+	bu.inflight = {}
+	bu.last_net = {}
+	bu.nav_errors = {}
+	bu._worker_scripts = OrderedDict()
+	return bu
+
+
+@pytest.mark.parametrize('completion', ['Network.loadingFinished', 'Network.loadingFailed'])
+def test_worker_requests_do_not_hold_settle_open(network_tracker, completion):
+	bu = network_tracker
+	bu._observe('Network.requestWillBeSent', {'type': 'Script', 'requestId': 'worker', 'loaderId': ''}, 'tab')
+	assert 'tab' not in bu.last_net
+	# A dropped connection can fail on the initiating tab before the worker target exists.
+	bu._observe(completion, {'type': 'Other', 'requestId': 'worker'}, 'tab')
+	assert 'tab' not in bu.last_net
+	assert not bu.inflight['tab']
+	assert not bu._worker_scripts
+
+
+def test_only_matching_worker_completions_are_ignored(network_tracker):
+	bu = network_tracker
+	bu._observe('Network.requestWillBeSent', {'type': 'Script', 'requestId': 'id', 'loaderId': ''}, 'tab')
+	bu._observe('Network.loadingFinished', {'requestId': 'id'}, 'other')
+	assert 'other' in bu.last_net and 'tab' not in bu.last_net
+	for kind, loader_id in [('Preflight', ''), ('Script', 'loader'), ('Fetch', '')]:
+		bu._observe('Network.requestWillBeSent', {'type': kind, 'requestId': 'id', 'loaderId': loader_id}, 'tab')
+		assert 'id' in bu.inflight['tab']
+		bu.last_net.clear()
+		bu._observe('Network.loadingFinished', {'requestId': 'id'}, 'tab')
+		assert not bu.inflight['tab'] and 'tab' in bu.last_net
+	bu.last_net.clear()
+	bu._observe('Network.loadingFinished', {'requestId': 'unseen'}, 'tab')
+	assert 'tab' in bu.last_net
+
+
+def test_worker_tracking_is_bounded_when_completions_go_elsewhere(network_tracker):
+	from browser_use.ax import EVENT_BUFFER
+
+	bu = network_tracker
+	for i in range(EVENT_BUFFER + 1):
+		bu._observe('Network.requestWillBeSent', {'type': 'Script', 'requestId': str(i), 'loaderId': ''}, 'tab')
+	assert len(bu._worker_scripts) == EVENT_BUFFER
+	bu._observe('Network.loadingFailed', {'requestId': '0'}, 'tab')
+	assert 'tab' in bu.last_net  # evicted IDs conservatively restart the quiet window
+	bu._observe('Target.detachedFromTarget', {'sessionId': 'tab'}, None)
+	assert not bu._worker_scripts
