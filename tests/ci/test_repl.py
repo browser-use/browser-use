@@ -953,6 +953,30 @@ async def test_images_providers_take_are_sent_as_is_and_conversions_fit_the_limi
 	assert logo.convert('L').crop((0, 0, 60, 30)).getextrema()[0] < 100  # the black text stays
 
 
+def test_distant_screenshot_changes_fit_together_or_fall_back(monkeypatch):
+	import io
+
+	from PIL import Image
+
+	from browser_use.repl import worker
+
+	before = io.BytesIO()
+	Image.new('RGB', (640, 360), 'white').save(before, 'JPEG')
+	frame = Image.open(io.BytesIO(before.getvalue())).copy()
+	frame.paste('black', (0, 0, 16, 16))
+	frame.paste('red', (624, 344, 640, 360))
+	monkeypatch.setattr(worker, 'images', [])
+	crops = worker._screenshot_crops(frame, before.getvalue(), 5000)
+	assert crops and len(crops) == 2
+	restored = Image.open(io.BytesIO(before.getvalue())).copy()
+	for box, png in crops:
+		restored.paste(Image.open(io.BytesIO(png)), box)
+	assert restored.tobytes() == frame.tobytes()
+	assert worker._screenshot_crops(frame, before.getvalue(), sum(len(png) for _, png in crops)) is None
+	monkeypatch.setattr(worker, 'images', [{}] * (worker.MAX_IMAGES_PER_CELL - 1))
+	assert worker._screenshot_crops(frame, before.getvalue(), 5000) is None
+
+
 def test_oversized_palette_image_goes_straight_to_jpeg(monkeypatch):
 	import base64
 	import io

@@ -8,7 +8,42 @@ SCREENSHOT_TIMEOUT_S = 60.0  # browser-harness's own screenshot timeout: cloud s
 HIDDEN_CAPTURE_TRY_S = 10.0  # a hidden tab's first capture try; Linux headless never answers it
 
 
-def capture(raw_cdp, current_tab, session_id=None, *, activate: bool | Callable[[], bool] = False, frozen=False, **params):
+def visibility(raw_cdp, context: list | None = None, timeout: float = 5) -> bool:
+	"""Is the tab hidden? For screenshot() read the document and viewport in the same probe."""
+	expression = 'document.visibilityState'
+	if context is not None:
+		expression = """(() => {
+			const state = document.visibilityState;
+			try { return [state, performance.timeOrigin, window.navigation?.currentEntry?.id, scrollX, scrollY, devicePixelRatio]; }
+			catch { return state; }
+		})()"""
+	try:
+		r = raw_cdp('Runtime.evaluate', expression=expression, returnByValue=True, _response_timeout=timeout)
+		value = r['result'].get('value')
+		if context is not None and isinstance(value, list) and len(value) == 6:
+			_, origin, entry, x, y, scale = value
+			if (
+				all(isinstance(n, (int, float)) for n in (origin, x, y, scale))
+				and origin > 0
+				and (entry is None or isinstance(entry, str) and len(entry) <= 128)
+			):
+				context.extend(value[1:])
+			value = value[0]
+		return value == 'hidden'
+	except Exception:  # unknown: capture as for a visible tab
+		return False
+
+
+def capture(
+	raw_cdp,
+	current_tab,
+	session_id=None,
+	*,
+	activate: bool | Callable[[], bool] = False,
+	frozen=False,
+	_context: list | None = None,
+	**params,
+):
 	"""Page.captureScreenshot. new_tab()/switch_tab() never activate a tab, and on Linux headless a hidden tab renders
 	no frames, so its capture hangs. A hidden attached tab gets a short first try; only when that times out is it
 	activated (made Chrome's visible tab) and captured again. A hidden tab that captures (macOS, headful Chrome) is
@@ -17,13 +52,7 @@ def capture(raw_cdp, current_tab, session_id=None, *, activate: bool | Callable[
 	for a hidden tab. frozen: a JS dialog is open (cdp()), so the page answers no visibility probe either (its 5 s took
 	screenshot() to 7 s): capture as is."""
 	timeout = params.pop('_response_timeout', SCREENSHOT_TIMEOUT_S)
-	hidden = False
-	if session_id is None and not frozen:  # the attached tab; another session's target is unknown here
-		try:
-			r = raw_cdp('Runtime.evaluate', expression='document.visibilityState', returnByValue=True, _response_timeout=5)
-			hidden = r['result'].get('value') == 'hidden'
-		except Exception:  # unknown: capture as for a visible tab
-			pass
+	hidden = session_id is None and not frozen and visibility(raw_cdp, _context)
 	if not hidden:
 		return raw_cdp('Page.captureScreenshot', session_id, _response_timeout=timeout, **params)
 	if not (activate() if callable(activate) else activate):
