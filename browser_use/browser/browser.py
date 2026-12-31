@@ -931,12 +931,23 @@ class Browser:
 				raise _unreachable(self.cdp_url, sys.exc_info()[1]) from None
 			raise
 
+	def _forget_session(self) -> None:
+		"""The old cloud session ended: its id, downloads and JSON page copies must not reach the next one."""
+		self.id = None
+		self._download_records, self.json_page_copies, self._fetched = [], set(), set()
+
 	async def _stopped(self) -> None:
-		"""Wait for a stop thread a cancelled stop() left running, so a new start never overlaps it."""
-		if self._stopping is not None:
-			with contextlib.suppress(Exception):
-				await asyncio.shield(self._stopping)
-			self._stopping = None
+		"""Wait for a stop thread a cancelled stop() left running, so a new start never overlaps it.
+		When that stop ended the browser, the old session's state ends with it: a cancelled stop() skipped the reset
+		after its await, so the next start() would otherwise keep the old downloads, JSON page copies and fetched paths."""
+		stop = self._stopping
+		if stop is None:
+			return
+		with contextlib.suppress(Exception):
+			await asyncio.shield(stop)
+		self._stopping = None
+		if stop.done() and not stop.cancelled() and stop.exception() is None and stop.result():
+			self._forget_session()
 
 	async def _start(self) -> dict[str, str]:
 		require_harness_dirs()
@@ -970,11 +981,13 @@ class Browser:
 			# gets Ctrl-C, which must end a login this starts (auth._ctrl_c_interrupts). It signs in only when this run is
 			# the loop's one task (auth._login_can_block): a server's or gather's other tasks would stall for the wait
 			self._key(auto_login=True)
-			if ((self.id and not self.stopped) or self._creating is not None) and not await asyncio.to_thread(self._stop_now):
-				raise RuntimeError(
-					f'Cloud browser {self.id or "(still being created)"} is still running and could not be stopped; retry '
-					'browser.stop()'
-				)
+			if (self.id and not self.stopped) or self._creating is not None:
+				if not await asyncio.to_thread(self._stop_now):
+					raise RuntimeError(
+						f'Cloud browser {self.id or "(still being created)"} is still running and could not be stopped; retry '
+						'browser.stop()'
+					)
+				self._forget_session()
 		_install_cleanup()
 		_name_daemon_files()
 		self.name = f'bu{uuid.uuid4().hex[:8]}'
@@ -1190,6 +1203,7 @@ class Browser:
 		files: list[Path] = []
 		fetched = self._fetched
 		browser_id = self.id
+		stopped = False
 		try:
 			ending = self.name and (self.use_cloud or self._local is not None)  # a browser this stop ends
 			# no wait when cancelled (task.cancel(), Ctrl-C: the stop must be prompt, a cloud browser bills) or when the
@@ -1215,12 +1229,13 @@ class Browser:
 			stopped = await asyncio.shield(self._stopping)
 			self._stopping = None
 		# and after: files that finished while the browser stopped (the cloud lists a download ~1 s after it completes)
-		if downloads_dir and self.use_cloud and (cancel_deadline is None or time.monotonic() < cancel_deadline):
-			await self._fetch_downloads(downloads_dir, fetched, files, browser_id, cancel_deadline)
-		if stopped and self.id == browser_id:
-			self.id = None
-			self._download_records, self.json_page_copies, self._fetched = [], set(), set()  # the next session starts anew
-		return files
+		try:
+			if downloads_dir and self.use_cloud and (cancel_deadline is None or time.monotonic() < cancel_deadline):
+				await self._fetch_downloads(downloads_dir, fetched, files, browser_id, cancel_deadline)
+			return files
+		finally:  # a cancel during the post-stop copy skips the return above: the old session still ends with the browser
+			if stopped and self.id == browser_id:
+				self._forget_session()
 
 	async def _finish_downloads(self) -> int:
 		"""Wait, up to DOWNLOADS_TIMEOUT_S, for downloads still running, which the stop would lose (cloud: never listed;
