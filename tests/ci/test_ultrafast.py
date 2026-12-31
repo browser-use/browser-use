@@ -28,6 +28,8 @@ PAGES = {
 <div style="opacity:0">Secret success</div>
 <a href="/next">Next page</a>""",
 	'/next': '<title>Next</title><p>Second page</p>',
+	'/invalid': '<title>Invalid</title><input aria-label="Email" aria-invalid="true">'
+	'<input aria-label="Name" aria-invalid="false">',
 	'/locked': """<title>Locked</title><select id=a disabled><option>A<option>B</select>
 <fieldset disabled><input id=b type=date></fieldset><div inert><select id=c><option>A<option>B</select></div>
 <select id=d style="display:none"><option>A<option>B</select><span aria-disabled=true><input id=e type=time></span>""",
@@ -210,6 +212,14 @@ Pick a city and a date.
 	# Pi: console.log(await bu.state()) prints an empty line, not the state again.
 	out, err = await cell(repl, "print(bu.state()); print('x', bu.state(), 'y')")
 	assert err is None and out.count('[state]') == 2 and '[/state]\n\n[state]' in out and out.endswith('[/state]\nx  y\n'), out
+
+
+async def test_state_shows_invalid_fields(repl, site):
+	out, err = await cell(repl, f"new_tab('{site}/invalid'); bu.state()")
+	assert err is None, err
+	lines = ids(out).splitlines()
+	assert '[N] textbox "Email" invalid' in lines, out
+	assert '[N] textbox "Name"' in lines, out  # aria-invalid="false" is not invalid
 
 
 async def test_state_marks_new_ids_and_truncates(repl, site):
