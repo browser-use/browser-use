@@ -6,7 +6,7 @@ allowed-tools: Bash, Read, Write, Edit
 
 # Browser Use Cloud — pay with x402 (crypto wallet)
 
-This is a scripted flow. Follow the steps in order. x402 only works through the **SDK** (`browser-use-sdk` for Python, the `browser-use` npm package for TS) — there is no `browser-use` CLI command for it, so every step runs a short SDK script.
+This is a scripted flow. Follow the steps in order. x402 only works through the **SDK** (`browser-use-sdk`, the same name on PyPI and npm) — there is no `browser-use` CLI command for it, so every step runs a short SDK script.
 
 ## How to use this script
 

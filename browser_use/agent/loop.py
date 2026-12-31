@@ -12,12 +12,14 @@ import asyncio
 import base64
 import json
 import logging
+import random
 import re
 import time
 import uuid
 from collections.abc import AsyncGenerator, AsyncIterable, Awaitable, Callable, Sequence
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field, replace
+from datetime import date
 from typing import Annotated, Any, cast
 
 import httpx2
@@ -30,7 +32,9 @@ from pydantic_ai.exceptions import (
 	ModelAPIError,
 	ModelConnectionError,
 	ModelContextWindowExceededError,
+	ModelHTTPError,
 	ModelRateLimitError,
+	ModelRequestRejectedError,
 	ModelRequestTimeout,
 	ModelServerError,
 	ModelUnavailableError,
@@ -54,16 +58,20 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models import Model, ModelRequestContext
 from pydantic_ai.models.openai import OpenAIChatModel, OpenAICompaction, OpenAIResponsesModel, OpenAIResponsesModelSettings
+from pydantic_ai.models.openrouter import OpenRouterModel
 from pydantic_ai.models.wrapper import WrapperModel
+from pydantic_ai.profiles import InlineDefsJsonSchemaTransformer
 from pydantic_ai.profiles.anthropic import anthropic_model_profile
+from pydantic_ai.profiles.openai import OpenAIJsonSchemaTransformer
 from pydantic_ai.settings import ToolOrOutput
+from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.usage import UsageLimits
 from pydantic_core import PydanticSerializationError, to_json, to_jsonable_python
 
 from browser_use.agent.prompt import SYSTEM_PROMPT, secrets_prompt
 from browser_use.agent.views import AgentHistoryList
 from browser_use.ax import AX_PROMPT
-from browser_use.llm import model_ref, skip_responses_transform
+from browser_use.llm import gateway_llm, model_ref, skip_responses_transform
 from browser_use.logging_config import printable
 from browser_use.repl import Repl, check_mode, redact
 from browser_use.repl.session import SECRET_PLACEHOLDER, redact_forms, secret_forms
@@ -78,6 +86,11 @@ except ImportError:  # optional: Pydantic AI needs only httpx2
 	httpx = None
 
 logger = logging.getLogger(__name__)
+# Screenshots pile up until PRUNE_IMAGES_AT tool results carry one, then all but the newest KEEP_IMAGE_RESULTS lose them
+# in one go. Pruning rewrites an earlier message, which breaks the provider's prompt cache from there on: pruning on
+# every new screenshot made each such request a cache miss (BU Bench 1.0.3: 705 steps, 27.8M input, 1.6M cached).
+# Not never: Anthropic rejects a request with more than 100 images.
+PRUNE_IMAGES_AT = 20
 KEEP_IMAGE_RESULTS = 2
 DELIVER_NOW = (
 	'Budget nearly exhausted. Deliver the verified result now with finish/finish_from_repl. '
@@ -91,6 +104,7 @@ DELIVERY_REPAIR = (  # bu-pi src/agent.ts:560, verbatim except tool names
 )
 DELIVERY_TOOLS = ['finish_from_repl', 'finish']
 TOOL_CALL_MARKUP = re.compile(r'</?tool_call>')
+RATE_LIMIT_ATTEMPTS = 11  # 0.13.14: one initial request plus ten retries, including the SDK
 TRANSIENT = (ModelRateLimitError, ModelUnavailableError, ModelServerError, ModelConnectionError)
 _HTTPX = [httpx2, *([httpx] if httpx else [])]  # Pydantic AI's providers use httpx2; a caller's own client may be httpx
 _HTTP_ERRORS = tuple(m.TransportError for m in _HTTPX)
@@ -108,6 +122,10 @@ MODEL_TIMEOUT_S = 300  # bu-pi modelTimeoutMs: one model request, all its SDK at
 # all cut bu-smart turns that were still streaming and asked again; the gateway billed every cut attempt in full, and
 # cost_usd counted none of them (staging: 5 cuts, $1.84 billed, cost_usd $0.0074).
 STREAM_TIMEOUT_S = 930
+# The Browser Use gateway holds credit for a call's worst case (its whole input plus max_output_tokens) before running
+# it: bu-pi's 32768 made a small balance refuse calls it could pay for. Agent turns (code, delivery) stay far below 16k;
+# one that reaches it ends as a 'length' finish, which the loop recovers from as it did at 32k.
+GATEWAY_MAX_TOKENS = 16_384
 NOT_RUN = 'Not run: this is the delivery-only turn. Call finish or finish_from_repl now with what you have.'
 NO_TIME = 'Not run: the time budget is spent. The next turn is delivery-only: finish or finish_from_repl with what you have.'
 LINK = re.compile(r'\]\(<?([^)\s>]+)>?\)')  # markdown link targets
@@ -138,7 +156,14 @@ class Session:
 	covered: int = 0
 	usage_after: int = 0  # Compaction: responses before this index were measured before the checkpoint
 	overflowed_step: int | None = None  # Compaction: the request step a context-window error forced a compaction in
+	compact_on_retry: bool = False  # consume a context-window error only once, even across 429 retries
+	sdk_attempts: int = 0  # requests made within the current SDK call
+	prior_attempts: int = 0  # repairs and transient failures before the first 429 round
+	rejected_items: set[str] = field(default_factory=set)
+	rate_limit_attempts: int = 0  # HTTP attempts charged to this inference, including SDK retries
 	provider_retried: bool = False  # BrowserLoop: bu-pi's one provider retry per run is used
+	unforced: bool = False  # the model rejected the forced delivery tool choice: delivery requests stay auto
+	request_params: Any = None  # the last request's tool definitions: the judge resends them for the cached prefix
 	summaries: list[ModelResponse] = field(default_factory=list)  # summarizer responses, counted in usage and cost
 	rec: RunRecorder = field(default_factory=RunRecorder)  # telemetry, step by step
 
@@ -411,12 +436,170 @@ def _outputs(output_type: Any) -> list[Any]:
 	]
 
 
+def strict_tools(model: Any, tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+	"""Pydantic AI (2.66) sends "strict": true on every tool of an OpenAI-API model whose profile schema transformer only
+	inlines $defs (OpenRouter amazon/, qwen/, meta-llama/, z-ai/glm-5.3): that transformer never finds a schema strict-
+	incompatible. Bedrock enforces strict mode, so 'openrouter:amazon/ergo-1.0' 400ed on finish's optional success. There a
+	tool OpenAI's rules reject goes out without strict and with its schema unchanged, as on openai/ models. Every other
+	model's tools are untouched. Delete once Pydantic AI stops inferring strict there."""
+	while isinstance(model, WrapperModel):
+		model = model.wrapped
+	transformer = model.profile.get('json_schema_transformer')
+	if not (
+		isinstance(model, (OpenAIChatModel, OpenAIResponsesModel))
+		and model.profile.get('openai_supports_strict_tool_definition', True)
+		and isinstance(transformer, type)
+		and issubclass(transformer, InlineDefsJsonSchemaTransformer)
+	):
+		return tool_defs
+	out = []
+	for t in tool_defs:
+		if t.strict is None:
+			judge = OpenAIJsonSchemaTransformer(t.parameters_json_schema, strict=None)
+			judge.walk()
+			if not judge.is_strict_compatible:
+				t = replace(t, strict=False)
+		out.append(t)
+	return out
+
+
+def _uses_openai_sdk(model: Model) -> bool:
+	# The error hook can see a wrapper (streaming, concurrency limits, instrumentation).
+	while isinstance(model, WrapperModel):
+		model = model.wrapped
+	return isinstance(model, (OpenAIChatModel, OpenAIResponsesModel))
+
+
+def _sdk_retries(request: ModelRequestContext) -> int:
+	retries = (request.model_settings or {}).get('max_retries')
+	return getattr(getattr(request.model, 'client', None), 'max_retries', 0) if retries is None else retries
+
+
+def _transport_retries(model: Model) -> bool:
+	# Pydantic AI's optional Tenacity transports implement retries beneath the SDK.
+	http = getattr(getattr(model, 'client', None), '_client', None)
+	return type(getattr(http, '_transport', None)).__module__ == 'pydantic_ai.retries'
+
+
+_QUOTA_CODES = ('insufficient_quota', 'billing_hard_limit_reached')
+
+
+def _terminal_limit(body: object) -> bool:
+	"""Some compatible endpoints omit the quota code, leaving only the provider's message."""
+	if isinstance(body, list):
+		return any(_terminal_limit(item) for item in body)
+	if isinstance(body, dict):
+		body = body.get('error', body)
+		if isinstance(body, dict):
+			if body.get('code') in _QUOTA_CODES or body.get('type') in _QUOTA_CODES:
+				return True
+			# OpenRouter forwards an upstream provider's quota error as JSON in metadata.raw.
+			metadata = body.get('metadata')
+			raw = metadata.get('raw') if isinstance(metadata, dict) else None
+			if isinstance(raw, str) and re.search(
+				r'"(?:code|type)"\s*:\s*"(?:insufficient_quota|billing_hard_limit_reached)"', raw
+			):
+				return True
+			body = body.get('message')
+	if not isinstance(body, str):
+		return False
+	message = body.lower()
+	return (
+		'exceeded your current quota, please check your plan and billing details' in message
+		or message.startswith('request too large for ')
+		or 'requests per day' in message
+		or 'tokens per day' in message
+		or 'free-models-per-day' in message
+	)
+
+
+def _charge(s: Session, error: ModelAPIError, retries: int, *, rate_limited: bool = False) -> None:
+	"""When the SDK hides the wire count, reserve its full allowance."""
+	attempts = (s.rate_limit_attempts or s.prior_attempts) + (s.sdk_attempts or 1 + retries)
+	s.sdk_attempts = 0
+	if rate_limited or s.rate_limit_attempts:
+		s.rate_limit_attempts = attempts
+	else:
+		s.prior_attempts = attempts
+	if attempts >= RATE_LIMIT_ATTEMPTS:
+		raise error
+
+
+def _rate_limit_delay(error: ModelAPIError, attempts: int) -> float:
+	"""Continue the SDK's backoff after it exhausts its own retries."""
+	delay = error.retry_after
+	if isinstance(error, ModelHTTPError):
+		# Pydantic AI parses dates. Also honor fractional seconds and numeric overflow as the SDK does.
+		for name, divisor in (('retry-after-ms', 1000), ('retry-after', 1)):
+			raw = (error.headers or {}).get(name)
+			if raw is None:
+				continue
+			try:
+				value = float(raw) / divisor
+			except ValueError:
+				continue
+			if value > 0 and (name == 'retry-after' or raw.strip().lower() not in ('inf', '+inf', 'infinity', '+infinity')):
+				return value
+			break
+	if delay is not None and delay > 0:
+		return delay
+	return random.uniform(0.75, 1.0) * min(0.5 * 2 ** (attempts - 1), 30)
+
+
 class BrowserLoop(AbstractCapability[Session]):
-	"""Keep only recent screenshots; one delivery-only turn near the time/step budget or after a structured text reply;
-	one retry of a transient provider error per run; a deadline per model request."""
+	"""Drop old screenshots in batches; one delivery-only turn near the time/step budget or after a structured text reply;
+	bounded rate-limit retries per inference and one other transient retry per run; a deadline per model request;
+	no strict flag on tools Pydantic AI would send as strict without checking them (strict_tools)."""
+
+	async def prepare_tools(self, ctx: RunContext[Session], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+		return strict_tools(ctx.model, tool_defs)
+
+	async def prepare_output_tools(self, ctx: RunContext[Session], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+		return strict_tools(ctx.model, tool_defs)
+
+	async def wrap_model_request(self, ctx: RunContext[Session], *, request_context: ModelRequestContext, handler):
+		"""A 400 or an error inside a 200 may follow invisible SDK retries. Count sends, including those
+		before the stream opened. On a shared client each hook sees only its own run."""
+		model = request_context.model
+		if not _uses_openai_sdk(model):
+			return await handler(request_context)
+		http = getattr(getattr(model, 'client', None), '_client', None)
+		hooks = getattr(http, 'event_hooks', {}).get('request')
+		if hooks is None:
+			return await handler(request_context)
+
+		async def count(_request):
+			if CURRENT.get() is ctx.deps.rec:
+				ctx.deps.sdk_attempts += 1
+
+		hooks.append(count)
+		try:
+			return await handler(request_context)
+		finally:
+			hooks.remove(count)
+
+	async def after_model_request(
+		self, ctx: RunContext[Session], *, request_context: ModelRequestContext, response: ModelResponse
+	) -> ModelResponse:
+		# pydantic-ai 2.80 raises IncompleteToolCall for a tool call the token limit cut off, ending the run:
+		# re-prompting at the same limit would only cut it off again. Here the model can send a shorter cell
+		# instead (bu-pi answers the bad call and goes on; max_steps bounds it), so the call takes the normal
+		# validation path and its retry prompt, as it did before 2.80.
+		if response.finish_reason == 'length' and response.parts and isinstance(call := response.parts[-1], ToolCallPart):
+			try:
+				call.args_as_dict(raise_if_invalid=True)
+			except (ValueError, AssertionError):  # malformed JSON or a non-object
+				return replace(response, finish_reason='tool_call')
+			if not call.args:
+				return replace(response, finish_reason='tool_call')
+		return response
 
 	async def before_model_request(self, ctx: RunContext[Session], request_context: ModelRequestContext):
 		s = ctx.deps
+		s.compact_on_retry = False
+		s.prior_attempts = 0
+		s.rejected_items.clear()
+		s.rate_limit_attempts = 0  # once per inference, not per RetryModelRequest
 		s.messages = ctx.messages
 		pruned = _prune_images(ctx.messages)
 		if pruned is not None:  # same pattern as ProcessHistory: new objects, persisted
@@ -433,20 +616,34 @@ class BrowserLoop(AbstractCapability[Session]):
 				ctx.enqueue(DELIVER_NOW)
 		if s.finalizing:  # restrict this very request
 			settings: dict[str, Any] = dict(request_context.model_settings or {})  # resolved before this hook
-			settings['tool_choice'] = delivery_tool_choice(request_context.model, settings)
+			settings['tool_choice'] = UNFORCED if s.unforced else delivery_tool_choice(request_context.model, settings)
 			request_context.model_settings = cast(Any, settings)
 		return request_context
 
 	async def prepare_model_request(self, ctx: RunContext[Session], request_context: ModelRequestContext):
 		"""The request's deadline, per attempt: a retry after the provider's Retry-After kept the deadline computed
 		before the sleep and ran past the delivery turn's start (status timeout, no answer)."""
+		ctx.deps.request_params = request_context.model_request_parameters
 		settings: dict[str, Any] = dict(request_context.model_settings or {})
+		# Compaction has run with its own SDK settings. Limit only this inference, after its summary.
+		if _uses_openai_sdk(request_context.model):
+			s = ctx.deps
+			s.sdk_attempts = 0  # exclude a separate summarizer request
+			remaining = 0 if s.rate_limit_attempts else RATE_LIMIT_ATTEMPTS - s.prior_attempts - 1
+			# Pydantic AI's retry transport owns its own attempts. Do not stack SDK or agent retries on top.
+			if _transport_retries(request_context.model):
+				remaining = 0
+			if _sdk_retries(request_context) > remaining:
+				settings['max_retries'] = remaining
 		_deadlines(ctx.deps, settings, request_context.model, MODEL_TIMEOUT_S)
+		if ctx.deps.finalizing and ctx.deps.unforced:  # each attempt starts from before_model_request's choice
+			settings['tool_choice'] = UNFORCED
 		request_context.model_settings = cast(Any, settings)
 		return request_context
 
 	async def on_model_request_error(self, ctx: RunContext[Session], *, request_context: ModelRequestContext, error: Exception):
-		"""bu-pi's provider retry (src/agent.ts transientModelError): a rate limit, overload, 5xx or dropped connection
+		"""OpenAI-compatible HTTP 429s have a per-inference budget. For other failures, bu-pi's provider retry
+		(src/agent.ts transientModelError): a rate limit, overload, 5xx or dropped connection
 		sends the same request once more per run, after the provider's Retry-After (at most 60 s, pi-ai's cap). Only the
 		inference is repeated: a failed request returned no tool calls. Not where the provider's SDK client has already
 		retried it: OpenAI, Anthropic and OpenAI-compatible clients (max_retries=2 with backoff), any client given the
@@ -459,24 +656,74 @@ class BrowserLoop(AbstractCapability[Session]):
 			s.rec.retry('model_timeout')
 			logger.warning(f'{error.model_name}: no answer within {error.timeout:.1f} s; asking again')
 			raise ModelRetry(f'The model request got no answer within {error.timeout:.1f} s.')
-		if s.provider_retried or not isinstance(error, ModelAPIError):
+		if s.finalizing and not s.unforced and isinstance(error, ModelRequestRejectedError) and _rejects_tool_choice(error):
+			# DeepSeek and Qwen with thinking, gpt-oss and vLLM reject a forced tool choice their profile does not flag:
+			# the run ended in an error with no delivery. Ask again with the choice left to the model, python withheld.
+			if _uses_openai_sdk(model):
+				_charge(s, error, _sdk_retries(request_context))
+			s.unforced = True
+			s.rec.retry('delivery_unforced')
+			logger.warning(f'{error.model_name} rejected the forced delivery tool choice; asking again without forcing it')
+			raise RetryModelRequest()
+		if not isinstance(error, ModelAPIError):
 			raise error
-		retries = (request_context.model_settings or {}).get('max_retries')  # the SDK's retries for this request, if set
-		retries = getattr(getattr(model, 'client', None), 'max_retries', 0) if retries is None else retries
-		code, failed = error.provider_error_code, error.provider_error_code in TRANSIENT_FAILED_CODES
-		# The SDK retries HTTP errors only: a failure inside a 200 (stream, or a body without a status) is on its first try
-		in_200 = error.in_stream or (failed and getattr(error, 'status_code', None) is None) or _cut_after_response(error, model)
-		transient = isinstance(error, TRANSIENT) or (in_200 and failed)
-		sdk_retried = not in_200 and (retries or (model.system == 'xai' and code == 'UNAVAILABLE'))
-		if not transient or sdk_retried:
-			raise error
-		s.provider_retried = True
+		retries = _sdk_retries(request_context)
+		rate_limited = (
+			isinstance(error, ModelRateLimitError)
+			and isinstance(error, ModelHTTPError)
+			and error.status_code == 429
+			and not error.in_stream
+			and _uses_openai_sdk(model)
+		)
+		if rate_limited:
+			if (
+				(not s.rate_limit_attempts and retries == 0)
+				or error.provider_error_code in _QUOTA_CODES
+				or _terminal_limit(error.body)
+			):
+				raise error
+		else:
+			code = error.provider_error_code
+			failed = code in TRANSIENT_FAILED_CODES
+			# The SDK retries HTTP errors only. A failure inside a 200 is on its first try.
+			in_200 = (
+				error.in_stream or (failed and getattr(error, 'status_code', None) is None) or _cut_after_response(error, model)
+			)
+			transient = isinstance(error, TRANSIENT) or (in_200 and failed)
+			if s.rate_limit_attempts and isinstance(error, ModelHTTPError) and error.status_code in (408, 409):
+				transient = True  # the SDK normally retries these, but is off after a 429
+			sdk_retried = not in_200 and (
+				retries
+				or (_uses_openai_sdk(model) and _transport_retries(model))
+				or (model.system == 'xai' and code == 'UNAVAILABLE')
+			)
+			if s.provider_retried or not transient or sdk_retried:
+				raise error
+
+		if _uses_openai_sdk(model):
+			_charge(s, error, retries, rate_limited=rate_limited)
+		if rate_limited or s.rate_limit_attempts:
+			# After a 429 the SDK is off. A different transient error can use the run's one retry,
+			# but its request still counts toward the same inference budget.
+			if isinstance(error, ModelHTTPError) and (error.headers or {}).get('x-should-retry', '').strip().lower() == 'false':
+				raise error
+			delay = _rate_limit_delay(error, s.rate_limit_attempts)
+			if delay > 60 or delay + 1 > s.time_left():
+				raise error
+			logger.warning(
+				f'{type(error).__name__} after {s.rate_limit_attempts}/{RATE_LIMIT_ATTEMPTS} attempts, retrying in {delay:g} s'
+			)
+		else:
+			delay = min(error.retry_after or 0, 60, max(s.time_left(), 0))
+			logger.warning(f'{type(error).__name__} from {error.model_name}: retrying once in {round(delay, 1):g} s')
+		if not rate_limited:
+			s.provider_retried = True
 		s.rec.retry('provider_transient')
-		delay = min(error.retry_after or 0, 60, max(s.time_left(), 0))  # a wait never runs into the delivery turn
-		logger.warning(f'{type(error).__name__} from {error.model_name}: retrying once in {round(delay, 1):g} s')
 		slept = now()
 		await asyncio.sleep(delay)
 		s.rec.phase('retry_sleep', now() - slept)
+		if s.rate_limit_attempts and s.time_left() < 1:
+			raise error
 		raise RetryModelRequest()
 
 	async def wrap_tool_validate(self, ctx: RunContext[Session], *, call, tool_def, args, handler) -> Any:
@@ -566,6 +813,7 @@ def _cut_after_response(error: ModelAPIError, model: Model) -> bool:
 	return not (model.system.startswith('google') and isinstance(cause, _HTTP_RETRIED))
 
 
+@dataclass
 class StreamResponses(AbstractCapability[Session]):
 	"""Every OpenAI Responses request (the gateway, api.openai.com) goes out with stream=true and comes back as the
 	assembled response, as bu-pi streams every request. The gateway cuts a non-streamed request at 300 s: it answered
@@ -573,24 +821,47 @@ class StreamResponses(AbstractCapability[Session]):
 	gateway's charge (browser_use on response.completed), reasoning and compaction items come from the terminal event
 	as from a body. Hooks still see one non-streamed request, so an error at any point of the stream is retried."""
 
+	session: Session | None = None
+
+	async def for_run(self, ctx: RunContext[Session]):
+		return StreamResponses(ctx.deps)
+
 	def get_wrapper_model(self, model: Model) -> Model | None:
-		return StreamedRequest(model) if isinstance(model, OpenAIResponsesModel) else None
+		if isinstance(model, OpenAIResponsesModel):
+			wrapper = StreamedRequest(model)
+			wrapper.session = self.session
+			return wrapper
+		return None
 
 
 class StreamedRequest(WrapperModel):
+	session: Session | None = None  # separate summary and judge calls have no agent budget
+
 	async def request(self, messages: Any, model_settings: Any, model_request_parameters: Any) -> ModelResponse:
 		"""bub2-010 (gpt-6-luna, 1 of 5 streamed compactions): the next request got 400 invalid_encrypted_content on the
 		compaction item and the run ended. The messages still hold the history that item replaced, so the request goes
 		out again without it and the server compacts that history again; never more often than there are such items, and
 		once for the gateway's 400, which does not say which item. A reasoning item OpenAI names so (live, one changed
 		character: the run ended) is left out the same way: the request loses that turn's reasoning, not the run."""
+		s = self.session
 		guessed = False
+		if s:
+			for item in s.rejected_items:
+				messages = [_without_part(m, item) if isinstance(m, ModelResponse) else m for m in messages]
 		while True:
 			try:
 				return await self._request(messages, model_settings, model_request_parameters)
 			except ModelAPIError as e:
 				if not (item := _unreadable_compaction(e, messages, guessed)):
 					raise
+				if s:
+					retries = (model_settings or {}).get('max_retries', self.client.max_retries)
+					_charge(s, e, retries)
+					s.rejected_items.add(item)
+					model_settings = {
+						**(model_settings or {}),
+						'max_retries': min(retries, RATE_LIMIT_ATTEMPTS - s.prior_attempts - 1),
+					}
 				guessed = guessed or e.provider_error_code != 'invalid_encrypted_content'
 				if rec := CURRENT.get():
 					rec.retry('compaction_unreadable')
@@ -766,8 +1037,9 @@ class Compaction(AbstractCapability[Session]):
 
 	async def prepare_model_request(self, ctx: RunContext[Session], request_context: ModelRequestContext):
 		s, messages = ctx.deps, request_context.messages
-		overflowed = s.overflowed_step == ctx.run_step  # this attempt follows a context-window error
-		if overflowed or (not self.overflow_only and self._due(s, request_context)):
+		overflowed, s.compact_on_retry = s.compact_on_retry, False
+		# Rate-limit retries reuse the projection, even when the summary itself failed.
+		if overflowed or (not s.rate_limit_attempts and not self.overflow_only and self._due(s, request_context)):
 			started, covered, summaries, failed = now(), s.covered, len(s.summaries), False
 			before = _estimate(_projected(s, messages))
 			try:
@@ -806,7 +1078,10 @@ class Compaction(AbstractCapability[Session]):
 		s = ctx.deps
 		if not isinstance(error, ModelContextWindowExceededError) or s.overflowed_step == ctx.run_step:
 			raise error
+		if _uses_openai_sdk(request_context.model):
+			_charge(s, error, _sdk_retries(request_context))
 		s.overflowed_step = ctx.run_step
+		s.compact_on_retry = True
 		logger.warning(f'{error.model_name}: the request is over the context window; compacting and sending it again')
 		raise RetryModelRequest()
 
@@ -983,6 +1258,8 @@ async def _compact(s: Session, messages: list[ModelMessage], request_context: Mo
 		model_settings=cast(Any, settings),
 	)
 	s.summaries.append(response)
+	if response.finish_reason == 'length':
+		raise ValueError('the summary reached the output limit')
 	if not response.text or not response.text.strip():
 		raise ValueError('the summary is empty')
 	path = s.repl.workspace / '.browser-use' / 'context' / f'{uuid.uuid4()}.json'
@@ -1015,7 +1292,15 @@ def delivery_tool_choice(model: Any, settings: dict) -> Any:
 		thinks
 		and (not p.get('supports_forced_tool_choice_with_thinking', True) or p.get('forced_tool_choice_disables_thinking', False))
 	)
-	return DELIVERY_TOOLS if forcing else ToolOrOutput(function_tools=[])
+	return DELIVERY_TOOLS if forcing else UNFORCED
+
+
+UNFORCED = ToolOrOutput(function_tools=[])  # the delivery tools only, the model choosing whether to call one
+
+
+def _rejects_tool_choice(error: ModelRequestRejectedError) -> bool:
+	text = str(error).lower()
+	return 'tool_choice' in text or 'tool choice' in text
 
 
 def _is_image(c: Any) -> bool:
@@ -1023,7 +1308,16 @@ def _is_image(c: Any) -> bool:
 
 
 def _prune_images(messages: list[ModelMessage]) -> list[ModelMessage] | None:
-	"""Keep images only in the last KEEP_IMAGE_RESULTS tool results. Returns None when nothing changes."""
+	"""Once more than PRUNE_IMAGES_AT tool results carry images, keep images only in the last KEEP_IMAGE_RESULTS. Returns
+	None when nothing changes, so the history (and the provider's cached prefix) stays byte-identical between prunes."""
+	with_images = sum(
+		isinstance(p, ToolReturnPart) and isinstance(p.content, list) and any(map(_is_image, p.content))
+		for m in messages
+		if isinstance(m, ModelRequest)
+		for p in m.parts
+	)
+	if with_images <= PRUNE_IMAGES_AT:
+		return None
 	out, seen, changed = list(messages), 0, False
 	for i in range(len(out) - 1, -1, -1):
 		m = out[i]
@@ -1080,6 +1374,20 @@ def _openai_reasoning_on_chat(model: Any) -> bool:
 	return bool(profile.get('openai_supports_reasoning')) and bool(profile.get('openai_supports_reasoning_effort_none'))
 
 
+def _wants_cache(model: Any, system: str, model_settings: dict | None) -> bool:
+	"""Claude caches nothing unless asked, on every route: Anthropic's API, OpenRouter (cache_control breakpoints) and
+	Bedrock (cachePoint blocks). Without it every request re-billed the whole prompt (cache_read was always 0; #6543
+	for OpenRouter and Bedrock). Pydantic AI's unified cache setting caches the system prompt, the tools and the
+	conversation so far, in the mode the client supports; any provider-specific cache setting the caller gave takes
+	precedence over it there, and a cache setting of the caller's own (on the model or in model_settings) is left alone."""
+	if 'cache' in {**(getattr(model, 'settings', None) or {}), **(model_settings or {})}:
+		return False
+	if system == 'anthropic':
+		return True
+	name = model.split(':', 1)[-1] if isinstance(model, str) else str(getattr(model, 'model_name', ''))
+	return system in ('openrouter', 'bedrock') and 'claude' in name.lower()
+
+
 def build_agent(
 	model: Any = 'openai-responses:gpt-6-luna',
 	*,
@@ -1109,7 +1417,7 @@ def build_agent(
 			'openai_reasoning_effort': reasoning_effort,
 			'openai_reasoning_summary': 'auto',
 			'openai_reasoning_context': 'auto',  # bu-pi sends no context; Pydantic AI would send all_turns
-			'max_tokens': 32_768,
+			'max_tokens': GATEWAY_MAX_TOKENS if gateway_llm(model) else 32_768,
 		}
 		if reasoning_effort is None:
 			del settings['openai_reasoning_effort']
@@ -1118,10 +1426,10 @@ def build_agent(
 		# Compaction: the server cannot compact a request already over the window; that 400 gets a checkpoint instead
 		overflow = Compaction(overflow_only=True)
 		capabilities = [
-			BrowserLoop(),
 			LazyCompaction(token_threshold=compact_at_tokens),
 			StreamResponses(),
 			overflow,
+			BrowserLoop(),
 			Recording(),
 		]
 		skip_responses_transform()  # bu-pi's Node SDK sends the body as is
@@ -1129,7 +1437,9 @@ def build_agent(
 		# OpenAI's own reasoning models turn reasoning on by default on chat completions and then reject function tools
 		# (400 "use /v1/responses or set reasoning_effort to 'none'")
 		settings = {'openai_reasoning_effort': 'none'} if _openai_reasoning_on_chat(model) else {}
-		capabilities = [BrowserLoop(), Compaction(compact_at_tokens, max_context_chars), Recording()]
+		if _wants_cache(model, 'openrouter' if isinstance(model, OpenRouterModel) else 'chat', model_settings):
+			settings['cache'] = True
+		capabilities = [Compaction(compact_at_tokens, max_context_chars), BrowserLoop(), Recording()]
 	else:  # other providers: unified thinking (dropped where the profile has none), the provider's own max_tokens
 		settings = {'thinking': reasoning_effort or 'medium'} if reasoning else {}
 		system = model.split(':', 1)[0] if isinstance(model, str) else str(getattr(model, 'system', ''))
@@ -1138,13 +1448,9 @@ def build_agent(
 			# google-genai retries nothing unless asked; the OpenAI and Anthropic SDKs retry each request twice. Gemini's
 			# second 503 'overloaded' of a run ended it (BrowserLoop's one retry per run was spent).
 			settings['max_retries'] = 2
+		if _wants_cache(model, system, model_settings):
+			settings['cache'] = True
 		if system == 'anthropic':
-			# Anthropic caches nothing unless asked: every request re-billed the whole prompt (cache_read was always 0).
-			# Pydantic AI's unified cache setting caches the system prompt, the tools and the conversation so far, in the
-			# mode the client supports; any anthropic_cache* setting the caller gave takes precedence over it there, and
-			# a cache setting of the caller's own (on the model or in model_settings) is left alone.
-			if 'cache' not in own:
-				settings['cache'] = True
 			# Claude models with adaptive thinking return no thinking text unless asked (display 'omitted'); bu-pi's pi-ai
 			# asks for 'summarized'. Without it every thinking block came back empty (124 of 124 on Haiku bub2-001), the
 			# history lacked the reasoning bu-pi's context size counts, and Haiku never compacted (matrix v2: 0, bu-pi 17).
@@ -1152,7 +1458,7 @@ def build_agent(
 			adaptive = profile.get('anthropic_supports_adaptive_thinking', False)
 			if reasoning and adaptive and 'anthropic_thinking' not in own and own.get('thinking') is not False:
 				settings = {**settings, 'anthropic_thinking': {'type': 'adaptive', 'display': 'summarized'}}
-		capabilities = [BrowserLoop(), Compaction(compact_at_tokens, max_context_chars), Recording()]
+		capabilities = [Compaction(compact_at_tokens, max_context_chars), BrowserLoop(), Recording()]
 	model_own = getattr(model, 'settings', None) or {}
 	agent = Agent(
 		model,
@@ -1193,6 +1499,21 @@ def gateway_charge(m: ModelResponse) -> float | None:
 	return parse_usd(((m.provider_details or {}).get('browser_use') or {}).get('charge_usd'))
 
 
+def _is_snapshot(served: str, requested: str) -> bool:
+	if not served.startswith(requested + '-'):
+		return False
+	suffix = served[len(requested) + 1 :]
+	if re.fullmatch(r'[0-9]{4}', suffix):  # legacy MMDD snapshots such as gpt-4-0613
+		suffix = '2000' + suffix
+	if not re.fullmatch(r'[0-9]{8}|[0-9]{4}-[0-9]{2}-[0-9]{2}', suffix):
+		return False
+	try:
+		date.fromisoformat(suffix)
+	except ValueError:
+		return False
+	return True
+
+
 def usage_and_cost(messages: list[ModelMessage], model_ref: str) -> tuple[dict[str, int], float | None]:
 	"""Tokens and USD cost of these messages. A gateway response's cost is what the gateway charged (browser_use.charge_usd);
 	others are priced by genai-prices. Cost is None when any request has no known price, and for a gateway model
@@ -1223,7 +1544,7 @@ def usage_and_cost(messages: list[ModelMessage], model_ref: str) -> tuple[dict[s
 			# gemini-3.5-flash, served and billed as gemini-3.6-flash). The requested name only when the answer names no
 			# model or a snapshot of the requested one (gpt-4.1 -> gpt-4.1-2025-04-14): another model's price is a guess.
 			served = m.model_name
-			names = [served] if served and not served.startswith(model_ref) else [served, model_ref]
+			names = [served] if served and not _is_snapshot(served, model_ref) else [served, model_ref]
 			for name in dict.fromkeys(filter(None, names)):
 				try:
 					cost += float(calc_price(u, model_ref=name, provider_id=provider).total_price)  # cache writes too
@@ -1295,7 +1616,8 @@ async def run(
 		name = session.error_type = type(e).__name__
 		status = 'max_steps' if name == 'UsageLimitExceeded' else 'error'
 		error, messages = (explain_error and explain_error(e)) or described(e), session.messages
-	CURRENT.reset(recording)
+	finally:
+		CURRENT.reset(recording)
 	partial = session.partial()
 	new = messages[len(message_history or []) :]  # an earlier task's text is never this run's fallback
 	if output is None and status != 'completed':  # a completed run delivered it: None from a nullable schema is the answer
@@ -1319,6 +1641,10 @@ async def run(
 	if forms:  # model text, thinking and tool-call args can quote a secret read off a screenshot, and browser-use quotes
 		# them back in requests: the delivery repair turn quotes the reply, a schema error echoes the rejected input
 		messages = [replace(m, parts=[redact_part(p, forms) for p in m.parts]) for m in messages]
+		for message in messages:
+			if isinstance(message, ModelResponse) and message.failed_attempts:
+				# Provider errors saved on a later successful response may echo the input too.
+				message.failed_attempts = [replace(a, error=redact_forms(a.error, forms)) for a in message.failed_attempts]
 	return AgentHistoryList(status, text, output, steps, duration, usage, cost, partial, error, messages, success)
 
 

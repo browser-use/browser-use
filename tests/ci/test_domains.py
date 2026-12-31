@@ -6,8 +6,10 @@ layer: the REPL helpers refuse (worker.py), the browser blocks (Guard), the cell
 Agent run on Browser('chromium') wires all of them."""
 
 import asyncio
+import contextlib
 import http.server
 import json
+import random
 import threading
 import time
 from urllib.parse import urlsplit
@@ -16,8 +18,8 @@ import pytest
 from pydantic_ai.messages import ModelRequest, ToolReturnPart
 from websockets.sync.client import connect
 
-from browser_use import Agent, Browser
-from browser_use.domains import DomainRules, Guard, canonical_host, disallowed_tabs, sweep
+from browser_use import Agent, Browser, domains
+from browser_use.domains import DomainRules, Guard, canonical_host, disallowed_tabs, parse_url, pattern_matches, sweep
 from browser_use.repl import Repl
 from tests.ci.conftest import script
 
@@ -73,6 +75,30 @@ def test_glob_patterns():
 	assert not ok('https://sub.example.com%20@malicious.org', a)
 	assert not ok('https://anygoogle.com@evil.org', a)
 	assert ok('https://www.test.com', a) and not ok('https://www.testx.com', a)
+
+
+@pytest.mark.parametrize(
+	('pattern', 'host'),
+	[
+		('https://good.com*', 'good.com.extra.test'),
+		('goo*.com', 'good.extra.com'),
+		('https://sub*.example.com', 'sub1.extra.example.com'),
+	],
+)
+def test_partial_host_globs_stay_inside_one_label(pattern, host):
+	url = f'https://{host}/'
+	assert not ok(url, allowed=[pattern])
+	assert ok(url, prohibited=[pattern])
+
+
+def test_whole_host_and_subdomain_globs():
+	assert ok('https://good.com/', ['goo*.com'])
+	assert ok('https://sub1.example.com/', ['https://sub*.example.com'])
+	assert ok('https://a.good.com/', ['*.goo*.com'])
+	assert not ok('https://a.b.good.com/', ['*.goo*.com'])
+	assert ok('https://a.b.example.com/', ['https://*.example.com'])
+	assert not ok('https://example.com/', ['https://*.example.com'])
+	assert ok('https://a.b.example.com/', ['*'])
 
 
 def test_glob_edge_cases():
@@ -141,6 +167,131 @@ def test_large_lists_and_sets_keep_patterns():
 	assert not ok('https://mail.google.com', prohibited=p) and ok('https://blocked100.com', prohibited=p)
 	a = [f'allowed{i}.com' for i in range(100)]
 	assert ok('https://www.allowed0.com', a) and ok('https://allowed99.com', a) and not ok('https://example.com', a)
+
+
+@pytest.mark.parametrize('option', ['allowed', 'prohibited'])
+def test_bare_hosts_are_canonicalized_once_per_rules(monkeypatch, option):
+	"""Every check canonicalized every pattern again: 46 ms per URL against 10k bare hosts."""
+	calls = []
+	real = domains.canonical_host
+	monkeypatch.setattr(domains, 'canonical_host', lambda host: calls.append(host) or real(host))
+	patterns = [f'site{i}.com' for i in range(50)]
+	rules = DomainRules.of(patterns) if option == 'allowed' else DomainRules.of(prohibited=patterns)
+	rules.blocked('https://other.com/')
+	calls.clear()
+	assert (rules.blocked('https://www.site49.com/') is None) == (option == 'allowed')
+	assert calls == ['www.site49.com']  # the URL's own host only
+
+
+def test_later_malformed_host_does_not_break_an_earlier_match():
+	assert DomainRules.of(['example.com', 'a\x00.1']).blocked('https://example.com/') is None
+
+
+def test_the_bare_host_lookup_agrees_with_pattern_matches():
+	bare = ['example.com', ' Example.ORG. ', 'mail.example.net', 'a.co.uk', 'localhost', 'port.com:', 'faß.de', '0x7f.1', '::1',
+			'[2001:db8::1]', '.dot.com', 'com.', '.']  # fmt: skip
+	other = ['*.example.com', 'https://example.com', 'localhost:8080', 'ftp://*']
+	hosts = ['example.com', 'example.org', 'mail.example.net', 'a.co.uk', 'localhost', 'port.com', 'xn--fa-hia.de', '127.0.0.1',
+			 'example%2ecom', 'example。com.', 'example.com@evil.org', 'evil.org@example.com', 'example.com%2eevil.org',
+			 '[::1]', '[2001:db8::1]', 'dot.com', '.dot.com', 'com', 'net', 'notexample.com', 'a.' * 130 + 'example.com', 'example.com.evil.io', '.', 'x..']  # fmt: skip
+	hosts += [f'{sub}.{h}' for sub in ('www', 'a.b') for h in hosts if '[' not in h]
+	urls = [f'{scheme}://{h}{port}/' for scheme in ('http', 'https', 'ftp') for h in hosts for port in ('', ':8080')]
+	for patterns in [[p] for p in bare] + [bare, *([*bare, p] for p in other)]:
+		allowed, prohibited = DomainRules.of(patterns), DomainRules.of(prohibited=patterns)
+		for url in urls:
+			u = parse_url(url)
+			assert u is not None, url
+			assert (allowed.blocked(url) is None) == any(pattern_matches(p, u) for p in patterns), (patterns, url)
+			assert (prohibited.blocked(url) is not None) == any(pattern_matches(p, u, True) for p in patterns), (patterns, url)
+
+
+@pytest.mark.parametrize('change', ['list', 'field'])
+def test_rules_changed_after_a_check_are_not_answered_from_a_stale_index(change):
+	"""The index was built once per instance: a host prohibited after the first check still opened."""
+	patterns = ['a.test']
+	rules = DomainRules(prohibited=patterns) if change == 'list' else DomainRules(prohibited=('a.test',))  # type: ignore[arg-type]
+	assert rules.blocked('https://evil.test/') is None
+	if change == 'list':
+		patterns.append('evil.test')
+	else:
+		object.__setattr__(rules, 'prohibited', ('a.test', 'evil.test'))
+	assert rules.blocked('https://evil.test/') == 'blocked: evil.test is in prohibited_domains (a.test, evil.test)'
+
+
+def _scan_blocked(rules: DomainRules, url: str) -> str | None:
+	"""DomainRules.blocked before the index (68dd14f) for a URL with a host: every pattern through pattern_matches."""
+	u = parse_url(url)
+	assert u is not None
+	if rules.allowed:
+		ok = any(pattern_matches(p, u) for p in rules.allowed)
+		return None if ok else f'blocked: {u.host} is not in allowed_domains ({rules._list(rules.allowed)})'
+	if any(pattern_matches(p, u, subdomains=True) for p in rules.prohibited):
+		return f'blocked: {u.host} is in prohibited_domains ({rules._list(rules.prohibited)})'
+	return None
+
+
+def test_indexed_decisions_match_the_pattern_scan_on_random_rules():
+	"""Random hosts, patterns and URLs: the indexed blocked() gives the scan's answer, message or exception."""
+	rng = random.Random(6797)
+	labels = ['a', 'b', 'www', 'com', 'uk', 'Example', 'EXAMPLE', 'xn--fa-hia', 'faß', 'ｅｘａｍｐｌｅ', '127', '0', '1', '0x7f', '１',
+			  '', '%2e', 'a%2eb', 'localhost', 'x\x00', '٣']  # fmt: skip
+	literals = ['[::1]', '[2001:db8::1]', '::1', '127.0.0.1', '0x7f.1', '127.1']
+
+	def host() -> str:
+		if rng.random() < 0.08:
+			return rng.choice(literals)
+		h = ''.join(rng.choice(labels) + rng.choice(['.', '.', '.', '。', '．']) for _ in range(rng.randint(0, 3)))
+		return h + rng.choice(labels) + ('.' if rng.random() < 0.1 else '')
+
+	def pattern() -> str:
+		h, r = host(), rng.random()
+		if r < 0.05:
+			return rng.choice(['*.', '*', 'w*.']) + h
+		if r < 0.08:
+			return rng.choice(['http', 'https', 'ftp', 'http*']) + '://' + h + rng.choice(['', '/', '/p', '/*'])
+		if r < 0.11:
+			return h + rng.choice([':80', ':443', ':8080', ':'])
+		return f' {h.upper()} ' if r < 0.16 else h
+
+	def outcome(check, rules, url):
+		try:
+			return check(rules, url)
+		except Exception as e:
+			return type(e), str(e)
+
+	checks = indexed = 0
+	for _ in range(200):
+		patterns = tuple(pattern() for _ in range(rng.choice([1, 2, 3, 9, 30])))
+		if rng.random() < 0.6:  # mostly lists the index takes
+			patterns = tuple(p for p in patterns if '*' not in p and '://' not in p and not p.strip().endswith(':')) or ('a.com',)
+		option = rng.choice(['allowed', 'prohibited'])
+
+		def fresh() -> DomainRules:
+			return DomainRules(patterns) if option == 'allowed' else DomainRules(prohibited=patterns)
+
+		warm = fresh()
+		urls = [
+			f'{rng.choice(["http", "https", "HTTPS", "ftp", "ws", "chrome"])}://{rng.choice(["", "", "u@", "a.com@", "u:p@"])}'
+			f'{(h if ":" not in h or h.startswith("[") else f"[{h}]")}{rng.choice(["", ":80", ":443", ":8080"])}/'
+			for h in [host() for _ in range(8)]
+		]
+		listed = [domains._split_port(rng.choice(patterns).strip())[0] for _ in range(3)]
+		urls += [
+			f'{rng.choice(["http", "https"])}://{sub}{h}{rng.choice(["", ":80", ":8080"])}/'
+			for h in listed
+			for sub in ('', 'www.', 'x.')
+		]
+		for url in urls:
+			if not isinstance(
+				outcome(lambda _, url: parse_url(url), None, url), domains.Url
+			):  # blocked() stops before the patterns
+				continue
+			expected = outcome(_scan_blocked, fresh(), url)
+			assert outcome(DomainRules.blocked, warm, url) == expected, (option, patterns, url)
+			assert outcome(DomainRules.blocked, fresh(), url) == expected, (option, patterns, url)
+			checks += 1
+		indexed += warm._bare_hosts() is not None
+	assert checks > 3000 and indexed > 100
 
 
 # 0.x test_ip_blocking.py
@@ -244,6 +395,22 @@ def test_scheme_patterns_compare_hosts_not_string_prefixes():
 	)
 	glob = ['https://*.example.com/*']
 	assert ok('https://a.example.com/x', glob) and not ok('https://evil.com/.example.com/', glob)
+
+
+@pytest.mark.parametrize(
+	('pattern', 'matching', 'other'),
+	[
+		('example.test/', 'https://example.test/any', 'https://other.test/'),
+		('*.example.test/docs', 'http://a.b.example.test/docs/1', 'https://example.test/news'),
+		('localhost:8080/*/edit', 'http://localhost:8080/a/edit', 'http://localhost:8081/a/edit'),
+		('example.test/redirect://next', 'https://example.test/redirect://next', 'https://example.test/'),
+	],
+)
+def test_scheme_less_paths(pattern, matching, other):
+	assert ok(matching, [pattern])
+	assert not ok(other, [pattern])
+	assert not ok(matching, prohibited=[pattern])
+	assert ok(other, prohibited=[pattern])
 
 
 def test_dot_segments_cannot_escape_a_path_prefix():
@@ -431,6 +598,46 @@ async def test_attach_mode_sweeps_a_tab_the_agent_used_and_left_in_one_cell(daem
 			cdp('Target.closeTarget', targetId=tab)
 	assert urls[a] == 'about:blank' and len(notes) == 1 and a[:8] in notes[0]
 	assert urls[c] == f'{site["evil"]}/c' and urls[b] == f'{site["allowed"]}/b'
+
+
+async def test_attach_mode_sweeps_a_tab_the_agent_opened_with_new_tab_and_left(daemon, site, tmp_path, monkeypatch):
+	"""browser-harness 0.1.14 opens and switches tabs in the daemon (meta new_tab / switch_tab), with no
+	Target.createTarget or attachToTarget through the worker's cdp(), so the tabs file missed them: a tab the agent
+	opened with new_tab(), sent to a disallowed page and left in one cell was never swept."""
+	from functools import partial
+
+	from browser_use.browser.browser import _daemon_cdp
+
+	cdp = partial(_daemon_cdp, daemon['BU_NAME'])
+	b = cdp('Target.createTarget', url=f'{site["allowed"]}/b')['targetId']
+	tabs = tmp_path / 'tabs'
+	repl = Repl(tmp_path, {**daemon, 'BU_DOMAINS': RULES.to_json(), 'BU_TABS_FILE': str(tabs)})
+	opened = None
+	try:
+		code = (
+			f'opened = new_tab({site["allowed"] + "/a"!r}); wait_for_load(); js("location.href = {site["evil"] + "/escaped"!r}"); '
+			f'wait(1); switch_tab({b!r}); print(opened)'
+		)
+		r = await repl.call('exec', code, 30)
+		assert r['error'] is None, r
+		opened = r['output'].split()[-1]
+		monkeypatch.setenv('BU_NAME', daemon['BU_NAME'])
+		browser = Browser('chrome', allowed_domains=['allowed.localhost'])
+		browser._tabs_file, browser._user_tabs = str(tabs), {}
+		notes = await asyncio.to_thread(browser._sweep)
+		for _ in range(50):  # the reset commits shortly after Page.navigate returns
+			urls = {t['targetId']: t['url'] for t in cdp('Target.getTargets')['targetInfos']}
+			if urls.get(opened) == 'about:blank':
+				break
+			await asyncio.sleep(0.1)
+	finally:
+		await repl.close()
+		for tab in (b, opened):  # the browser is shared with later tests
+			if tab:
+				with contextlib.suppress(RuntimeError):
+					cdp('Target.closeTarget', targetId=tab)
+	assert opened in tabs.read_text().split() and b in tabs.read_text().split()
+	assert urls[opened] == 'about:blank' and len(notes) == 1 and opened[:8] in notes[0], (urls, notes)
 
 
 async def test_the_kept_tabs_are_taken_once_per_browser(monkeypatch):
@@ -778,3 +985,23 @@ async def test_guard_reconnects_after_its_connection_drops(chrome, daemon, site,
 		await repl.close()
 		guard.close()
 	assert guard._ws is None and blocks == 1 and evil_hits() == []
+
+
+@pytest.mark.parametrize('host', ['absent.test', 'x.' * 130 + 'absent.test'])
+def test_fallback_checks_each_pattern_once(monkeypatch, host):
+	calls = []
+	real = domains.pattern_matches
+
+	def record(pattern, url, subdomains):
+		calls.append(pattern)
+		return real(pattern, url, subdomains)
+
+	monkeypatch.setattr(domains, 'pattern_matches', record)
+	patterns = [f'site{i}.test' for i in range(10)]
+	if host == 'absent.test':
+		patterns.append('*.other.test')
+	rules = DomainRules.of(patterns)
+	for _ in range(2):
+		calls.clear()
+		assert rules.blocked(f'https://{host}/')
+		assert calls == patterns
