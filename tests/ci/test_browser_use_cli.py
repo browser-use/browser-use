@@ -68,6 +68,29 @@ def test_the_cli_extra_still_resolves():
 	assert extras['cli'] == []
 
 
+def test_upgrade_hint_names_a_newer_post_release(monkeypatch):
+	"""issue: _key ignored .postN and .devN, so PyPI's 1.0.12.post1 compared equal to the installed 1.0.12 and the upgrade
+	line never appeared; PEP 440's order decides, for every version PyPI serves."""
+	from browser_use import update_check
+
+	order = ['1.0.3.dev1', '1.0.3a1', '1.0.3b2', '1.0.3rc1', '1.0.3', '1.0.3.post1.dev2', '1.0.3.post1']
+	keys = [update_check._key(v) for v in order]
+	assert keys == sorted(keys) and len(set(keys)) == len(keys)
+	# a post release of a two-part version is still after it: 1.0.post0 is not 1.0 (cubic: a key of 0 made them equal)
+	assert update_check._key('1.0') < update_check._key('1.0.post0') < update_check._key('1.0.post1')
+	# and nothing that is not a version gets a key, including a valid prefix with a mangled suffix (a non-anchored
+	# regex took '1.0.3.post1garbage' for '1.0.3.post1')
+	assert all(update_check._key(v) is None for v in ('unknown', '1.0.3.post1garbage', '1.0.3.post1-x', ''))
+
+	monkeypatch.delenv('CI', raising=False)
+	monkeypatch.delenv('BROWSER_USE_NO_UPDATE_CHECK', raising=False)
+	monkeypatch.setattr('browser_use.utils.get_browser_use_version', lambda: '1.0.12')
+	monkeypatch.setattr('browser_use.utils.get_install_source', lambda: 'pip')
+	monkeypatch.setattr(update_check, '_latest', lambda: '1.0.12.post1')
+	hint = update_check.upgrade_hint(ValueError('boom'))
+	assert '1.0.12.post1 is out (you have 1.0.12)' in hint
+
+
 def test_browser_use_doctor_help_prints_browser_use_usage():
 	result = _run_browser_use_cli('doctor', '--help')
 

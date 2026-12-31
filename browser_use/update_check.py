@@ -71,12 +71,33 @@ def upgrade_command() -> str:
 
 
 def _key(v: str) -> tuple[int, ...] | None:
-	"""1.0.3rc1 < 1.0.3 < 1.0.10; None for 'unknown'."""
-	m = re.match(r'(\d+)\.(\d+)(?:\.(\d+))?(?:(a|b|rc)(\d+))?', v)
+	"""1.0.3.dev1 < 1.0.3a1 < 1.0.3b2 < 1.0.3rc1 < 1.0.3 < 1.0.3.post1.dev2 < 1.0.3.post1; None for 'unknown'. The
+	post/dev suffixes matter: without them 1.0.3 and 1.0.3.post1 compared equal, so a newer post release never produced
+	the upgrade line. PEP 440's order, for the versions PyPI serves; a version that is not one of them (a mangled
+	suffix, a stray word) is None, never a prefix match."""
+	# anchored: a prefix match would take '1.0.3.post1garbage' for '1.0.3.post1' and compare a version PyPI never served
+	m = re.match(
+		r'(\d+)\.(\d+)(?:\.(\d+))?(?:(a|b|rc)(\d+))?(?:[-.]?(?:post|rev|r)(\d+))?(?:[-.]?dev(\d+))?(?:\+[a-z0-9]+(?:[.-][a-z0-9]+)*)?$',
+		v,
+		re.I,
+	)
 	if not m:
 		return None
-	major, minor, patch, pre, n = m.groups()
-	return (int(major), int(minor), int(patch or 0), {'a': 0, 'b': 1, 'rc': 2}.get(pre or '', 3), int(n or 0))
+	major, minor, patch, pre, pre_n, post, dev = m.groups()
+	# pre: a dev release of a plain version sorts below every pre release of it (1.0.3.dev1 < 1.0.3a1); a dev release of a
+	# pre release sorts below that pre release (1.0.3rc1.dev1 < 1.0.3rc1): the dev flag, read after pre, decides that one
+	pre_rank = -1 if dev and not pre and not post else {'a': 0, 'b': 1, 'rc': 2}.get((pre or '').lower(), 3)
+	return (
+		int(major),
+		int(minor),
+		int(patch or 0),
+		pre_rank,
+		int(pre_n or 0),
+		# -1, not 0: 1.0.post0 is a release after 1.0, not the same version, and a key of 0 made them equal
+		-1 if post is None else int(post),
+		0 if dev else 1,  # a dev release sorts below its own release
+		int(dev or 0),
+	)
 
 
 def _latest() -> str | None:
