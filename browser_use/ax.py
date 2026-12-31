@@ -613,6 +613,8 @@ class AxHelpers:
 						# Chrome flags aria-disabled too, but only native disabled stops input: those are never focusable.
 						'disabled' if prop(n, 'disabled') and not prop(n, 'focusable') else '',
 						'focused' if prop(n, 'focused') else '',
+						# Chrome returns the string 'false' too, so only an explicit 'true' is invalid.
+						'invalid' if prop(n, 'invalid') == 'true' else '',
 					]
 					if s
 				]
