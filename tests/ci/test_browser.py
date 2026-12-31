@@ -565,6 +565,25 @@ async def test_unwritable_live_view_output_does_not_fail_browser_start(cloud, mo
 	assert env['BU_NAME'] and stops(cloud) == ['/browsers/b1']
 
 
+async def test_incomplete_create_response_still_stops_the_new_cloud_browser(cloud, monkeypatch):
+	real = browser_mod._cloud
+
+	def incomplete(path, method='GET', body=None):
+		response = real(path, method, body)
+		if method == 'POST' and path == '/browsers':
+			response.pop('cdpUrl')
+		return response
+
+	browser = Browser()
+	await browser.start()
+	await browser.stop()
+	monkeypatch.setattr(browser_mod, '_cloud', incomplete)
+	with pytest.raises(KeyError, match='cdpUrl'):
+		await browser.start()
+	assert stops(cloud) == ['/browsers/b1', '/browsers/b2']
+	assert browser not in browser_mod._LIVE
+
+
 async def test_cancelled_start_still_stops_the_cloud_browser(cloud, monkeypatch):
 	"""Roast C1: cancelling start() during the POST left the created browser untracked (billed, never stopped)."""
 	import asyncio

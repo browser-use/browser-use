@@ -1056,7 +1056,9 @@ class Browser:
 	def _create(self, body: dict) -> None:
 		self._cloud_key = self._model_key()  # before the POST: a create that outlives stop() is stopped with it (_stop_late)
 		info = _cloud('/browsers', 'POST', body, *self._cloud_key)
-		self.id, self.live_url, self.cloud_cdp_url, self.stopped = info['id'], info.get('liveUrl'), info['cdpUrl'], False
+		# Own the new browser before reading connection details: even a missing cdpUrl must trigger a stop.
+		self.id, self.stopped = info['id'], False
+		self.live_url, self.cloud_cdp_url = info.get('liveUrl'), info['cdpUrl']
 		# Never log live_url or the whole id: each grants control of the browser (the id is its CDP hostname)
 		proxy = f'{self.proxy} proxy' if self.proxy else 'no proxy'
 		logger.info(
