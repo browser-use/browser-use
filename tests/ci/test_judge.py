@@ -111,6 +111,20 @@ def test_trace_preserves_the_tail_of_nested_tool_results_but_not_arguments():
 	assert len(output) <= MAX_PART_CHARS
 
 
+@pytest.mark.parametrize('nested', [False, True])
+def test_tool_arguments_that_look_like_return_parts_keep_the_argument_cut(nested):
+	from pydantic_ai.messages import ModelResponse, ToolCallPart
+
+	from browser_use.agent.judge import MAX_PART_CHARS, trace
+
+	text = 'x' * MAX_PART_CHARS + 'end of argument'
+	record = {'part_kind': 'tool-return', 'content': text}
+	args = {'rows': [record]} if nested else record
+	message = ModelResponse(parts=[ToolCallPart('save', args)])
+	cut = json.loads(trace([message]))['parts'][0]['args']
+	assert (cut['rows'][0] if nested else cut)['content'] == f'{text[:MAX_PART_CHARS]}... [{len(text)} chars]'
+
+
 async def test_a_responses_model_is_judged_streamed_at_low_effort(monkeypatch):
 	"""A gateway bu-* alias has no effort in the loop's settings (its own applies): the judge asks for low."""
 	from types import SimpleNamespace
