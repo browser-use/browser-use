@@ -597,6 +597,7 @@ class Browser:
 		*,
 		profile: str | None = None,
 		headless: bool | None = None,
+		software_compositing: bool = False,
 		user_data_dir: str | Path | None = None,
 		executable_path: str | None = None,
 		local: bool = False,
@@ -642,6 +643,8 @@ class Browser:
 			raise ValueError(f'cloud_timeout must be whole minutes from 1 to 240, not {cloud_timeout!r}')
 		if not isinstance(captcha_solver, bool):
 			raise TypeError(f'captcha_solver must be True or False, not {captcha_solver!r}')
+		if not isinstance(software_compositing, bool):
+			raise TypeError(f'software_compositing must be True or False, not {software_compositing!r}')
 		if os.environ.get('BROWSER_USE_ALLOWED_DOMAINS', '').strip():  # silently ignored, the browser went anywhere
 			raise RuntimeError(
 				removed(
@@ -656,6 +659,7 @@ class Browser:
 		)
 		for option, value, ok in (
 			('headless', headless is not None, launches),
+			('software_compositing', software_compositing, launches),
 			('executable_path', executable_path, launches),
 			('user_data_dir', user_data_dir, self.kind == 'chromium'),
 			('profile', profile is not None, self.kind == 'chrome'),
@@ -687,6 +691,7 @@ class Browser:
 		self.use_cloud = self.kind == 'cloud'
 		self.chrome_profile, self.headless, self.user_data_dir = profile, headless, user_data_dir
 		self.executable_path = executable_path
+		self.software_compositing = software_compositing
 		self.keep_alive, self.live_view, self.captcha_solver = keep_alive, live_view, captcha_solver
 		proxy = cloud_proxy_country_code.lower() if cloud_proxy_country_code else None  # the API takes 'de', rejects 'DE'
 		self.profile, self.proxy, self.timeout = cloud_profile_id, proxy, cloud_timeout or 60
@@ -998,6 +1003,7 @@ class Browser:
 					self._local.start,
 					executable_path=self.executable_path,
 					headless=self.headless,
+					software_compositing=self.software_compositing,
 					user_data_dir=self.user_data_dir,
 					profile=self.chrome_profile,
 				)

@@ -277,8 +277,26 @@ def test_profile_copy_keeps_logins_and_skips_caches_and_locks(tmp_path):
 	assert (root / 'Profile 1' / 'Cache' / 'blob').exists()  # the source is never changed
 
 
+@pytest.mark.parametrize('enabled', [False, True])
+async def test_software_compositing_is_opt_in_at_launch(monkeypatch, enabled):
+	argv = []
+
+	def launch(self, binary, args):
+		argv.extend(args)
+		raise RuntimeError('stopped at launch')
+
+	monkeypatch.setattr(_local, 'find_binary', lambda *a, **k: 'chrome')
+	monkeypatch.setattr(_local.LocalBrowser, '_launch', launch)
+	browser = Browser('chromium', headless=True, software_compositing=True) if enabled else Browser('chromium', headless=True)
+	with pytest.raises(RuntimeError, match='stopped at launch'):
+		await browser.start()
+	assert ('--disable-gpu-compositing' in argv) == enabled
+	assert '--disable-gpu' not in argv and argv[-1] == 'about:blank'
+
+
 def test_profile_copy_launches_in_chrome_with_the_real_keychain(tmp_path):
-	args = _local.chrome_args(tmp_path, headless=False, fresh=False, profile_directory='Profile 1')
+	args = _local.chrome_args(tmp_path, headless=False, fresh=False, profile_directory='Profile 1', software_compositing=True)
+	assert '--disable-gpu-compositing' in args
 	assert '--profile-directory=Profile 1' in args and '--use-mock-keychain' not in args
 	assert '--password-store=basic' not in args and '--headless=new' not in args
 
@@ -1003,7 +1021,8 @@ async def test_two_fresh_browsers_run_side_by_side(chrome_binary):
 		await asyncio.gather(*(b.stop() for b in browsers))
 
 
-async def test_chrome_profile_copy_carries_its_logins(chrome_binary, tmp_path, monkeypatch):
+@pytest.mark.parametrize('software_compositing', [False, True])
+async def test_chrome_profile_copy_carries_its_logins(chrome_binary, tmp_path, monkeypatch, software_compositing):
 	"""Browser('chrome', profile=...) launches on a copy: Chrome 136+ refuses remote debugging on the real dir."""
 	from browser_harness import _ipc as ipc
 	from websockets.sync.client import connect
@@ -1023,10 +1042,13 @@ async def test_chrome_profile_copy_carries_its_logins(chrome_binary, tmp_path, m
 		owner.proc.wait(20)
 	finally:
 		owner.stop()
-	assert (src / 'Profile 1' / 'Cookies').exists()
+	cookie_file = src / 'Profile 1' / ('Network/Cookies' if sys.platform == 'win32' else 'Cookies')
+	assert cookie_file.exists()
 
 	monkeypatch.setattr(_local, 'chrome_user_data_dir', lambda: src)
-	browser = Browser('chrome', profile='Profile 1', headless=True, executable_path=chrome_binary)
+	browser = Browser(
+		'chrome', profile='Profile 1', headless=True, executable_path=chrome_binary, software_compositing=software_compositing
+	)
 	env = await browser.start()
 	try:
 		assert browser._local is not None and browser._local.user_data_dir == browser._local.tmp / 'profile'
@@ -1039,7 +1061,7 @@ async def test_chrome_profile_copy_carries_its_logins(chrome_binary, tmp_path, m
 		copy = browser._local.tmp
 	finally:
 		await browser.stop()
-	assert not copy.exists() and (src / 'Profile 1' / 'Cookies').exists()
+	assert not copy.exists() and cookie_file.exists()
 
 
 async def test_a_kept_user_data_dir_keeps_its_cookies_across_a_normal_stop(chrome_binary, tmp_path):

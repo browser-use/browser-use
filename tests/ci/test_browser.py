@@ -68,6 +68,9 @@ def test_browser_kinds_and_their_0x_aliases():
 		({'headless': False}, r'Browser\(\) \(a cloud browser\) does not take headless='),
 		({'kind': 'chrome', 'headless': True}, "Browser\\('chromium', ...\\) launches"),
 		({'kind': 'chrome', 'executable_path': '/x'}, 'executable_path'),
+		({'software_compositing': True}, 'software_compositing'),
+		({'kind': 'chrome', 'software_compositing': True}, 'software_compositing'),
+		({'cdp_url': 'http://x', 'software_compositing': True}, 'software_compositing'),
 		({'kind': 'chrome', 'user_data_dir': '/x'}, 'user_data_dir'),
 		({'kind': 'chromium', 'profile': 'Work'}, "Browser\\('chrome', profile=...\\)"),
 		({'kind': 'chromium', 'cloud_profile_id': 'p'}, 'cloud profiles'),
@@ -77,6 +80,11 @@ def test_browser_kinds_and_their_0x_aliases():
 def test_browser_options_that_do_not_fit_the_kind_raise_before_start(kwargs, match):
 	with pytest.raises(ValueError, match=match):
 		Browser(**kwargs)
+
+
+def test_software_compositing_requires_a_boolean():
+	with pytest.raises(TypeError, match='software_compositing'):
+		Browser('chromium', software_compositing='false')
 
 
 def test_chromes_default_profile_dir_is_refused_as_user_data_dir():

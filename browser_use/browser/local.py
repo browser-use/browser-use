@@ -329,7 +329,9 @@ def has_display() -> bool:
 	return _has_local_gui()
 
 
-def chrome_args(user_data_dir: Path, *, headless: bool, fresh: bool, profile_directory: str | None = None) -> list[str]:
+def chrome_args(
+	user_data_dir: Path, *, headless: bool, fresh: bool, profile_directory: str | None = None, software_compositing: bool = False
+) -> list[str]:
 	args = [f'--user-data-dir={user_data_dir}', '--remote-debugging-port=0', '--no-first-run', '--no-default-browser-check']
 	args.append('--allow-pre-commit-input')  # 0.x and Playwright: keys and clicks reach a tab that has not painted yet
 	# 0.x and Playwright: a page the agent is not looking at (a background tab; any tab of a headed window that is
@@ -351,6 +353,8 @@ def chrome_args(user_data_dir: Path, *, headless: bool, fresh: bool, profile_dir
 		args.append('--disable-sync')  # passwords to the account and from there into the real profile
 	if headless:
 		args += ['--headless=new', '--window-size=1440,900']
+	if software_compositing:
+		args.append('--disable-gpu-compositing')
 	if sys.platform.startswith('linux') and (
 		os.geteuid() == 0 or Path('/.dockerenv').exists() or Path('/run/.containerenv').exists()
 	):
@@ -397,20 +401,26 @@ class LocalBrowser:
 		*,
 		executable_path: str | None = None,
 		headless: bool | None = None,
+		software_compositing: bool = False,
 		user_data_dir: str | Path | None = None,
 		profile: str | None = None,
 	) -> str:
 		"""Launch Chrome; returns its browser websocket URL. profile: copy that Chrome profile into a temp dir first.
 		user_data_dir: a dedicated dir that is kept (default: a temp dir deleted on stop)."""
 		try:
-			return self._start(executable_path, headless, user_data_dir, profile)
+			return self._start(executable_path, headless, user_data_dir, profile, software_compositing)
 		except BaseException:
 			if self._stopped:  # stop() ran mid-start: a profile copy still running in this thread recreated the dir
 				self._remove_tmp()
 			raise
 
 	def _start(
-		self, executable_path: str | None, headless: bool | None, user_data_dir: str | Path | None, profile: str | None
+		self,
+		executable_path: str | None,
+		headless: bool | None,
+		user_data_dir: str | Path | None,
+		profile: str | None,
+		software_compositing: bool,
 	) -> str:
 		binary = find_binary(executable_path, chrome_only=profile is not None)
 		headless = not has_display() if headless is None else headless
@@ -425,7 +435,9 @@ class LocalBrowser:
 			udd.mkdir(parents=True, exist_ok=True)
 			(udd / 'DevToolsActivePort').unlink(missing_ok=True)  # a stale one from an earlier run
 		self.user_data_dir = udd
-		args = chrome_args(udd, headless=headless, fresh=profile is None, profile_directory=directory)
+		args = chrome_args(
+			udd, headless=headless, fresh=profile is None, profile_directory=directory, software_compositing=software_compositing
+		)
 		try:
 			return self._launch(binary, args)
 		except RuntimeError as e:  # Linux without user namespaces or a setuid sandbox helper (some CI runners, VMs)
