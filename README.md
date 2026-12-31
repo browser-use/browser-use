@@ -167,6 +167,7 @@ print(agent.run_sync().final_result())  # in async code: result = await agent.ru
 | `Browser('chrome', profile='Work')` | a new Chrome on a temporary copy of your Chrome profile `Work` (sync off); your Chrome can stay open, except on Windows |
 
 Other models: `ChatAnthropic`, `ChatGoogle` (both built in), or any Pydantic AI model string such as `llm='groq:llama-3.3-70b-versatile'` (after `pip install 'pydantic-ai-slim[groq]'`).
+Or an OpenAI-compatible router such as Jarbird: `ChatOpenAI('anthropic/claude-sonnet-5.6', base_url='https://jarbird.com/api/v1')` with `OPENAI_API_KEY` set to your Jarbird key. Ordinary relays can see non-ZDR prompts, while `provider.zdr: true` pins sensitive calls to OpenRouter (https://jarbird.com/safety/).
 
 - **Typed results:** `Agent(task, output_model_schema=MyModel)` then `result.structured_output`.
 - **Uploads:** put files in `Agent(task, workspace=...)` and name them in the task; the agent sets them on file inputs with `upload_file(selector, path)`, also on cloud browsers (any size).
