@@ -1079,6 +1079,108 @@ async def test_start_after_a_cancelled_stop_never_overlaps_its_stop_thread(cloud
 	assert stops(cloud) == ['/browsers/b1', '/browsers/b2'] and not browser_mod._LIVE
 
 
+async def test_a_cancelled_stop_clears_the_old_session_before_the_next_start(cloud, monkeypatch, tmp_path):
+	"""A stop() cancelled mid-teardown skipped the reset after its await: the next start() must still clear the old
+	session's download records, JSON page copies and fetched paths instead of leaking them into the new one."""
+	import asyncio
+	import threading
+
+	patching, release = threading.Event(), threading.Event()
+	real = browser_mod._cloud
+
+	def fake(path, method='GET', body=None):
+		if method == 'PATCH':
+			patching.set()
+			release.wait(10)
+		return real(path, method, body)
+
+	monkeypatch.setattr(browser_mod, '_cloud', fake)
+	browser = Browser()
+	await browser.start()
+	log = tmp_path / 'downloads.jsonl'
+	page, copy = {'json_page': 'https://httpbin.org/cookies'}, {'name': 'cookies.json', 'url': 'https://httpbin.org/cookies.json'}
+	log.write_text(''.join(json.dumps(r) + '\n' for r in (page, copy)))
+	browser.note_downloads(log)
+	browser._fetched.add('https://files.example/data.json')
+	assert len(browser._download_records) == 2 and browser.json_page_copies == {'cookies.json'}
+	task = asyncio.ensure_future(browser.stop(downloads_dir=tmp_path / 'downloads'))
+	assert await asyncio.to_thread(patching.wait, 10)
+	task.cancel()
+	with pytest.raises(asyncio.CancelledError):
+		await task
+	starting = asyncio.ensure_future(browser.start())
+	await asyncio.sleep(0.1)
+	release.set()
+	await starting
+	assert stops(cloud) == ['/browsers/b1']
+	assert browser.id == 'b2'
+	assert browser._download_records == [] and browser.json_page_copies == set() and browser._fetched == set()
+	await browser.stop()
+
+
+async def test_a_cancelled_post_stop_download_fetch_still_clears_the_old_session(cloud, monkeypatch, tmp_path):
+	"""A cancel while stop() copied the last downloads runs after the stop thread: no _stopping is left to await,
+	so the old session's state must still be cleared before the next start()."""
+	import asyncio
+
+	post_fetch, calls = asyncio.Event(), []
+
+	async def fake_fetch(dest, skip, out, browser_id, deadline=None):
+		calls.append(browser_id)
+		if len(calls) == 2:  # the pre-stop pass returns at once; this one is the post-stop copy
+			post_fetch.set()
+			await asyncio.Event().wait()
+
+	browser = Browser()
+	await browser.start()
+	monkeypatch.setattr(browser, '_fetch_downloads', fake_fetch)
+	log = tmp_path / 'downloads.jsonl'
+	page, copy = {'json_page': 'https://httpbin.org/cookies'}, {'name': 'cookies.json', 'url': 'https://httpbin.org/cookies.json'}
+	log.write_text(''.join(json.dumps(r) + '\n' for r in (page, copy)))
+	browser.note_downloads(log)
+	browser._fetched.add('https://files.example/data.json')
+	task = asyncio.ensure_future(browser.stop(downloads_dir=tmp_path / 'downloads'))
+	await asyncio.wait_for(post_fetch.wait(), 10)
+	task.cancel()
+	with pytest.raises(asyncio.CancelledError):
+		await task
+	assert browser.id is None
+	assert browser._download_records == [] and browser.json_page_copies == set() and browser._fetched == set()
+	await browser.start()
+	assert browser.id == 'b2'
+	assert browser._download_records == [] and browser.json_page_copies == set() and browser._fetched == set()
+	await browser.stop()
+
+
+async def test_a_failed_cloud_stop_retried_by_start_clears_the_old_session(cloud, monkeypatch, tmp_path):
+	"""A cloud stop that failed keeps its id and state for a retry; when start() stops it for good, the new browser
+	must not inherit the old session's downloads or JSON page copies."""
+
+	real, patches = browser_mod._cloud, []
+
+	def fake(path, method='GET', body=None):
+		if method == 'PATCH':
+			patches.append(path)
+			if len(patches) <= 3:  # the first stop() tries three times and fails
+				raise RuntimeError('cloud stop failed')
+		return real(path, method, body)
+
+	monkeypatch.setattr(browser_mod, '_cloud', fake)
+	browser = Browser()
+	await browser.start()
+	log = tmp_path / 'downloads.jsonl'
+	page, copy = {'json_page': 'https://httpbin.org/cookies'}, {'name': 'cookies.json', 'url': 'https://httpbin.org/cookies.json'}
+	log.write_text(''.join(json.dumps(r) + '\n' for r in (page, copy)))
+	browser.note_downloads(log)
+	browser._fetched.add('https://files.example/data.json')
+	await browser.stop()
+	assert browser.id == 'b1' and browser._download_records and browser.json_page_copies == {'cookies.json'}
+	await browser.start()
+	assert browser.id == 'b2'
+	assert browser._download_records == [] and browser.json_page_copies == set() and browser._fetched == set()
+	await browser.stop()
+
+
 async def test_sigterm_during_exit_cleanup_never_deadlocks(cloud, monkeypatch):
 	"""SIGTERM while atexit is stopping a browser runs the handler's _stop_all on the thread that already holds the
 	stop lock; a non-reentrant lock hung the process forever."""
