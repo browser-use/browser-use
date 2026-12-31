@@ -288,6 +288,37 @@ async def test_a_text_only_model_that_rejects_the_images_is_judged_from_the_text
 	assert [type(c) for c in sent] == [list, str]
 
 
+async def test_failed_text_only_judge_retry_counts_usage_and_cost(tmp_path):
+	from pydantic_ai import BinaryContent
+	from pydantic_ai.exceptions import ModelHTTPError
+	from pydantic_ai.messages import ModelResponse, ToolCallPart
+	from pydantic_ai.models.function import FunctionModel
+	from pydantic_ai.usage import RequestUsage
+
+	sent = []
+
+	def reply(messages, info):
+		content = messages[-1].parts[-1].content
+		sent.append(type(content))
+		if isinstance(content, list):
+			raise ModelHTTPError(400, 'm', {'error': 'image input is not supported'})
+		return ModelResponse(
+			parts=[ToolCallPart('final_result', {'success': 'maybe'})],
+			usage=RequestUsage(input_tokens=41, output_tokens=6),
+			provider_details={'browser_use': {'charge_usd': '0.02'}},
+		)
+
+	a = agent(FunctionModel(reply), tmp_path)
+	a._build()
+	a._final_page = BinaryContent(b'page', media_type='image/jpeg')
+	result = AgentHistoryList('completed', 'done', 'done', 1, 1.0, {}, 0.0, None, None, [], True)
+	await a._judge(result)
+	assert sent == [list, str]
+	assert result.judgement is None
+	assert (result.usage['requests'], result.usage['input'], result.usage['output']) == (1, 41, 6)
+	assert result.cost_usd == 0.02
+
+
 async def test_the_final_page_is_taken_through_the_daemon_and_never_fails_the_run(fake_browser, tmp_path, monkeypatch):
 	import base64
 

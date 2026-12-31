@@ -173,6 +173,7 @@ async def judge_run(
 	content: list[UserContent] = [text]
 	for i, shot in enumerate(shots, 1):
 		content += [f'Screenshot {i} of {len(shots)}, oldest first.', shot]
+	retry_messages: list[ModelMessage] = []
 	with capture_run_messages() as messages:
 		try:
 			async with asyncio.timeout(JUDGE_TIMEOUT_S):
@@ -188,12 +189,14 @@ async def judge_run(
 						# a 429's body names its x-ratelimit-limit-input-images header: a rate limit, not images rejected
 						raise
 					logger.info(f'The model rejected the screenshots ({e.status_code}): judging the run from the text alone')
-					run = await judge.run(text)
+					# Each capture records only its first run. A failed retry can still report usage.
+					with capture_run_messages() as retry_messages:
+						run = await judge.run(text)
 		except Exception as e:  # a provider error, an answer that does not fit the schema, the timeout
 			# the class and HTTP status only: a provider's message can quote what it was sent
 			status = getattr(e, 'status_code', None)
 			logger.warning(f'The judge failed ({type(e).__name__}{f" {status}" if status else ""}), result.judgement is None')
-			return None, list(messages)
+			return None, [*messages, *retry_messages]
 	return Judgement.model_validate(redact(run.output.model_dump(), secrets)), run.all_messages()
 
 
