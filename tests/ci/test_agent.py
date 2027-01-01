@@ -1138,6 +1138,30 @@ async def test_upload_reaches_inputs_in_frames_and_shadow_roots(chrome, tmp_path
 		await browser.stop()
 
 
+@pytest.mark.parametrize('remote', [False, True])
+async def test_upload_takes_the_backend_node_id_the_skill_names(chrome, tmp_path, remote):
+	"""The browser-use skill (and the --cli-mcp instructions, which are that skill) says `upload_file(selector or
+	backendNodeId, path)`, but the id went into querySelector() and the call failed with 'upload_file: Uncaught'."""
+	browser = Browser(cdp_url=chrome['http'])
+	repl = Repl(tmp_path, {**await browser.start(), **({'BU_REMOTE_BROWSER': '1'} if remote else {})})
+	try:
+		(tmp_path / 'cv.txt').write_text('hello')
+		r = await repl.call(
+			'exec',
+			"new_tab('data:text/html,<input type=file id=f aria-label=CV>'); wait_for_load()\n"
+			"nodes = cdp('Accessibility.getFullAXTree')['nodes']\n"
+			"field = next(n for n in nodes if 'CV' in str(n.get('name')) and n['role']['value'] == 'button')\n"
+			"print(upload_file(field['backendDOMNodeId'], 'cv.txt'), js(\"document.getElementById('f').files[0].name\"))",
+			60,
+		)
+		assert r['error'] is None and '1 cv.txt' in r['output'], r
+		r = await repl.call('exec', "upload_file(987654, 'cv.txt')", 60)
+		assert r['error'] and 'node' in r['error'].lower() and 'Uncaught' not in r['error'], r
+	finally:
+		await repl.close()
+		await browser.stop()
+
+
 @pytest.mark.skipif(sys.platform == 'win32' or os.geteuid() == 0, reason='needs a directory this user cannot write')
 async def test_an_unwritable_workspace_fails_before_a_browser_starts(tmp_path, monkeypatch):
 	"""Only workspace.mkdir ran before browser.start(), and it passes on an existing read-only directory: a cloud browser
