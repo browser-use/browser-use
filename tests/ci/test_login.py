@@ -480,6 +480,27 @@ def test_a_key_with_whitespace_inside_never_appears_in_an_error_or_the_store(sto
 	assert 'line break' in str(raised.value) and FAKE_KEY[:20] not in str(raised.value)
 
 
+def test_a_whitespace_only_key_counts_as_missing_not_as_an_empty_key(store, monkeypatch):
+	"""A stored key of spaces cleaned to '' and was handed out as an available key: an empty Authorization header
+	and a 401, instead of the missing-key guidance a blank BROWSER_USE_API_KEY already gets."""
+	from browser_use.auth import browser_use_api_key, clean_api_key
+	from browser_use.exceptions import MissingAPIKeyError
+
+	assert clean_api_key(f'  {FAKE_KEY}\n', 'TEST') == FAKE_KEY  # surrounding whitespace is still just stripped
+	for blank in ('', '   ', '\n\t '):
+		with pytest.raises(MissingAPIKeyError) as raised:
+			clean_api_key(blank, 'TEST')
+		assert raised.value.key_reason == 'missing', blank
+	store.parent.mkdir(parents=True)
+	store.write_text(json.dumps({'browser_use': {'api_key': '   '}}))
+	with pytest.raises(MissingAPIKeyError) as raised:
+		browser_use_api_key()
+	assert raised.value.key_reason == 'missing'
+	store.write_text(json.dumps({'browser_use': {'api_key': FAKE_KEY}}))
+	monkeypatch.setenv('BROWSER_USE_API_KEY', '   ')  # a blank env var does not shadow the stored key
+	assert browser_use_api_key() == FAKE_KEY
+
+
 def test_api_key_stdin_stores_only_a_browser_use_key(store, auth_server):
 	auth_server(auto_approve=False)
 	result = _cli('login', '--api-key-stdin', stdin='sk-' + 'x' * 40)
