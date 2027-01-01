@@ -156,7 +156,7 @@ def pattern_matches(pattern: str, u: Url, subdomains: bool = False) -> bool:
 	authority, slash, path = (rest if has_scheme else p).partition('/')
 	p_host, p_port = _split_port(authority)
 	if p_port.isascii() and p_port.isdigit():  # 'example.com:0443' is port 443, as parse_url reads the URL side
-			p_port = p_port.lstrip('0') or '0'
+		p_port = p_port.lstrip('0') or '0'
 	if slash:
 		prefix = '/' + path
 		if not (fnmatchcase(u.path, prefix) if '*' in path else u.path.startswith(prefix)):
