@@ -126,7 +126,8 @@ def _login_for_key(what: str, gate: str | None = None, method: str = 'browser') 
 	with _login_lock:
 		from browser_harness.auth import stored_auth_record
 
-		if key := (stored_auth_record() or {}).get('api_key'):
+		key = (stored_auth_record() or {}).get('api_key')
+		if key and str(key).strip():  # a whitespace-only stored key is missing, so login still starts
 			return _available_key(str(key), STORED, what, gate)
 		if _login_attempted:
 			raise MissingAPIKeyError(what, gate=gate)
@@ -141,7 +142,8 @@ def _login_for_key(what: str, gate: str | None = None, method: str = 'browser') 
 			code = 130
 		except Exception as e:  # a token poll that timed out reading (TimeoutError), a reply not JSON: still the key error
 			raise MissingAPIKeyError(what, gate=gate) from e
-		if code == 0 and (key := (stored_auth_record() or {}).get('api_key')):
+		key = (stored_auth_record() or {}).get('api_key') if code == 0 else None
+		if key and str(key).strip():
 			return _available_key(str(key), STORED, what, gate)
 		raise MissingAPIKeyError(what, gate=gate)
 
