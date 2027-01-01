@@ -502,6 +502,7 @@ def test_a_whitespace_only_key_counts_as_missing_not_as_an_empty_key(store, monk
 	# ...and a whitespace-only stored key must not block automatic login: _login_for_key
 	# re-reads the store, so it has to treat blank as absent there too, not raise first.
 	from browser_use import auth, cli
+
 	store.write_text(json.dumps({'browser_use': {'api_key': '   '}}))
 	monkeypatch.delenv('BROWSER_USE_API_KEY', raising=False)
 	starts = []
