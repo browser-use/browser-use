@@ -995,3 +995,65 @@ def test_oversized_palette_image_goes_straight_to_jpeg(monkeypatch):
 )
 def test_redact_url_component_and_lowercase_escapes(encoded):
 	assert redact(f'next={encoded}', {'pw': "Ab/ @!~*'()"}) == 'next=<secret:pw>'
+
+
+def _run_pump(monkeypatch, tmp_path: Path, chunks: list[bytes], secrets: dict[str, str]) -> str:
+	from browser_use.repl import worker
+	from browser_use.repl.session import scoped_secrets
+
+	out = tmp_path / 'cell.txt'
+	stream = iter([*chunks, b''])
+	monkeypatch.setattr(worker.os, 'read', lambda _fd, _n: next(stream))
+	monkeypatch.setattr(worker.os, 'close', lambda _fd: None)
+	worker._pump(0, out, scoped_secrets(secrets))
+	return out.read_text(encoding='utf-8')
+
+
+@pytest.mark.parametrize(
+	('chunks', 'secrets', 'expected'),
+	[
+		# Prefix-overlapping secrets split across pipe reads must not redact the shorter prefix and leak the suffix.
+		(
+			[b'alice', b'_s3cr3t_pw\n'],
+			{'user': 'alice', 'pass': 'alice_s3cr3t_pw'},
+			'<secret:pass>\n',
+		),
+		# Same prefix overlap on a long line without newlines where the secret straddles the tail boundary.
+		(
+			[b'x' * 50 + b'alice', b'_s3cr3t_pw', b' end'],
+			{'user': 'alice', 'pass': 'alice_s3cr3t_pw'},
+			'x' * 50 + '<secret:pass> end',
+		),
+		# Secret straddling len(buf) - keep within a single chunk without newlines must not be split before redaction.
+		(
+			[b'x' * 50 + b'alice_s3cr3t_pw' + b'y' * 25, b' end'],
+			{'user': 'alice', 'pass': 'alice_s3cr3t_pw'},
+			'x' * 50 + '<secret:pass>' + 'y' * 25 + ' end',
+		),
+		# Multi-line secret split across chunks must not redact the first line and leak the second.
+		(
+			[b'line1\n', b'line2\n'],
+			{'short': 'line1', 'long': 'line1\nline2'},
+			'<secret:long>\n',
+		),
+		# Short secrets (< 4 chars) split across chunks must preserve word-boundary checks on both sides.
+		(
+			[b'year 204', b'2\n'],
+			{'pin': '42'},
+			'year 2042\n',
+		),
+		(
+			[b'count 42', b'0\n'],
+			{'pin': '42'},
+			'count 420\n',
+		),
+		(
+			[b'pin=42', b' ok\n'],
+			{'pin': '42'},
+			'pin=<secret:pin> ok\n',
+		),
+	],
+)
+def test_pump_redacts_consistently_across_chunk_boundaries(monkeypatch, tmp_path, chunks, secrets, expected):
+	assert _run_pump(monkeypatch, tmp_path, chunks, secrets) == expected
+	assert redact(b''.join(chunks).decode('utf-8'), secrets) == expected
