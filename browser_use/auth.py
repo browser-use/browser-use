@@ -168,6 +168,8 @@ def clean_api_key(key: str, source: str, what: str = 'Browser Use Cloud', gate: 
 	"""The key without surrounding whitespace (a trailing newline from a file or `echo`). Whitespace or a control
 	character inside it raises without the key in the message: an HTTP client would reject the header and print it."""
 	key = key.strip()
+	if not key:  # whitespace only: no key, as a blank BROWSER_USE_API_KEY already counts as missing
+		raise MissingAPIKeyError(what, gate=gate)
 	if not key.isascii() or any(c.isspace() or not c.isprintable() for c in key):
 		raise MissingAPIKeyError(
 			what,
