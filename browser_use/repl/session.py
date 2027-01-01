@@ -200,13 +200,15 @@ def redact_forms(text: Any, forms: list[tuple[str, str]]) -> Any:
 	"""redact() with precomputed secret_forms()."""
 	if isinstance(text, list):
 		return [redact_forms(t, forms) for t in text]
+	if isinstance(text, tuple):
+		return tuple(redact_forms(t, forms) for t in text)
 	if isinstance(text, dict):
 		return {redact_forms(k, forms): redact_forms(v, forms) for k, v in text.items()}
 	if not isinstance(text, str):
 		return text
 	for form, name in forms:
 		if len(form) < SHORT_SECRET:  # a 1-3 character value only as a whole word: '9' must not turn 2019 into 201<secret>
-			text = re.sub(rf'(?<![^\W_]){re.escape(form)}(?![^\W_])', f'<secret:{name}>', text)
+			text = re.sub(rf'(?<![^\W_]){re.escape(form)}(?![^\W_])', lambda _, n=name: f'<secret:{n}>', text)
 		else:
 			text = text.replace(form, f'<secret:{name}>')
 	return text

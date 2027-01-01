@@ -995,3 +995,15 @@ def test_oversized_palette_image_goes_straight_to_jpeg(monkeypatch):
 )
 def test_redact_url_component_and_lowercase_escapes(encoded):
 	assert redact(f'next={encoded}', {'pw': "Ab/ @!~*'()"}) == 'next=<secret:pw>'
+
+
+def test_redact_short_secret_with_backslash_in_name():
+	assert redact('pin is 123', {r'corp\1': '123'}) == r'pin is <secret:corp\1>'
+	assert redact('code is 42', {r'domain\user': '42'}) == r'code is <secret:domain\user>'
+
+
+def test_redact_recurses_into_tuples():
+	assert redact(('my_secret_value', {'nested': ('my_secret_value',)}), {'pw': 'my_secret_value'}) == (
+		'<secret:pw>',
+		{'nested': ('<secret:pw>',)},
+	)
