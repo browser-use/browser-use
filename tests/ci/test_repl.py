@@ -1052,6 +1052,23 @@ def _run_pump(monkeypatch, tmp_path: Path, chunks: list[bytes], secrets: dict[st
 			{'pin': '42'},
 			'pin=<secret:pin> ok\n',
 		),
+		# One-character non-word short secrets must preserve adjacent word boundaries across chunk splits.
+		(
+			[b'x' * 10 + b' -b', b'c'],
+			{'dash': '-'},
+			'x' * 10 + ' -bc',
+		),
+		(
+			[b'x' * 10 + b'a-', b' '],
+			{'dash': '-'},
+			'x' * 10 + 'a- ',
+		),
+		# >64 KiB unbroken overlapping-secret run must never cut through a secret match and leak a suffix.
+		(
+			[b'a' * 70000, b'b'],
+			{'short': 'aa', 'long': 'aab'},
+			'<secret:short>' * 34999 + '<secret:long>',
+		),
 	],
 )
 def test_pump_redacts_consistently_across_chunk_boundaries(monkeypatch, tmp_path, chunks, secrets, expected):

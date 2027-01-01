@@ -1171,16 +1171,15 @@ def _write_atomic(path: Path, text: str) -> None:
 
 
 _WORD_CHAR = re.compile(r'[^\W_]')
-_PUMP_MAX_BUF = 65536
 
 
-def _safe_cut(buf: str, forms: list[tuple[str, str]], keep: int, by_line: bool, has_short: bool) -> int:
-	"""Prefix length of unredacted `buf` safe to redact and flush without splitting a secret or short-secret word boundary."""
+def _safe_cut(buf: str, forms: list[tuple[str, str]], keep: int, by_line: bool, short_forms: list[str]) -> int:
+	"""Prefix length of unredacted `buf` proven safe to redact and flush without splitting a secret or short-secret word boundary."""
 	nl = buf.rfind('\n') + 1 if by_line else 0
 	if len(buf) - nl <= keep:
 		return nl
 	cut = len(buf) - keep
-	floor = max(nl, cut - 4 * keep) if len(buf) - nl > _PUMP_MAX_BUF + keep else nl
+	floor = max(nl, cut - 4 * keep)
 	while cut > floor:
 		moved = False
 		for form, _ in forms:
@@ -1194,20 +1193,16 @@ def _safe_cut(buf: str, forms: list[tuple[str, str]], keep: int, by_line: bool, 
 				break
 		if moved:
 			continue
-		if has_short and _WORD_CHAR.match(buf[cut - 1]) and _WORD_CHAR.match(buf[cut]):
-			left = 0
-			while left < SHORT_SECRET and cut - 1 - left >= nl and _WORD_CHAR.match(buf[cut - 1 - left]):
-				left += 1
-			right = 0
-			while right < SHORT_SECRET and cut + right < len(buf) and _WORD_CHAR.match(buf[cut + right]):
-				right += 1
-			if left < SHORT_SECRET or right < SHORT_SECRET:
+		if short_forms:
+			# Preserve (?<![^\W_]) and (?![^\W_]) across `cut` for both word and non-word short secrets.
+			if _WORD_CHAR.match(buf[cut]) and any(buf.endswith(sf, nl, cut) for sf in short_forms):
 				cut -= 1
 				continue
-		break
-	if cut == floor and floor > nl:  # pathological >64 KiB unbroken run of overlapping secrets: keep memory bounded
-		return len(buf) - keep
-	return cut
+			if _WORD_CHAR.match(buf[cut - 1]) and any(buf.startswith(sf, cut) for sf in short_forms):
+				cut -= 1
+				continue
+		return cut
+	return nl
 
 
 def _pump(rfd: int, path: Path, secrets: list, mode: str = 'w') -> None:
@@ -1216,7 +1211,7 @@ def _pump(rfd: int, path: Path, secrets: list, mode: str = 'w') -> None:
 	forms = secret_forms(secrets)
 	keep = max((len(f) for f, _ in forms), default=0)
 	by_line = not any('\n' in f for f, _ in forms)  # then a secret never spans a newline
-	has_short = any(len(f) < SHORT_SECRET for f, _ in forms)
+	short_forms = [f for f, _ in forms if len(f) < SHORT_SECRET]
 	decoder, buf = codecs.getincrementaldecoder('utf-8')('replace'), ''
 	with open(path, mode, encoding='utf-8', newline='') as out:  # Windows: the cell already wrote \r\n; no \r\r\n
 		while True:
@@ -1232,7 +1227,7 @@ def _pump(rfd: int, path: Path, secrets: list, mode: str = 'w') -> None:
 					out.write(redact_forms(buf, forms))
 					out.flush()
 					buf = ''
-			elif cut := _safe_cut(buf, forms, keep, by_line, has_short):
+			elif cut := _safe_cut(buf, forms, keep, by_line, short_forms):
 				out.write(redact_forms(buf[:cut], forms))
 				out.flush()
 				buf = buf[cut:]
