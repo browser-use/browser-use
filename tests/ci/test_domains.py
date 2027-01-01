@@ -436,11 +436,11 @@ def test_ports_schemes_and_hostless_urls():
 def test_a_pattern_port_with_leading_zeros_is_the_same_port():
 	# The URL side canonicalises :0443 to 443 (parse_url); the pattern side compared the raw string, so
 	# prohibited_domains=['example.com:0443'] let https://example.com/ through.
-		assert not ok('https://example.com/', prohibited=['example.com:0443'])
-		assert not ok('https://example.com/', prohibited=['https://example.com:0443'])
-		assert ok('https://example.com/', ['example.com:0443'])
-		assert ok('https://example.com:8443/', prohibited=['example.com:0443'])  # a different port still passes
-	
+	assert not ok('https://example.com/', prohibited=['example.com:0443'])
+	assert not ok('https://example.com/', prohibited=['https://example.com:0443'])
+	assert ok('https://example.com/', ['example.com:0443'])
+	assert ok('https://example.com:8443/', prohibited=['example.com:0443'])  # a different port still passes
+
 
 def test_file_urls_blocked_under_every_rule():
 	# Chrome reads file://localhost/<path> (and file://<any host>/) from the local disk, keeping that URL
