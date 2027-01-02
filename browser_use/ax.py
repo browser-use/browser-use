@@ -799,7 +799,7 @@ class AxHelpers:
 	def _click_at(self, x: float, y: float) -> None:
 		"""Pi page.clickAt without its mouseMoved: browser-harness tabs stay in the background, where Chrome answers
 		mouseMoved only after ~5 s (measured, headless Chrome). Press and release move the pointer anyway."""
-		if not all(math.isfinite(v) for v in (x, y)):
+		if not all(not isinstance(v, bool) and math.isfinite(v) for v in (x, y)):
 			raise ValueError('Coordinates must be finite.')
 		self.cdp('Input.dispatchMouseEvent', type='mousePressed', x=x, y=y, button='left', clickCount=1)
 		self.cdp('Input.dispatchMouseEvent', type='mouseReleased', x=x, y=y, button='left', clickCount=1)
