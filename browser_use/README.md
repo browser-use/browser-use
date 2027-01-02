@@ -1,33 +1,32 @@
 # Codebase Structure
 
-> The code structure inspired by https://github.com/Netflix/dispatch.
+> The code structure is inspired by [Netflix/dispatch](https://github.com/Netflix/dispatch) *(archived)*.
 
-Very good structure on how to make a scalable codebase is also in [this repo](https://github.com/zhanymkanov/fastapi-best-practices).
+A great reference on how to organize a scalable FastAPI codebase is also available in [fastapi-best-practices](https://github.com/zhanymkanov/fastapi-best-practices).
 
-Just a brief document about how we should structure our backend codebase.
+This is a brief guide on how we structure our backend codebase.
 
 ## Code Structure
 
-```markdown
+```text
 src/
-/<service name>/
-models.py
-services.py
-prompts.py
-views.py
-utils.py
-routers.py
-
-    	/_<subservice name>/
+└── <service_name>/
+    ├── models.py
+    ├── services.py
+    ├── prompts.py
+    ├── views.py
+    ├── utils.py
+    ├── routers.py
+    └── _<subservice_name>/
 ```
 
-### Service.py
+### `services.py`
 
-Always a single file, except if it becomes too long - more than ~500 lines, split it into \_subservices
+Always keep as a single file, unless it becomes too long (more than ~500 lines) — in that case, split it into `_subservices`.
 
-### Views.py
+### `views.py`
 
-Always split the views into two parts
+Always split the views into logical sections:
 
 ```python
 # All
@@ -40,12 +39,13 @@ Always split the views into two parts
 ...
 ```
 
-If too long → split into multiple files
+If it becomes too long, split it into multiple files.
 
-### Prompts.py
+### `prompts.py`
 
-Single file; if too long → split into multiple files (one prompt per file or so)
+Keep as a single file; if it becomes too long, split it into multiple files (e.g., one prompt per file).
 
-### Routers.py
+### `routers.py`
 
-Never split into more than one file
+Never split into more than one file.
+
