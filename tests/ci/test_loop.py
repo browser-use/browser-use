@@ -129,6 +129,41 @@ async def test_screenshots_pruned_in_one_batch(daemon, tmp_path, monkeypatch):
 	assert '[older screenshot removed]' in returns[0].content
 
 
+def test_prune_images_keeps_newest_parts_within_multi_tool_request(monkeypatch):
+	"""Multiple tool returns in a single ModelRequest are chronological: pruning must keep the latest parts, not the
+	earliest ones in that request."""
+	from pydantic_ai.messages import BinaryContent, ModelRequest
+
+	monkeypatch.setattr(loop, 'PRUNE_IMAGES_AT', 2)
+	monkeypatch.setattr(loop, 'KEEP_IMAGE_RESULTS', 2)
+
+	def shot(label: str) -> ToolReturnPart:
+		return ToolReturnPart(
+			'python',
+			[label, BinaryContent(data=label.encode(), media_type='image/png')],
+			tool_call_id=label,
+		)
+
+	# Scenario A: 3 screenshot tool returns in the latest ModelRequest -> keep shot1 and shot2, prune shot0
+	pruned_a = loop._prune_images([ModelRequest(parts=[shot('shot0'), shot('shot1'), shot('shot2')])])
+	assert pruned_a is not None
+	parts_a = pruned_a[0].parts
+	assert [any(getattr(c, 'is_image', False) for c in p.content) for p in parts_a] == [False, True, True]
+	assert '[older screenshot removed]' in parts_a[0].content
+
+	# Scenario B: 2 screenshot tool returns in penultimate request + 1 in latest -> keep shot_b and shot_c, prune shot_a
+	pruned_b = loop._prune_images(
+		[
+			ModelRequest(parts=[shot('shot_a'), shot('shot_b')]),
+			ModelRequest(parts=[shot('shot_c')]),
+		]
+	)
+	assert pruned_b is not None
+	parts_b = [*pruned_b[0].parts, *pruned_b[1].parts]
+	assert [any(getattr(c, 'is_image', False) for c in p.content) for p in parts_b] == [False, True, True]
+	assert '[older screenshot removed]' in parts_b[0].content
+
+
 async def test_use_vision_false_sends_no_image(daemon, tmp_path):
 	"""Review: C17 ignored 0.x use_vision=False, so screenshots a user turned off for privacy, cost or a text-only model
 	reached the provider."""
