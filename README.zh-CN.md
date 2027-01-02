@@ -12,7 +12,7 @@
 ---
 
 <div align="center">
-<a href="#navigate-the-web-like-a-human-does"><img src="https://media.browser-use.tools/badges/demos" alt="Demos"></a>
+<a href="#像人类一样浏览网页"><img src="https://media.browser-use.tools/badges/demos" alt="Demos"></a>
 <img width="16" height="1" alt="">
 <a href="https://docs.browser-use.com"><img src="https://media.browser-use.tools/badges/docs" alt="Docs"></a>
 <img width="16" height="1" alt="">
@@ -70,13 +70,13 @@
   <img alt="Three ways to use Browser Use: the hosted V4 agent, the Browser Use CLI, or the open source Python library. All three drive a cloud browser; the CLI and the library can also drive a local browser." src="https://raw.githubusercontent.com/browser-use/browser-use/main/static/readme/which-product-light.svg" width="100%">
 </picture>
 
-- **[路径 1：完全托管的云服务](#path-1-fully-hosted-cloud)：**使用完全托管的智能体和浏览器进行扩展。
-- **[路径 2：CLI](#path-2-cli)：**自动化你自己的浏览器任务。
-- **[路径 3：Python 库](#path-3-python-library)：**从你自己的代码中在本地运行开源的 Browser Use 智能体。
+- **[路径 1：完全托管的云服务](#路径-1完全托管的云服务)：**使用完全托管的智能体和浏览器进行扩展。
+- **[路径 2：CLI](#路径-2cli)：**自动化你自己的浏览器任务。
+- **[路径 3：Python 库](#路径-3python-库)：**从你自己的代码中在本地运行开源的 Browser Use 智能体。
 
 # 快速入门
 
-## Path 1: Fully Hosted Cloud
+## 路径 1：完全托管的云服务
 
 使用我们托管的智能体、隐身浏览器，以及用于配置文件、录制和数据策略的基础设施，扩展浏览器自动化。
 
@@ -88,7 +88,7 @@ SDK：PyPI 和 npm 上的 `browser-use-sdk`。npm 包 `browser-use` 是一个非
 
 <br/>
 
-## Path 2: CLI
+## 路径 2：CLI
 
 将此提示词粘贴到 Claude Code、Codex、Hermes、OpenClaw 或你喜欢的智能体中。
 
@@ -100,7 +100,7 @@ Install browser-use with `uv tool install browser-use==1.0.12`, run `browser-use
 
 <br/>
 
-## Path 3: Python Library
+## 路径 3：Python 库
 
 > **browser-use 1.0。**智能体在持久化 REPL 中针对原始 CDP 编写 Python，基于 [Pydantic AI](https://ai.pydantic.dev)。从 0.x 迁移过来？请阅读 [MIGRATING.md](https://github.com/browser-use/browser-use/blob/main/MIGRATING.md)。
 
@@ -217,9 +217,9 @@ print(agent.run_sync().final_result())  # in async code: result = await agent.ru
 <details>
 <summary><b>我应该使用完全托管的云服务、CLI 还是 Python 库？</b></summary>
 
-- **[完全托管的云服务](#path-1-fully-hosted-cloud)：**通过 API 发送任务，让 Browser Use 运行智能体、浏览器和基础设施。
-- **[CLI](#path-2-cli)：**为现有的智能体（Claude Code、Codex、Hermes、OpenClaw、Pi、Cursor 等）提供浏览器访问。你可以交互式地使用它，也可以在脚本中使用它。
-- **[Python 库](#path-3-python-library)：**在你自己的应用程序中运行开源智能体，带有自定义工具、结构化输出和你选择的模型。
+- **[完全托管的云服务](#路径-1完全托管的云服务)：**通过 API 发送任务，让 Browser Use 运行智能体、浏览器和基础设施。
+- **[CLI](#路径-2cli)：**为现有的智能体（Claude Code、Codex、Hermes、OpenClaw、Pi、Cursor 等）提供浏览器访问。你可以交互式地使用它，也可以在脚本中使用它。
+- **[Python 库](#路径-3python-库)：**在你自己的应用程序中运行开源智能体，带有自定义工具、结构化输出和你选择的模型。
 
 CLI 和 Python 库各自都可以连接到本地或云浏览器。云浏览器托管浏览器；完全托管的 API 还会运行智能体。
 </details>
