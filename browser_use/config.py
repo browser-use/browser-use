@@ -52,8 +52,9 @@ class Config:
 
 	@property
 	def BROWSER_USE_CONFIG_DIR(self) -> Path:
-		xdg = Path(os.getenv('XDG_CONFIG_HOME', '~/.config')).expanduser()
-		path = Path(os.getenv('BROWSER_USE_CONFIG_DIR', str(xdg / 'browseruse'))).expanduser().resolve()
+		# `or`, not a getenv default: an empty value is Path(''), the working directory.
+		xdg = Path(os.getenv('XDG_CONFIG_HOME') or '~/.config')
+		path = Path(os.getenv('BROWSER_USE_CONFIG_DIR') or xdg / 'browseruse').expanduser().resolve()
 		path.mkdir(parents=True, exist_ok=True)
 		return path
 
