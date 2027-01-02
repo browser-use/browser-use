@@ -121,4 +121,4 @@ class WebSearch:
 		return None
 
 	def _clean(self, text: str) -> str:
-		return text.replace(self.api_key, '<api key>')
+		return text.replace(self.api_key, '<api key>') if self.api_key else text

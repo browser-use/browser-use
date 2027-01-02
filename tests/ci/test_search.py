@@ -120,6 +120,11 @@ def test_error_text_never_carries_the_key(endpoint):
 	assert KEY not in str(e.value) and '<api key>' in str(e.value)
 
 
+def test_clean_with_empty_api_key_preserves_text():
+	search = WebSearch('', 'https://api.browser-use.com/api/v4/search')
+	assert search._clean('unauthorized') == 'unauthorized'
+
+
 @pytest.mark.parametrize(
 	('raw', 'expected'),
 	[
