@@ -16,6 +16,7 @@ it is stopped, so a later process (the next CLI call) knows it too.
 """
 
 import ast
+import http.client
 import ipaddress
 import os
 import socket
@@ -253,10 +254,15 @@ def start(name: str, profile_name: str | None, create_kwargs: dict[str, Any], na
 			'The Browser Use API key has characters an HTTP header cannot carry (not shown); run `browser-use login` again.'
 		) from None
 	except urllib.error.HTTPError as e:
-		detail = e.read().decode(errors='replace')
+		try:
+			detail = e.read().decode(errors='replace')
+		except (OSError, http.client.HTTPException):
+			detail = str(e.reason)
 		raise CloudBrowserError(f'Browser Use Cloud refused to start a browser: {cloud_error_text(e.code, detail)}') from None
 	except urllib.error.URLError as e:
 		raise CloudBrowserError(f'Could not reach Browser Use Cloud: {e.reason}') from None
+	except (TimeoutError, http.client.HTTPException) as e:
+		raise CloudBrowserError(f'Could not reach Browser Use Cloud: {e}') from None
 	except AuthError:
 		raise CloudBrowserError(corrupt_store_message()) from None
 	_record(name, str(browser.get('id') or ''))
