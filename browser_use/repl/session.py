@@ -201,7 +201,16 @@ def redact_forms(text: Any, forms: list[tuple[str, str]]) -> Any:
 	if isinstance(text, list):
 		return [redact_forms(t, forms) for t in text]
 	if isinstance(text, tuple):
-		return tuple(redact_forms(t, forms) for t in text)
+		redacted = tuple(redact_forms(t, forms) for t in text)
+		if type(text) is tuple:
+			return redacted
+		try:  # keep namedtuples and other tuple subclasses (and their named fields)
+			return type(text)(*redacted)
+		except TypeError:
+			try:
+				return type(text)(redacted)
+			except TypeError:
+				return redacted
 	if isinstance(text, dict):
 		return {redact_forms(k, forms): redact_forms(v, forms) for k, v in text.items()}
 	if not isinstance(text, str):

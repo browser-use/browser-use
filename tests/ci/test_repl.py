@@ -1002,6 +1002,16 @@ def test_redact_short_secret_with_backslash_in_name():
 	assert redact('code is 42', {r'domain\user': '42'}) == r'code is <secret:domain\user>'
 
 
+def test_redact_preserves_tuple_subclasses():
+	from collections import namedtuple
+
+	Point = namedtuple('Point', 'x y')
+	out = redact(Point('my_secret_value', 'plain'), {'pw': 'my_secret_value'})
+	assert isinstance(out, Point)
+	assert out.x == '<secret:pw>'
+	assert out.y == 'plain'
+
+
 def test_redact_recurses_into_tuples():
 	assert redact(('my_secret_value', {'nested': ('my_secret_value',)}), {'pw': 'my_secret_value'}) == (
 		'<secret:pw>',
