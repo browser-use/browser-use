@@ -6,7 +6,7 @@ ChatOpenAI      api.openai.com -> Responses API (the evaluated setup); the gatew
 ChatAnthropic   Anthropic (built in)
 ChatGoogle      Google Gemini (built in)
 
-Any Pydantic AI model string ('openai:gpt-6-luna', 'anthropic:claude-...', 'google:gemini-...') or Model works too.
+Any Pydantic AI model string ('openai:gpt-6-luna', 'anthropic:claude-...', 'google:gemini-...', 'vercel:anthropic/claude-sonnet-4-6') or Model works too.
 """
 
 from __future__ import annotations
@@ -283,7 +283,7 @@ class ChatBrowserUse(_Chat):
 
 
 class ChatOpenAI(_Chat):
-	"""OpenAI, or any OpenAI-compatible server via base_url (DeepSeek, vLLM, Ollama, OpenRouter, ...)."""
+	"""OpenAI, or any OpenAI-compatible server via base_url (Vercel AI Gateway, DeepSeek, vLLM, Ollama, OpenRouter, ...)."""
 
 	provider = 'openai'
 
