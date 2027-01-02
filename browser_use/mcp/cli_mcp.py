@@ -729,9 +729,17 @@ class CLIMCPServer:
 		cell = None
 		if code.strip():
 			cell = _Cell()
-			self._running.append(cell)
 			run = contextvars.copy_context().run  # its failures go to this call's telemetry
-			threading.Thread(target=run, args=(self._run_cell, cell, code), daemon=True, name='browser-exec').start()
+			worker = threading.Thread(target=run, args=(self._run_cell, cell, code), daemon=True, name='browser-exec')
+			try:
+				worker.start()
+			except RuntimeError as e:
+				_error_class(e)
+				return types.CallToolResult(
+					content=[types.TextContent(type='text', text=f'Could not start browser_exec; no code ran: {e}')],
+					is_error=True,
+				)
+			self._running.append(cell)  # only a started worker can signal done to later polls
 		waited = [cell] if cell else earlier
 		await asyncio.to_thread(lambda: [c.done.wait(max(0.0, deadline - time.monotonic())) for c in waited])
 		blocks, failed = [], False
