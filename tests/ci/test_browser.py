@@ -1079,6 +1079,87 @@ async def test_start_after_a_cancelled_stop_never_overlaps_its_stop_thread(cloud
 	assert stops(cloud) == ['/browsers/b1', '/browsers/b2'] and not browser_mod._LIVE
 
 
+async def test_a_cancelled_stop_then_start_resets_the_old_session_download_state(cloud, monkeypatch, tmp_path):
+	"""Issue #6879: cancelling stop() while its stop thread ran left the old session's download records, JSON page
+	copies and fetched paths on the Browser; the next start() inherited them."""
+	import asyncio
+	import io
+	import threading
+
+	patching, release = threading.Event(), threading.Event()
+	files = [{'path': '/dl/report.csv', 'url': 'https://files.test/report.csv'}]
+	real = browser_mod._cloud
+
+	def fake(path, method='GET', body=None):
+		if method == 'PATCH':
+			patching.set()
+			release.wait(10)
+		if 'downloads' in path:
+			real(path, method, body)
+			return {'files': files, 'hasMore': False}
+		return real(path, method, body)
+
+	monkeypatch.setattr(browser_mod, '_cloud', fake)
+	monkeypatch.setattr(browser_mod.urllib.request, 'urlopen', lambda url, timeout=None, context=None: io.BytesIO(b'x'))
+	browser = Browser()
+	await browser.start()
+	log = tmp_path / 'one.jsonl'
+	log.write_text(
+		json.dumps({'json_page': 'https://httpbin.org/cookies'})
+		+ '\n'
+		+ json.dumps({'name': 'cookies.json', 'url': 'https://httpbin.org/cookies.json'})
+		+ '\n'
+	)
+	browser.note_downloads(log)
+	stopping = asyncio.ensure_future(browser.stop(downloads_dir=tmp_path / 'one'))
+	assert await asyncio.to_thread(patching.wait, 10)
+	stopping.cancel()
+	with pytest.raises(asyncio.CancelledError):
+		await stopping
+	release.set()
+	await browser.start()
+	assert browser.id == 'b2' and browser.json_page_copies == set()
+	log2 = tmp_path / 'two.jsonl'
+	log2.write_text(log.read_text())
+	browser.note_downloads(log2)
+	assert browser.json_page_copies == {'cookies.json'}  # the new session numbers its downloads anew
+	copied = await browser.stop(downloads_dir=tmp_path / 'two')
+	assert [p.name for p in copied] == ['report.csv']  # a path the old session fetched is copied again
+
+
+async def test_start_resets_state_from_a_browser_stopped_by_stop_late(cloud, monkeypatch):
+	"""#6879: a timed-out create stopped later by _stop_late left stopped=True and the old download state; the next
+	start() skipped the reset."""
+	import asyncio
+	import threading
+
+	release = threading.Event()
+	real = browser_mod._cloud
+
+	def slow_cloud(path, method='GET', body=None):
+		if method == 'POST':
+			release.wait(10)
+		return real(path, method, body)
+
+	monkeypatch.setattr(browser_mod, '_cloud', slow_cloud)
+	monkeypatch.setattr(browser_mod, 'CREATE_TIMEOUT_S', 0.3)
+	browser = Browser()
+	browser._download_records[:] = [{'name': 'old.json'}]
+	browser.json_page_copies.add('old.json')
+	browser._fetched.add('/old.json')
+	with pytest.raises(RuntimeError, match='did not create a browser within'):
+		await asyncio.wait_for(browser.start(), 5)
+	release.set()
+	for _ in range(100):
+		if browser.stopped:
+			break
+		await asyncio.sleep(0.05)
+	assert browser.stopped and browser.id == 'b1'
+	await browser.start()
+	assert browser.id == 'b2'
+	assert browser._download_records == [] and browser.json_page_copies == set() and browser._fetched == set()
+
+
 async def test_sigterm_during_exit_cleanup_never_deadlocks(cloud, monkeypatch):
 	"""SIGTERM while atexit is stopping a browser runs the handler's _stop_all on the thread that already holds the
 	stop lock; a non-reentrant lock hung the process forever."""

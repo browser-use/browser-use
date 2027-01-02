@@ -932,11 +932,19 @@ class Browser:
 			raise
 
 	async def _stopped(self) -> None:
-		"""Wait for a stop thread a cancelled stop() left running, so a new start never overlaps it."""
+		"""Wait for a stop thread a cancelled stop() left running, so a new start never overlaps it, then clear the
+		old session's download state."""
 		if self._stopping is not None:
+			stopped = False
 			with contextlib.suppress(Exception):
-				await asyncio.shield(self._stopping)
+				stopped = await asyncio.shield(self._stopping)
 			self._stopping = None
+			if stopped:
+				self._reset_session()
+
+	def _reset_session(self) -> None:
+		self.id = None
+		self._download_records, self.json_page_copies, self._fetched = [], set(), set()  # the next session starts anew
 
 	async def _start(self) -> dict[str, str]:
 		require_harness_dirs()
@@ -970,11 +978,15 @@ class Browser:
 			# gets Ctrl-C, which must end a login this starts (auth._ctrl_c_interrupts). It signs in only when this run is
 			# the loop's one task (auth._login_can_block): a server's or gather's other tasks would stall for the wait
 			self._key(auto_login=True)
-			if ((self.id and not self.stopped) or self._creating is not None) and not await asyncio.to_thread(self._stop_now):
-				raise RuntimeError(
-					f'Cloud browser {self.id or "(still being created)"} is still running and could not be stopped; retry '
-					'browser.stop()'
-				)
+			if self.id and self.stopped:
+				self._reset_session()
+			if (self.id and not self.stopped) or self._creating is not None:
+				if not await asyncio.to_thread(self._stop_now):
+					raise RuntimeError(
+						f'Cloud browser {self.id or "(still being created)"} is still running and could not be stopped; retry '
+						'browser.stop()'
+					)
+				self._reset_session()
 		_install_cleanup()
 		_name_daemon_files()
 		self.name = f'bu{uuid.uuid4().hex[:8]}'
@@ -1190,36 +1202,38 @@ class Browser:
 		files: list[Path] = []
 		fetched = self._fetched
 		browser_id = self.id
+		stopped = False
 		try:
-			ending = self.name and (self.use_cloud or self._local is not None)  # a browser this stop ends
-			# no wait when cancelled (task.cancel(), Ctrl-C: the stop must be prompt, a cloud browser bills) or when the
-			# Chrome this Browser launched died (its downloads never send progress again)
-			cancelled = (task := asyncio.current_task()) is not None and task.cancelling() > 0
-			# cancelled: every copy pass, before and after the stop, shares one CANCEL_DOWNLOADS_TIMEOUT_S (each could hold
-			# the stop, and the billing, up to DOWNLOADS_TIMEOUT_S); a pass that runs out of time is logged
-			cancel_deadline = time.monotonic() + CANCEL_DOWNLOADS_TIMEOUT_S if cancelled else None
-			dead = self._local is not None and self._local.proc is not None and self._local.proc.poll() is not None
-			completed = await self._finish_downloads() if ending and not cancelled and not dead else 0
-			# before the stop too: the API may not list a stopped session's files. The cloud lists a download about a
-			# second after it completes: retry until it lists them all, within one DOWNLOADS_TIMEOUT_S for all passes (a
-			# copy that kept failing, each pass with a deadline of its own, held the stop and the billing ~15 min)
-			if downloads_dir and self.use_cloud:
-				deadline = cancel_deadline or time.monotonic() + DOWNLOADS_TIMEOUT_S
-				for _ in range(30):
-					await self._fetch_downloads(downloads_dir, fetched, files, browser_id, deadline)
-					if len(fetched) >= completed or time.monotonic() >= deadline:
-						break
-					await asyncio.sleep(min(1, max(deadline - time.monotonic(), 0)))
-		finally:  # even when cancelled mid-download: the stop always starts, and its thread always finishes
-			self._stopping = asyncio.ensure_future(asyncio.to_thread(self._stop_now))
-			stopped = await asyncio.shield(self._stopping)
-			self._stopping = None
-		# and after: files that finished while the browser stopped (the cloud lists a download ~1 s after it completes)
-		if downloads_dir and self.use_cloud and (cancel_deadline is None or time.monotonic() < cancel_deadline):
-			await self._fetch_downloads(downloads_dir, fetched, files, browser_id, cancel_deadline)
-		if stopped and self.id == browser_id:
-			self.id = None
-			self._download_records, self.json_page_copies, self._fetched = [], set(), set()  # the next session starts anew
+			try:
+				ending = self.name and (self.use_cloud or self._local is not None)  # a browser this stop ends
+				# no wait when cancelled (task.cancel(), Ctrl-C: the stop must be prompt, a cloud browser bills) or when the
+				# Chrome this Browser launched died (its downloads never send progress again)
+				cancelled = (task := asyncio.current_task()) is not None and task.cancelling() > 0
+				# cancelled: every copy pass, before and after the stop, shares one CANCEL_DOWNLOADS_TIMEOUT_S (each could hold
+				# the stop, and the billing, up to DOWNLOADS_TIMEOUT_S); a pass that runs out of time is logged
+				cancel_deadline = time.monotonic() + CANCEL_DOWNLOADS_TIMEOUT_S if cancelled else None
+				dead = self._local is not None and self._local.proc is not None and self._local.proc.poll() is not None
+				completed = await self._finish_downloads() if ending and not cancelled and not dead else 0
+				# before the stop too: the API may not list a stopped session's files. The cloud lists a download about a
+				# second after it completes: retry until it lists them all, within one DOWNLOADS_TIMEOUT_S for all passes (a
+				# copy that kept failing, each pass with a deadline of its own, held the stop and the billing ~15 min)
+				if downloads_dir and self.use_cloud:
+					deadline = cancel_deadline or time.monotonic() + DOWNLOADS_TIMEOUT_S
+					for _ in range(30):
+						await self._fetch_downloads(downloads_dir, fetched, files, browser_id, deadline)
+						if len(fetched) >= completed or time.monotonic() >= deadline:
+							break
+						await asyncio.sleep(min(1, max(deadline - time.monotonic(), 0)))
+			finally:  # even when cancelled mid-download: the stop always starts, and its thread always finishes
+				self._stopping = asyncio.ensure_future(asyncio.to_thread(self._stop_now))
+				stopped = await asyncio.shield(self._stopping)
+				self._stopping = None
+			# and after: files that finished while the browser stopped (the cloud lists a download ~1 s after it completes)
+			if downloads_dir and self.use_cloud and (cancel_deadline is None or time.monotonic() < cancel_deadline):
+				await self._fetch_downloads(downloads_dir, fetched, files, browser_id, cancel_deadline)
+		finally:
+			if stopped and self.id == browser_id:
+				self._reset_session()
 		return files
 
 	async def _finish_downloads(self) -> int:
