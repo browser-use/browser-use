@@ -694,7 +694,7 @@ def _install(ns: dict, secrets: list) -> tuple[ax.AxHelpers | None, Captcha, Cal
 		finally:
 			stats.timed('cdp_t', str(method)[:200], time.perf_counter_ns() - started, failed)
 
-	known_secrets = {n for n, _, _ in secrets}
+	known_secrets = {json.dumps(n)[1:-1]: n for n, _, _ in secrets}  # by the name as refuse_placeholder's JSON text has it
 
 	def refuse_placeholder(method, params) -> None:
 		"""0.x replaced <secret>name</secret> with the value, and cell output shows a typed value as <secret:name>: the
@@ -703,9 +703,9 @@ def _install(ns: dict, secrets: list) -> tuple[ax.AxHelpers | None, Captcha, Cal
 		if '<secret' not in text:
 			return
 		for m in SECRET_PLACEHOLDER.finditer(text):
-			if (name := m[1] or m[2]) in known_secrets:
+			if (name := known_secrets.get(found := m[1] or m[2])) is not None:
 				raise ValueError(
-					f'{method}: {m[0]} is not replaced with the secret: type it with type_secret({name!r}, id) (the '
+					f'{method}: {m[0].replace(found, name)} is not replaced with the secret: type it with type_secret({name!r}, id) (the '
 					f"input's backendNodeId), or type_secret({name!r}) into the focused input. Nothing was sent."
 				)
 

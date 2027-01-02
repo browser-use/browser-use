@@ -1079,7 +1079,9 @@ async def test_bu_type_refuses_a_secret_placeholder_before_touching_the_page(dae
 	"""bu.type() sends the last character as a key event, so no single CDP call held the whole placeholder and it was
 	typed into the field."""
 	page = 'data:text/html,<input id=u value=old>'
-	repl = Repl(tmp_path, daemon, secrets={'x_user': 'alice@example.com'}, mode='ultrafast')
+	escaped = 'é"\\'  # JSON escapes all three, and the guard searches JSON text
+	secrets = {'x_user': 'alice@example.com', escaped: 'hunter2-Secret!'}
+	repl = Repl(tmp_path, daemon, secrets=secrets, mode='ultrafast')
 	try:
 		code = (
 			f'new_tab({page!r}); wait_for_load()\n'
@@ -1090,9 +1092,15 @@ async def test_bu_type_refuses_a_secret_placeholder_before_touching_the_page(dae
 		r = await repl.call('exec', code, 60)
 		assert r['error'] is None, r
 		read = 'print(js("[document.getElementById(\'u\').value, seen]"))'
-		for text in ('<secret:x_user>', '<secret>x_user</secret>'):
+		for text, name in (
+			('<secret:x_user>', 'x_user'),
+			('<secret>x_user</secret>', 'x_user'),
+			('Hi <secret:x_user>, hello', 'x_user'),
+			('Hi <secret>x_user</secret>, hello', 'x_user'),
+			(f'<secret:{escaped}>', escaped),
+		):
 			r = await repl.call('exec', f'bu.type(u, {text!r})', 60)
-			assert "is not replaced with the secret: type it with type_secret('x_user'" in (r['error'] or ''), (text, r)
+			assert f'is not replaced with the secret: type it with type_secret({name!r}' in (r['error'] or ''), (text, r)
 			typed = await repl.call('exec', read, 60)
 			assert typed['output'].strip() == "['old', []]", (text, typed)
 		r = await repl.call('exec', 'bu.type(u, "<secret:other>")', 60)
