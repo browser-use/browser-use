@@ -316,3 +316,38 @@ async def test_missing_search_endpoint_fails_before_the_browser_starts(endpoint,
 		agent._preflighted = False
 		assert (await agent.run()).error == 'browser started'
 	assert len(started) == 3
+
+
+def test_search_wraps_http_exception_as_search_error(monkeypatch):
+	import http.client
+
+	import browser_use.search as search_mod
+
+	def boom(*_args, **_kwargs):
+		raise http.client.IncompleteRead(b'partial')
+
+	monkeypatch.setattr(search_mod, 'urlopen_keyed', boom)
+	search = search_mod.WebSearch('bu_secret_key', 'https://api.browser-use.com/api/v4/search')
+	with pytest.raises(search_mod.SearchError, match='Search failed:'):
+		search('test query')
+
+
+def test_search_cleans_api_key_in_http_error_reason_fallback(monkeypatch):
+	import http.client
+	import urllib.error
+
+	import browser_use.search as search_mod
+
+	class BrokenBodyError(urllib.error.HTTPError):
+		def read(self, *_args, **_kwargs):
+			raise http.client.IncompleteRead(b'')
+
+	def boom(*_args, **_kwargs):
+		raise BrokenBodyError('https://api.browser-use.com/api/v4/search', 502, 'bad gateway bu_secret_key', {}, None)
+
+	monkeypatch.setattr(search_mod, 'urlopen_keyed', boom)
+	search = search_mod.WebSearch('bu_secret_key', 'https://api.browser-use.com/api/v4/search')
+	with pytest.raises(search_mod.SearchError) as exc_info:
+		search('test query')
+	assert 'bu_secret_key' not in str(exc_info.value)
+	assert '<api key>' in str(exc_info.value)
