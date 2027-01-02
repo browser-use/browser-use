@@ -428,7 +428,7 @@ def test_ports_schemes_and_hostless_urls():
 	assert ok('http://localhost:3000/', ['http://localhost:*'])
 	assert ok('about:blank#x', ['example.com']) and ok('data:text/html,hi', ['example.com'])
 	assert ok('blob:https://evil.com/0b1d', ['example.com'])  # 0.x: data: and blob: are always allowed
-	for url in ('file:///etc/passwd', 'file://localhost/etc/passwd', 'javascript:alert(1)', 'view-source:https://example.com/'):
+	for url in ('file:///etc/passwd', 'file://localhost/etc/passwd', 'javascript:alert(1)', 'view-source:https://example.com/', 'data', 'blob'):
 		assert not ok(url, ['example.com', 'localhost']), url
 	assert not ok('ftp://example.com/', ['example.com'])  # no scheme in the pattern = http and https
 

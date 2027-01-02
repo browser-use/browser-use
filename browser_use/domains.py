@@ -272,7 +272,8 @@ class DomainRules:
 		url = str(url)
 		if not self or url in ALWAYS_ALLOWED or url.startswith('about:blank#'):
 			return None
-		if url.split(':', 1)[0].strip().lower() in NO_HOST_ALLOWED:
+		scheme, sep, _ = url.partition(':')
+		if sep and scheme.strip().lower() in NO_HOST_ALLOWED:
 			return None
 		u = parse_url(url)
 		if u is None or u.scheme == 'file':  # Chrome opens file://localhost/etc/passwd (any host) from the local disk
