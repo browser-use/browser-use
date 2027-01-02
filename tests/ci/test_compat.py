@@ -844,13 +844,19 @@ async def test_structured_output_of_a_str_valued_schema(schema, fake_browser, tm
 
 async def test_output_model_schema_that_is_not_a_type_raises_at_agent(fake_browser, tmp_path):
 	"""C42: a JSON-schema dict passed Agent() and crashed run() with a raw pydantic SchemaError. StructuredDict, which
-	the error names, delivers a dict."""
+	the error names, delivers a dict. #6876: falsy non-types became str silently."""
 	from pydantic_ai import StructuredDict
 
+	class Answer(BaseModel):
+		answer: str
+
 	schema = {'type': 'object', 'properties': {'titles': {'type': 'array', 'items': {'type': 'string'}}}}
-	for bad in (schema, 3, 'x'):
+	for bad in (schema, 3, 'x', {}, [], False, 0, ''):
 		with pytest.raises(TypeError, match=r'output_model_schema must be a type .*StructuredDict'):
 			Agent('t', script()[0], browser=Browser(local=True), output_model_schema=bad)
+	for valid in (None, str, Answer):
+		agent = Agent('t', script()[0], browser=Browser(local=True), output_model_schema=valid)
+		assert agent.output_model_schema is (str if valid is None else valid)
 	model, _ = script(('finish', {'success': True, 'result': {'titles': ['a', 'b']}}))
 	agent = Agent('t', model, browser=Browser(local=True), output_model_schema=StructuredDict(schema), workspace=tmp_path)
 	assert (await agent.run()).structured_output == {'titles': ['a', 'b']}

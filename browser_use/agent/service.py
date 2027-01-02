@@ -313,7 +313,7 @@ class Agent:
 		# bu-fast and bu-ultrafast are evaluated in ultrafast mode (Google Flights: 0/3 in default mode, 3/3)
 		fast = gateway_alias(self.llm) in ('bu-fast', 'bu-ultrafast')
 		self.mode = check_mode(mode if mode is not None else 'ultrafast' if fast else 'default')
-		self.output_model_schema = output_model_schema or str
+		self.output_model_schema = str if output_model_schema is None else output_model_schema
 		try:  # a JSON-schema dict or an instance failed only in run(), with a raw pydantic SchemaError
 			TypeAdapter(self.output_model_schema).json_schema()
 		except Exception as e:
