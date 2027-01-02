@@ -511,7 +511,7 @@ def test_a_whitespace_only_key_counts_as_missing_not_as_an_empty_key(store, monk
 	monkeypatch.setattr(cli, '_run_login_command', lambda *args, **kwargs: starts.append(True) or 1)
 	with pytest.raises(MissingAPIKeyError):
 		browser_use_api_key(auto_login=True)
-	assert starts == [True]  # login was attempted, not pre-empted by the blank stored key
+	assert starts == [True]  # login was attempted, not preempted by the blank stored key
 
 
 def test_api_key_stdin_stores_only_a_browser_use_key(store, auth_server):
