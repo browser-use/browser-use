@@ -283,9 +283,14 @@ class AxHelpers:
 	"""State print and id-based actions on Chrome's accessibility tree. Raw cdp()/js() stays available."""
 
 	def __init__(
-		self, cdp: Callable[..., dict], log: Callable[[str], None] = print, on_event: Callable[[dict], None] | None = None
+		self,
+		cdp: Callable[..., dict],
+		log: Callable[[str], None] = print,
+		on_event: Callable[[dict], None] | None = None,
+		check_text: Callable[[str], None] | None = None,
 	):
-		"""on_event: called with every daemon event bu reads (the worker's captcha solver state)."""
+		"""on_event: called with every daemon event bu reads (the worker's captcha solver state). check_text: raises for
+		text that type() must not send."""
 		from browser_harness import helpers
 
 		def pi_cdp(method: str, session_id: str | None = None, **params: Any) -> dict:
@@ -303,6 +308,7 @@ class AxHelpers:
 				raise
 
 		self.cdp, self.log, self._ipc, self._on_event = pi_cdp, log, helpers._send, on_event
+		self._check_text = check_text
 		self.inflight: dict[str, dict[str, float]] = {}
 		self._worker_scripts: OrderedDict[tuple[str, str], None] = OrderedDict()
 		self.last_net: dict[str, float] = {}
@@ -853,6 +859,9 @@ class AxHelpers:
 	def type(self, id: int, text: str, enter: bool = False) -> Printed:
 		if not isinstance(text, str):
 			raise TypeError('type needs a string.')
+		# The whole text, before anything is sent: it goes out in pieces, so no single CDP call holds all of it.
+		if self._check_text:
+			self._check_text(text)
 
 		def body() -> str:
 			kind = self._on_node(id, KIND_JS)

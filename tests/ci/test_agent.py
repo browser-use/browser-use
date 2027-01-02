@@ -1075,6 +1075,34 @@ async def test_a_secret_placeholder_typed_into_the_page_raises_and_names_type_se
 		await repl.close()
 
 
+async def test_bu_type_refuses_a_secret_placeholder_before_touching_the_page(daemon, tmp_path):
+	"""bu.type() sends the last character as a key event, so no single CDP call held the whole placeholder and it was
+	typed into the field."""
+	page = 'data:text/html,<input id=u value=old>'
+	repl = Repl(tmp_path, daemon, secrets={'x_user': 'alice@example.com'}, mode='ultrafast')
+	try:
+		code = (
+			f'new_tab({page!r}); wait_for_load()\n'
+			'js(\'window.seen = []; for (const t of ["mousedown", "keydown"]) addEventListener(t, e => seen.push(e.key || t))\')\n'
+			'el = cdp("Runtime.evaluate", expression="u")["result"]["objectId"]\n'
+			'u = cdp("DOM.describeNode", objectId=el)["node"]["backendNodeId"]'
+		)
+		r = await repl.call('exec', code, 60)
+		assert r['error'] is None, r
+		read = 'print(js("[document.getElementById(\'u\').value, seen]"))'
+		for text in ('<secret:x_user>', '<secret>x_user</secret>'):
+			r = await repl.call('exec', f'bu.type(u, {text!r})', 60)
+			assert "is not replaced with the secret: type it with type_secret('x_user'" in (r['error'] or ''), (text, r)
+			typed = await repl.call('exec', read, 60)
+			assert typed['output'].strip() == "['old', []]", (text, typed)
+		r = await repl.call('exec', 'bu.type(u, "<secret:other>")', 60)
+		assert r['error'] is None, r
+		typed = (await repl.call('exec', read, 60))['output'].strip()
+		assert typed.startswith("['<secret:other>', [") and typed.endswith("'>']]"), typed  # the last one as a key
+	finally:
+		await repl.close()
+
+
 async def test_bu_2fa_code_secret_types_the_current_totp_code_not_the_seed(daemon, tmp_path):
 	"""Roast r6-1: 0.x turned sensitive_data={'bu_2fa_code': seed} into a 6-digit TOTP code; 1.0 typed the raw seed, so
 	login failed and the page received the reusable 2FA secret."""

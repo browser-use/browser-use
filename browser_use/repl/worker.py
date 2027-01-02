@@ -988,7 +988,7 @@ def _install(ns: dict, secrets: list) -> tuple[ax.AxHelpers | None, Captcha, Cal
 		captcha.pump = events.pump
 		helpers.drain_events = ns['drain_events'] = events.drain_events
 	else:
-		bu = ax.AxHelpers(cdp, on_event=captcha.observe)
+		bu = ax.AxHelpers(cdp, on_event=captcha.observe, check_text=functools.partial(refuse_placeholder, 'bu.type'))
 		ns['bu'] = CountedBu(bu)
 		captcha.pump = bu._pump
 		helpers.drain_events = ns['drain_events'] = bu.drain_events  # bu reads the daemon's events; the agent still gets them
