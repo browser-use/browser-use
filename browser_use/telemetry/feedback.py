@@ -167,7 +167,7 @@ class RunReports:
 			args.get('message'),
 			args.get('category'),
 			secrets=self.secrets,
-			tasks=self.tasks,
+			tasks=list(dict.fromkeys(self.tasks)),  # snapshot at report time to include follow-ups added during the run
 			typed=typed,
 			model=self.model,
 			run_id=self.run_id,
