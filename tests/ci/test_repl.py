@@ -1063,14 +1063,17 @@ def _run_pump(monkeypatch, tmp_path: Path, chunks: list[bytes], secrets: dict[st
 			{'dash': '-'},
 			'x' * 10 + 'a- ',
 		),
-		# >64 KiB unbroken overlapping-secret run must never cut through a secret match and leak a suffix.
-		(
-			[b'a' * 70000, b'b'],
-			{'short': 'aaaa', 'long': 'aaaab'},
-			'<secret:short>' * 17499 + '<secret:long>',
-		),
 	],
 )
 def test_pump_redacts_consistently_across_chunk_boundaries(monkeypatch, tmp_path, chunks, secrets, expected):
+	assert _run_pump(monkeypatch, tmp_path, chunks, secrets) == expected
+	assert redact(b''.join(chunks).decode('utf-8'), secrets) == expected
+
+
+def test_pump_does_not_split_oversized_overlapping_secrets(monkeypatch, tmp_path):
+	# >64 KiB unbroken overlapping-secret run must never cut through a secret match and leak a suffix.
+	chunks = [b'a' * 70000, b'b']
+	secrets = {'short': 'aaaa', 'long': 'aaaab'}
+	expected = '<secret:short>' * 17499 + '<secret:long>'
 	assert _run_pump(monkeypatch, tmp_path, chunks, secrets) == expected
 	assert redact(b''.join(chunks).decode('utf-8'), secrets) == expected
