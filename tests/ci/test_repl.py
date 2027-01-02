@@ -1066,8 +1066,8 @@ def _run_pump(monkeypatch, tmp_path: Path, chunks: list[bytes], secrets: dict[st
 		# >64 KiB unbroken overlapping-secret run must never cut through a secret match and leak a suffix.
 		(
 			[b'a' * 70000, b'b'],
-			{'short': 'aa', 'long': 'aab'},
-			'<secret:short>' * 34999 + '<secret:long>',
+			{'short': 'aaaa', 'long': 'aaaab'},
+			'<secret:short>' * 17499 + '<secret:long>',
 		),
 	],
 )
