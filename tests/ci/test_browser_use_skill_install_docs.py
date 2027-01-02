@@ -147,6 +147,21 @@ def test_remote_browser_skill_uses_current_cli():
 		assert current_command in remote_skill
 
 
+def test_remote_browser_skill_keeps_secrets_out_of_commands():
+	"""#6701: a password in a CLI command lands in shell history, process listings, and the agent transcript."""
+	remote_skill = (ROOT / 'skills' / 'remote-browser' / 'SKILL.md').read_text(encoding='utf-8')
+
+	assert 'CLI arguments' in remote_skill and 'heredocs' in remote_skill
+	assert 'shell history' in remote_skill and 'process listings' in remote_skill
+	assert 'secret store' in remote_skill
+	assert 'os.environ["SITE_PASSWORD"]' in remote_skill
+	assert 'live view' in remote_skill and 'sign in directly' in remote_skill
+	assert 'privately' in remote_skill and 'Do not log or serialize' in remote_skill
+	assert not re.search(r'(?i)(?:password|passwd|secret|token)\s*(?:=|:)\s*[\'"][^\'"]+[\'"]', remote_skill)
+	assert not re.search(r'(?i)(?:fill_input|type_text)\([^)]*(?:password|passwd|secret)[^)]*,\s*[\'"][^\'"]+[\'"]', remote_skill)
+	assert not re.search(r'(?i)browser-use[^\n]*password', remote_skill)
+
+
 def test_skill_install_and_show_use_this_packages_skill_and_never_run_browser_harness(tmp_path):
 	"""H10, M32: `skill install` / `show` ran whichever `browser-harness` came first on PATH (a fake one was installed as
 	the skill), and that run sent browser-harness's own telemetry unscrubbed (CDP host, 10 KB of output)."""
