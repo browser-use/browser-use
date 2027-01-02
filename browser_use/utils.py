@@ -72,15 +72,22 @@ class TLSHandler(urllib.request.HTTPSHandler):
 
 
 class _TLSOpener:
-	"""build_opener(TLSHandler), built on the first urlopen as urllib builds its default opener: proxy variables set by
-	then (the .env browser-harness reads when it is imported) apply. Built at install, HTTPS_PROXY from that .env was ignored."""
+	"""build_opener(*handlers), built lazily and refreshed if proxy environment variables change so HTTPS_PROXY/HTTP_PROXY
+	loaded from .env or set at runtime always apply."""
 
-	_opener: urllib.request.OpenerDirector | None = None
+	def __init__(self, *handlers: Any) -> None:
+		self._handlers = handlers or (TLSHandler,)
+		self._cached: tuple[tuple[tuple[str, str], ...], urllib.request.OpenerDirector] | None = None
 
 	def open(self, *args: Any, **kwargs: Any) -> Any:
-		if self._opener is None:
-			self._opener = urllib.request.build_opener(TLSHandler)
-		return self._opener.open(*args, **kwargs)
+		proxies = tuple(sorted(urllib.request.getproxies().items()))
+		cached = self._cached
+		if cached is None or cached[0] != proxies:
+			opener = urllib.request.build_opener(*self._handlers)
+			self._cached = (proxies, opener)
+		else:
+			opener = cached[1]
+		return opener.open(*args, **kwargs)
 
 
 def install_tls_opener() -> None:
@@ -90,7 +97,7 @@ def install_tls_opener() -> None:
 	urllib.request.install_opener(_TLSOpener())  # type: ignore[arg-type]  # urlopen only calls .open
 
 
-_keyed_opener = urllib.request.build_opener(_NoRedirect, TLSHandler)
+_keyed_opener = _TLSOpener(_NoRedirect, TLSHandler)
 
 
 def urlopen_keyed(request: urllib.request.Request, timeout: float) -> Any:

@@ -187,6 +187,38 @@ def test_the_installed_opener_uses_a_proxy_set_after_it_was_installed(monkeypatc
 	assert any(s.startswith(b'CONNECT api.browser-use.com:443') for s in seen), seen
 
 
+def test_urlopen_keyed_uses_a_proxy_set_after_import(monkeypatch):
+	"""browser_use.utils is imported before load_env() reads .env (and callers may set HTTPS_PROXY at runtime):
+	urlopen_keyed() must still pick up proxy env vars set after import."""
+	from browser_use.utils import urlopen_keyed
+
+	proxy = socket.socket()
+	proxy.bind(('127.0.0.1', 0))
+	proxy.listen(1)
+	proxy.settimeout(10)
+	for var in ('https_proxy', 'HTTPS_PROXY', 'no_proxy', 'NO_PROXY'):
+		monkeypatch.delenv(var, raising=False)
+	monkeypatch.setenv('HTTPS_PROXY', f'http://127.0.0.1:{proxy.getsockname()[1]}')
+	seen: list[bytes] = []
+
+	def accept():
+		while not any(s.startswith(b'CONNECT') for s in seen):
+			try:
+				conn, _ = proxy.accept()
+			except OSError:
+				return
+			seen.append(conn.recv(100))
+			conn.close()
+
+	thread = threading.Thread(target=accept, daemon=True)
+	thread.start()
+	with contextlib.suppress(OSError):
+		urlopen_keyed(urllib.request.Request('https://example.invalid/'), timeout=5)
+	proxy.close()
+	thread.join(5)
+	assert any(s.startswith(b'CONNECT example.invalid:443') for s in seen), seen
+
+
 def test_version_does_not_pay_for_the_tls_setup():
 	"""`browser-use --version` imported browser_use.utils to install the opener: its proxy lookup made the call ~14 ms
 	slower on macOS (39 -> 55 ms)."""
