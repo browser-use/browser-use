@@ -1,6 +1,6 @@
 <!-- mcp-name: com.browser-use/browser-use -->
 
-**English** | [简体中文](./README.zh-CN.md)
+**English** | [简体中文](https://github.com/browser-use/browser-use/blob/main/README.zh-CN.md)
 
 <picture>
   <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/browser-use/browser-use/main/static/readme/headline-light.png">
