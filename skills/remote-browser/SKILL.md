@@ -78,6 +78,20 @@ nodes = cdp("Accessibility.getFullAXTree")["nodes"]
 
 Use a targeted `js(...)` query when the accessibility tree lacks the element. Verify each action with `page_info()`, a focused DOM check, or a screenshot.
 
+## Sign in and secrets
+
+Do not put literal passwords or other credentials in CLI arguments, commands, or heredocs: shell history, process listings, and the agent transcript keep them. Load the credential from a protected environment variable or secret store inside the heredoc:
+
+```bash
+BU_NAME=r7k2 browser-use <<'PY'
+import os
+fill_input('input[name="password"]', os.environ["SITE_PASSWORD"])
+press_key("Enter")
+PY
+```
+
+For login or 2FA that needs a person, open the login page and hand the user the live view URL privately so they can sign in directly in the remote browser session. Do not log or serialize that URL; it grants control of the browser.
+
 ## Stop the browser
 
 When the work is done, stop the exact named browser:
