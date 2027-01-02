@@ -378,6 +378,7 @@ def test_snap_chromium_is_refused_with_the_fix(tmp_path, monkeypatch):
 	monkeypatch.setattr(sys, 'platform', 'linux')
 	monkeypatch.setenv('PATH', str(tmp_path / 'empty'))
 	monkeypatch.setenv('BH_CHROME_PATH', str(wrapper))
+	monkeypatch.delenv('CHROME_PATH', raising=False)  # a CHROME_PATH from the host (CI images set one) wins over the snap
 	monkeypatch.setenv('PLAYWRIGHT_BROWSERS_PATH', str(tmp_path / 'no-playwright'))
 	with pytest.raises(RuntimeError, match='Snap Chromium.*doctor --fix-snap'):
 		_local.find_binary()
