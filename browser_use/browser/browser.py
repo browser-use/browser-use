@@ -1190,6 +1190,7 @@ class Browser:
 		files: list[Path] = []
 		fetched = self._fetched
 		browser_id = self.id
+		cloud_key = self._cloud_key
 		try:
 			ending = self.name and (self.use_cloud or self._local is not None)  # a browser this stop ends
 			# no wait when cancelled (task.cancel(), Ctrl-C: the stop must be prompt, a cloud browser bills) or when the
@@ -1206,7 +1207,7 @@ class Browser:
 			if downloads_dir and self.use_cloud:
 				deadline = cancel_deadline or time.monotonic() + DOWNLOADS_TIMEOUT_S
 				for _ in range(30):
-					await self._fetch_downloads(downloads_dir, fetched, files, browser_id, deadline)
+					await self._fetch_downloads(downloads_dir, fetched, files, browser_id, deadline, key=cloud_key)
 					if len(fetched) >= completed or time.monotonic() >= deadline:
 						break
 					await asyncio.sleep(min(1, max(deadline - time.monotonic(), 0)))
@@ -1216,7 +1217,7 @@ class Browser:
 			self._stopping = None
 		# and after: files that finished while the browser stopped (the cloud lists a download ~1 s after it completes)
 		if downloads_dir and self.use_cloud and (cancel_deadline is None or time.monotonic() < cancel_deadline):
-			await self._fetch_downloads(downloads_dir, fetched, files, browser_id, cancel_deadline)
+			await self._fetch_downloads(downloads_dir, fetched, files, browser_id, cancel_deadline, key=cloud_key)
 		if stopped and self.id == browser_id:
 			self.id = None
 			self._download_records, self.json_page_copies, self._fetched = [], set(), set()  # the next session starts anew
@@ -1372,9 +1373,10 @@ class Browser:
 			files = sorted(p for p in d.iterdir() if p.is_file() and p.suffix != '.crdownload') if d and d.is_dir() else []
 			return [{'name': p.name, 'size': p.stat().st_size} for p in files]
 		out, cursor = [], None
+		cloud_key = self._cloud_key
 		while self.id:
 			q = f'/browsers/{self.id}/downloads?limit=100' + (f'&cursor={cursor}' if cursor else '')
-			page = await asyncio.to_thread(_cloud, q)
+			page = await (asyncio.to_thread(_cloud, q, 'GET', None, *cloud_key) if cloud_key else asyncio.to_thread(_cloud, q))
 			for f in page.get('files', []):
 				if (name := Path(f['path']).name) not in self.json_page_copies:
 					out.append({'name': name, 'size': f.get('size')})
@@ -1384,12 +1386,19 @@ class Browser:
 		return out
 
 	async def _fetch_downloads(
-		self, dest: str | Path, skip: set[str], out: list[Path], browser_id: str | None, deadline: float | None = None
+		self,
+		dest: str | Path,
+		skip: set[str],
+		out: list[Path],
+		browser_id: str | None,
+		deadline: float | None = None,
+		*,
+		key: tuple[str, ...] | None = None,
 	) -> None:
 		deadline = deadline or time.monotonic() + DOWNLOADS_TIMEOUT_S  # the transfer threads stop on it too
 		try:
 			async with asyncio.timeout(max(deadline - time.monotonic(), 0)):
-				await self.download_files(dest, skip, out=out, browser_id=browser_id, deadline=deadline)
+				await self.download_files(dest, skip, out=out, browser_id=browser_id, deadline=deadline, key=key)
 		except Exception as e:  # - the result is already delivered
 			logger.warning('Could not fetch cloud browser downloads: %s', str(e) or type(e).__name__)
 
@@ -1401,6 +1410,7 @@ class Browser:
 		out: list[Path] | None = None,
 		browser_id: str | None = None,
 		deadline: float | None = None,
+		key: tuple[str, ...] | None = None,
 	) -> list[Path]:
 		"""Copy the files the cloud browser downloaded into dest. Returns the local paths.
 		skip: remote paths to leave out; each copied path is added to it. A file that fails to copy is logged and
@@ -1413,9 +1423,10 @@ class Browser:
 		deadline = time.monotonic() + DOWNLOADS_TIMEOUT_S if deadline is None else deadline
 		dest, cursor, skip = Path(dest), None, set() if skip is None else skip
 		out = [] if out is None else out
+		cloud_key = self._cloud_key if key is None else key
 		while True:
 			q = f'/browsers/{browser_id}/downloads?includeUrls=true&limit=100' + (f'&cursor={cursor}' if cursor else '')
-			page = await asyncio.to_thread(_cloud, q)
+			page = await (asyncio.to_thread(_cloud, q, 'GET', None, *cloud_key) if cloud_key else asyncio.to_thread(_cloud, q))
 			for f in page.get('files', []):
 				if f['path'] in skip or Path(f['path']).name in self.json_page_copies:
 					skip.add(f['path'])  # listed, so stop() stops waiting for it

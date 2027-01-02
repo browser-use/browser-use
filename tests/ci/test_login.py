@@ -655,3 +655,66 @@ def test_a_cloud_browser_is_stopped_with_the_key_it_was_created_with(store, monk
 	assert browser._llm_key is None
 	assert browser._stop_now() and browser.stopped
 	assert sent == [('POST', FAKE_KEY), ('PATCH', FAKE_KEY)]
+
+
+async def test_cloud_browser_downloads_use_the_key_it_was_created_with(store, monkeypatch, tmp_path):
+	"""list_downloads(), pre-stop download_files(), and post-stop _fetch_downloads() must reuse the cloud key captured at
+	create() even when no env/stored key is present and a second agent cleared browser._llm_key."""
+	import contextlib
+	import io
+
+	from conftest import script
+
+	from browser_use import Agent, Browser, ChatBrowserUse
+	from browser_use.browser import browser as browser_mod
+
+	sent: list[tuple[str, str, str | None]] = []
+	dl_calls = [0]
+
+	def answer(req, timeout=None):
+		sent.append((req.get_method(), req.full_url, req.get_header('X-browser-use-api-key')))
+		if req.get_method() == 'POST':
+			payload = {'id': 'b1', 'cdpUrl': 'http://cdp'}
+		elif req.get_method() == 'PATCH':
+			payload = {'id': 'b1'}
+		elif 'includeUrls=true' in req.full_url:
+			dl_calls[0] += 1
+			if dl_calls[0] == 1:
+				payload = {'files': [{'path': 'pre.txt', 'url': 'https://cdn.example/pre.txt'}], 'hasMore': False}
+			else:
+				payload = {
+					'files': [
+						{'path': 'pre.txt', 'url': 'https://cdn.example/pre.txt'},
+						{'path': 'post.txt', 'url': 'https://cdn.example/post.txt'},
+					],
+					'hasMore': False,
+				}
+		else:
+			payload = {'files': [{'path': 'pre.txt', 'size': 3}], 'hasMore': False}
+		return contextlib.nullcontext(io.BytesIO(json.dumps(payload).encode()))
+
+	def fake_download(url, dest, name, deadline=None):
+		dest = Path(dest)
+		dest.mkdir(parents=True, exist_ok=True)
+		p = dest / name
+		p.write_text(f'from {url}')
+		return p
+
+	monkeypatch.setattr(browser_mod, 'urlopen_keyed', answer)
+	monkeypatch.setattr(browser_mod, '_download', fake_download)
+
+	browser = Browser(keep_alive=True)
+	Agent('t', ChatBrowserUse(api_key=FAKE_KEY), browser=browser, workspace=tmp_path)._build()
+	browser._create({})
+	Agent('t', script()[0], browser=browser, workspace=tmp_path)._build()
+	assert browser._llm_key is None
+
+	listed = await browser.list_downloads()
+	assert listed == [{'name': 'pre.txt', 'size': 3}]
+
+	downloads_dir = tmp_path / 'downloads'
+	copied = await browser.stop(downloads_dir=downloads_dir)
+	assert sorted(p.name for p in copied) == ['post.txt', 'pre.txt']
+	assert [key for _, _, key in sent] == [FAKE_KEY] * len(sent)
+	assert any('/downloads?limit=100' in url for _, url, _ in sent)
+	assert sum('/downloads?includeUrls=true' in url for _, url, _ in sent) == 2
