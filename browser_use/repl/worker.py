@@ -51,6 +51,7 @@ from browser_use.repl.page_info import install as install_page_info
 from browser_use.repl.session import (
 	MAX_OUTPUT_CHARS,
 	SECRET_PLACEHOLDER,
+	SHORT_SECRET,
 	clip,
 	domain_matches,
 	redact,
@@ -1169,21 +1170,67 @@ def _write_atomic(path: Path, text: str) -> None:
 	os.replace(tmp, path)  # a kill mid-write leaves the old file, never a truncated one
 
 
+_WORD_CHAR = re.compile(r'[^\W_]')
+
+
+def _safe_cut(buf: str, forms: list[tuple[str, str]], keep: int, by_line: bool, short_forms: list[str]) -> int:
+	"""Prefix length of unredacted `buf` proven safe to redact and flush without splitting a secret or short-secret word boundary."""
+	nl = buf.rfind('\n') + 1 if by_line else 0
+	if len(buf) - nl <= keep:
+		return nl
+	cut = len(buf) - keep
+	floor = max(nl, cut - 4 * keep)
+	while cut > floor:
+		moved = False
+		for form, _ in forms:
+			flen = len(form)
+			if flen <= 1:
+				continue
+			pos = buf.find(form, max(nl, cut - flen + 1), cut + flen - 1)
+			if pos != -1:
+				cut = max(pos, floor)
+				moved = True
+				break
+		if moved:
+			continue
+		if short_forms:
+			# Preserve (?<![^\W_]) and (?![^\W_]) across `cut` for both word and non-word short secrets.
+			if _WORD_CHAR.match(buf[cut]) and any(buf.endswith(sf, nl, cut) for sf in short_forms):
+				cut -= 1
+				continue
+			if _WORD_CHAR.match(buf[cut - 1]) and any(buf.startswith(sf, cut) for sf in short_forms):
+				cut -= 1
+				continue
+		return cut
+	return nl
+
+
 def _pump(rfd: int, path: Path, secrets: list, mode: str = 'w') -> None:
 	"""Copy a cell's output pipe into its file, redacting on the way, so secret values never reach the disk even
-	when the cell is killed. Holds back only the tail that could be the start of a secret."""
+	when the cell is killed. Holds back any tail that could still complete a longer secret or word boundary."""
 	forms = secret_forms(secrets)
-	keep = max((len(f) for f, _ in forms), default=1) - 1
+	keep = max((len(f) for f, _ in forms), default=0)
 	by_line = not any('\n' in f for f, _ in forms)  # then a secret never spans a newline
+	short_forms = [f for f, _ in forms if len(f) < SHORT_SECRET]
 	decoder, buf = codecs.getincrementaldecoder('utf-8')('replace'), ''
 	with open(path, mode, encoding='utf-8', newline='') as out:  # Windows: the cell already wrote \r\n; no \r\r\n
 		while True:
 			chunk = os.read(rfd, 65536)
-			buf = redact_forms(buf + decoder.decode(chunk, final=not chunk), forms)
-			cut = max(len(buf) - keep, buf.rfind('\n') + 1 if by_line else 0) if chunk else len(buf)
-			out.write(buf[:cut])
-			out.flush()
-			buf = buf[cut:]
+			buf += decoder.decode(chunk, final=not chunk)
+			if not forms:
+				if buf:
+					out.write(buf)
+					out.flush()
+					buf = ''
+			elif not chunk:
+				if buf:
+					out.write(redact_forms(buf, forms))
+					out.flush()
+					buf = ''
+			elif cut := _safe_cut(buf, forms, keep, by_line, short_forms):
+				out.write(redact_forms(buf[:cut], forms))
+				out.flush()
+				buf = buf[cut:]
 			if not chunk:
 				break
 	os.close(rfd)
