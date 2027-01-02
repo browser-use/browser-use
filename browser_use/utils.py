@@ -80,11 +80,11 @@ class _TLSOpener:
 		self._cached: tuple[tuple[tuple[str, str], ...], urllib.request.OpenerDirector] | None = None
 
 	def open(self, *args: Any, **kwargs: Any) -> Any:
-		env = tuple(sorted(urllib.request.getproxies_environment().items()))
+		proxies = tuple(sorted(urllib.request.getproxies().items()))
 		cached = self._cached
-		if cached is None or cached[0] != env:
+		if cached is None or cached[0] != proxies:
 			opener = urllib.request.build_opener(*self._handlers)
-			self._cached = (env, opener)
+			self._cached = (proxies, opener)
 		else:
 			opener = cached[1]
 		return opener.open(*args, **kwargs)
