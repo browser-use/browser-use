@@ -1226,6 +1226,40 @@ async def test_old_mcp_tool_names_return_the_removed_error():
 	assert r.content[0].text == 'Unknown tool: nope'  # type: ignore[union-attr]
 
 
+async def test_browser_exec_can_poll_and_retry_after_thread_start_fails(monkeypatch):
+	import threading
+
+	from mcp import types
+
+	from browser_use.mcp import cli_mcp
+
+	server = cli_mcp.CLIMCPServer()
+	handler = server.server._request_handlers['tools/call'].handler
+	monkeypatch.setattr(cli_mcp, 'captcha_note', lambda: None)
+	server._execute = lambda code, buffer: (buffer.write(code), False)
+
+	async def call(code):
+		return await handler(None, types.CallToolRequestParams(name='browser_exec', arguments={'code': code}))
+
+	start = threading.Thread.start
+
+	def unavailable(thread):
+		if thread.name == 'browser-exec':
+			raise RuntimeError("can't start new thread")
+		return start(thread)
+
+	with monkeypatch.context() as patch:
+		patch.setattr(threading.Thread, 'start', unavailable)
+		failed = await call('first')
+	assert failed.is_error and "can't start new thread" in failed.content[0].text
+	with monkeypatch.context() as patch:
+		patch.setattr(cli_mcp, 'CALL_SECONDS', 0.1)
+		poll = await call('')
+	assert poll.content[0].text == cli_mcp.NOTHING_RUNNING
+	retry = await call('retry')
+	assert not retry.is_error and [block.text for block in retry.content] == ['retry']
+
+
 async def test_browser_exec_output_is_capped_like_agent_cells():
 	"""C45: browser_exec returned a 2MB print verbatim into the MCP client's context."""
 	from pathlib import Path
