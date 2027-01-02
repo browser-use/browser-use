@@ -126,7 +126,8 @@ def _login_for_key(what: str, gate: str | None = None, method: str = 'browser') 
 	with _login_lock:
 		from browser_harness.auth import stored_auth_record
 
-		if key := (stored_auth_record() or {}).get('api_key'):
+		key = (stored_auth_record() or {}).get('api_key')
+		if key and str(key).strip():  # a whitespace-only stored key is missing, so login still starts
 			return _available_key(str(key), STORED, what, gate)
 		if _login_attempted:
 			raise MissingAPIKeyError(what, gate=gate)
@@ -141,7 +142,8 @@ def _login_for_key(what: str, gate: str | None = None, method: str = 'browser') 
 			code = 130
 		except Exception as e:  # a token poll that timed out reading (TimeoutError), a reply not JSON: still the key error
 			raise MissingAPIKeyError(what, gate=gate) from e
-		if code == 0 and (key := (stored_auth_record() or {}).get('api_key')):
+		key = (stored_auth_record() or {}).get('api_key') if code == 0 else None
+		if key and str(key).strip():
 			return _available_key(str(key), STORED, what, gate)
 		raise MissingAPIKeyError(what, gate=gate)
 
@@ -168,6 +170,8 @@ def clean_api_key(key: str, source: str, what: str = 'Browser Use Cloud', gate: 
 	"""The key without surrounding whitespace (a trailing newline from a file or `echo`). Whitespace or a control
 	character inside it raises without the key in the message: an HTTP client would reject the header and print it."""
 	key = key.strip()
+	if not key:  # whitespace only: no key, as a blank BROWSER_USE_API_KEY already counts as missing
+		raise MissingAPIKeyError(what, gate=gate)
 	if not key.isascii() or any(c.isspace() or not c.isprintable() for c in key):
 		raise MissingAPIKeyError(
 			what,
