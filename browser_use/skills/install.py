@@ -130,17 +130,16 @@ def _resolve_output_paths(target: str, custom_path: Path | None) -> list[Path]:
 	return [path / 'SKILL.md']
 
 
-def _validate_output_paths(output_paths: list[Path]) -> None:
-	for output_path in output_paths:
-		if output_path.exists() and output_path.is_dir():
-			raise RuntimeError(f'{output_path} is a directory, expected a SKILL.md file path.')
-		ancestor = output_path.parent
-		while not ancestor.exists():
-			if ancestor.parent == ancestor:
-				break
-			ancestor = ancestor.parent
-		if ancestor.exists() and not ancestor.is_dir():
-			raise RuntimeError(f'{ancestor} is not a directory.')
+def _validate_output_path(output_path: Path) -> None:
+	if output_path.exists() and output_path.is_dir():
+		raise RuntimeError(f'{output_path} is a directory, expected a SKILL.md file path.')
+	ancestor = output_path.parent
+	while not ancestor.exists():
+		if ancestor.parent == ancestor:
+			break
+		ancestor = ancestor.parent
+	if ancestor.exists() and not ancestor.is_dir():
+		raise RuntimeError(f'{ancestor} is not a directory.')
 
 
 def handle(argv: list[str]) -> int:
@@ -165,7 +164,17 @@ def handle(argv: list[str]) -> int:
 	if command == 'install':
 		try:
 			output_paths = _resolve_output_paths(args.target, args.path)
-			_validate_output_paths(output_paths)
+			valid_paths = []
+			for output_path in output_paths:
+				try:
+					_validate_output_path(output_path)
+				except (OSError, RuntimeError) as exc:
+					print(f'Error: {exc}', file=sys.stderr)
+				else:
+					valid_paths.append(output_path)
+			if not valid_paths:
+				return 1
+
 			if args.install_cli:  # opt-in: it replaces the user's own browser-use tool install
 				_install_browser_use_tool()
 			text = _load_skill_text_from_package()
@@ -173,8 +182,8 @@ def handle(argv: list[str]) -> int:
 			print(f'Error: {exc}', file=sys.stderr)
 			return 1
 
-		failed = False
-		for output_path in output_paths:  # one unwritable agent dir must not skip the others
+		failed = len(valid_paths) != len(output_paths)
+		for output_path in valid_paths:  # one unwritable agent dir must not skip the others
 			try:
 				output_path.parent.mkdir(parents=True, exist_ok=True)
 				output_path.write_text(text, encoding='utf-8')
