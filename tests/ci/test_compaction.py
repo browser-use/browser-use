@@ -227,6 +227,36 @@ async def test_archive_is_written_redacted_and_without_images(tmp_path):
 	assert PNG not in raw and '[Image omitted from text archive]' in raw
 
 
+async def test_checkpoint_redacts_summary_and_user_prompts(tmp_path):
+	"""_compact redacted archive on disk, but CHECKPOINT still embedded raw summary and prior UserPromptPart secrets."""
+	inner, agent_requests, _ = scripted(big={3})
+
+	def fn(messages, info: AgentInfo):
+		if not info.function_tools:
+			return ModelResponse(parts=[TextPart('SUMMARY hunter2-secret')], usage=RequestUsage(input_tokens=7, output_tokens=3))
+		return inner(messages, info)
+
+	history = [
+		ModelRequest(parts=[UserPromptPart('PRIOR hunter2-secret')]),
+		ModelRequest(parts=[UserPromptPart(('TUPLE hunter2-secret', BinaryContent(b'hunter2-secret', media_type='text/plain')))]),
+		ModelResponse(parts=[ToolCallPart('python', {'code': 'prev'}, tool_call_id='p0')], usage=RequestUsage(input_tokens=10)),
+		ModelRequest(parts=[ToolReturnPart('python', 'ok', tool_call_id='p0')]),
+	]
+	agent = build_agent(FunctionModel(fn), compact_at_tokens=4700)
+	session = Session(repl=FakeRepl(tmp_path, {'pw': 'hunter2-secret'}))
+	result = await run(agent, 'TASK-TEXT', session, 'function:x', message_history=history)
+	assert result.status == 'completed', result.error
+	text = checkpoint_text(agent_requests[3])
+	assert text is not None
+	assert 'hunter2-secret' not in text
+	assert '"SUMMARY <secret:pw>"' in text
+	assert 'PRIOR <secret:pw>' in text
+	assert 'TUPLE <secret:pw>' in text
+	(archive,) = (tmp_path / '.browser-use' / 'context').glob('*.json')
+	raw = archive.read_text(encoding='utf-8')
+	assert 'hunter2-secret' not in raw and 'SUMMARY <secret:pw>' in raw
+
+
 async def test_truncated_summary_preserves_observations_for_retry(tmp_path):
 	inner, turns, summaries = scripted(big={3, 4})
 
